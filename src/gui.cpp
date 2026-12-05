@@ -2340,9 +2340,8 @@ void applyBackdrop() {
   int corner = kCornerRound;
   DwmSetWindowAttribute(g->hwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
 
-  MARGINS margins = {-1, -1, -1, -1};
-  DwmExtendFrameIntoClientArea(g->hwnd, &margins);
-
+  // No DwmExtendFrameIntoClientArea: with the frame extended, DWM paints the system
+  // caption buttons into the frame and they show through the transparent Mica client.
   int backdrop = kBackdropMica;
   HRESULT hr = DwmSetWindowAttribute(g->hwnd, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
   if (FAILED(hr)) {
@@ -2496,17 +2495,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_NCCALCSIZE: {
-      // Creation arrives here with wParam == FALSE (a plain window RECT); resizes use
-      // wParam == TRUE (NCCALCSIZE_PARAMS). Strip the caption frame in both forms.
-      RECT* r = wParam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
-                       : reinterpret_cast<RECT*>(lParam);
-      const int frameX = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-      const int frameY = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-      r->left += frameX;
-      r->right -= frameX;
-      r->bottom -= frameY;
+      // The client area covers the whole window so DWM has no frame strip to paint a
+      // system caption into (it would otherwise ghost through the transparent Mica
+      // background). Maximized windows are inflated past the work area by the frame,
+      // so pull those edges back in.
+      if (!wParam) return 0;
       if (IsZoomed(hwnd)) {
-        r->top += frameY;
+        RECT& r = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
+        const int frameX = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+        const int frameY = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+        r.left += frameX;
+        r.right -= frameX;
+        r.top += frameY;
+        r.bottom -= frameY;
       }
       return 0;
     }
