@@ -40,8 +40,9 @@ target_link_libraries(table_rec_core PUBLIC
   winhttp
   libjpeg-turbo libpng zlib libclapack)
 
-# Command-line tool.
-add_executable(table_rec src/main.cpp)
+# Command-line tool. resources/app.rc gives the console exe the same icon as the GUI
+# (Windows uses the exe's embedded icon for its console window, taskbar and Explorer).
+add_executable(table_rec src/main.cpp resources/app.rc)
 set_target_properties(table_rec PROPERTIES OUTPUT_NAME "Snap2Excel-PP-cli")
 target_link_libraries(table_rec PRIVATE table_rec_core)
 

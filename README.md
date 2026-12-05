@@ -148,7 +148,7 @@ Snap2Excel-PP/
 ├── resources/
 │   ├── models.json        # 模型清单（URL 模板、size、sha256、默认配置）
 │   ├── pipeline.json      # 流水线生效参数
-│   ├── app.rc / app.ico   # 窗口与可执行文件图标（由 tools/make_icon.py 生成）
+│   ├── app.rc / app.ico   # 窗口与可执行文件图标（GUI 与 CLI 共用，由 tools/make_icon.py 生成）
 │   └── resource.h         # 资源 ID 定义
 ├── tools/
 │   ├── fetch_models.py    # 下载、校验并解包模型至 ./models
