@@ -3079,7 +3079,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   wc.lpszClassName = kClassName;
   RegisterClassExW(&wc);
 
-  HWND hwnd = CreateWindowExW(0, kClassName, L"表格识别工具", WS_OVERLAPPEDWINDOW,
+  // WS_EX_NOREDIRECTIONBITMAP: the window is composed solely from the DirectComposition
+  // visual. Without it DWM keeps a GDI redirection surface that goes stale and ghosts
+  // previous frames through the transparent (Mica) areas after a resize.
+  HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kClassName, L"表格识别工具",
+                              WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, 1360, 820, nullptr, nullptr, hInstance,
                               nullptr);
   ShowWindow(hwnd, nCmdShow);
