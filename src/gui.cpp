@@ -32,6 +32,8 @@
 #include <dwrite.h>
 #include <dxgi1_2.h>
 #include <ole2.h>
+#include <oleauto.h>
+#include <comdef.h>
 #include <shellapi.h>
 #include <shobjidl_core.h>
 #include <wincodec.h>
@@ -94,6 +96,7 @@ constexpr int kCtrlZoomIn = 112;
 constexpr int kCtrlThemeToggle = 113;
 constexpr int kCtrlInfoClose = 114;
 constexpr int kCtrlInfoCopy = 115;
+constexpr int kCtrlSendToWps = 116;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -1047,6 +1050,7 @@ void initControls() {
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
   addBtn(kCtrlCopyTable, L"复制表格 (TSV)", BtnVariant::Standard, IconKind::Copy);
+  addBtn(kCtrlSendToWps, L"写入 WPS", BtnVariant::Standard, IconKind::Export);
   addBtn(kCtrlZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoomIn, L"", BtnVariant::Subtle, IconKind::ZoomIn);
@@ -1072,6 +1076,7 @@ void syncControlStates() {
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
+  setState(kCtrlSendToWps, !g->busy && hasGrid);
   setState(kCtrlZoomOut, hasImg, hasImg);
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoomIn, hasImg, hasImg);
@@ -1099,6 +1104,12 @@ void syncControlStates() {
 
 void layoutUI() {
   initControls();
+  if (g->hwnd) {
+    RECT rc{};
+    GetClientRect(g->hwnd, &rc);
+    float scale = g->dpi / 96.0f;
+    g->clientDip = D2D1::SizeF((rc.right - rc.left) / scale, (rc.bottom - rc.top) / scale);
+  }
   const float W = g->clientDip.width;
   const float H = g->clientDip.height;
   if (W < 10.0f || H < 10.0f) return;
@@ -1135,12 +1146,12 @@ void layoutUI() {
   const float cardTop = y;
   const float innerX = sx + 12.0f;
   const float innerW = sw - 24.0f;
-  float cy = cardTop + 38.0f;
+  float cy = cardTop + 34.0f;
 
   auto placeCombo = [&](int id) {
     cy += 20.0f;
     if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
-    cy += 34.0f + 12.0f;
+    cy += 34.0f + 8.0f;
   };
   placeCombo(kCtrlComboStruct);
   placeCombo(kCtrlComboDet);
@@ -1149,14 +1160,19 @@ void layoutUI() {
   if (Ctrl* c = findCtrl(kCtrlResetModels)) {
     c->rect = D2D1::RectF(innerX, cy + 2.0f, innerX + innerW, cy + 32.0f);
   }
-  cy += 32.0f + 12.0f;
+  cy += 32.0f + 8.0f;
   g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cy);
 
   const float bottomGroupH = 42.0f + 10.0f + 36.0f + 8.0f + 36.0f;
-  float by = std::max(cy + 16.0f, H - pad - bottomGroupH);
+  float by = std::max(cy + 8.0f, H - pad - bottomGroupH);
   if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 42.0f);
   by += 42.0f + 10.0f;
-  if (Ctrl* c = findCtrl(kCtrlExportXlsx)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 36.0f);
+  if (Ctrl* c = findCtrl(kCtrlExportXlsx)) {
+    c->rect = D2D1::RectF(sx, by, sx + halfW, by + 36.0f);
+  }
+  if (Ctrl* c = findCtrl(kCtrlSendToWps)) {
+    c->rect = D2D1::RectF(sx + halfW + 8.0f, by, sx + sw, by + 36.0f);
+  }
   by += 36.0f + 8.0f;
   if (Ctrl* c = findCtrl(kCtrlCopyTable)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 36.0f);
 
@@ -1381,6 +1397,176 @@ void copyTableAsTsv() {
 
   copyTextToClipboard(out, html);
   setInfoBar(InfoSeverity::Success, L"已复制整张表格（TSV），可直接粘贴到 Excel / WPS。");
+}
+
+// ---------------------------------------------------------------------------
+// WPS COM bridge
+//
+// WPS ignores column widths from every clipboard format an external app can
+// write, so write the grid straight into the active WPS sheet instead. The
+// cells are formatted as text first to keep the exact OCR strings, then the
+// column widths are applied explicitly.
+// ---------------------------------------------------------------------------
+DISPID wpsDispId(IDispatch* d, const wchar_t* name) {
+  if (!d) return DISPID_UNKNOWN;
+  DISPID id = DISPID_UNKNOWN;
+  OLECHAR* n = const_cast<OLECHAR*>(name);
+  d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id);
+  return id;
+}
+
+_variant_t wpsGet(IDispatch* d, const wchar_t* name,
+                  std::initializer_list<_variant_t> args = {}) {
+  DISPID id = wpsDispId(d, name);
+  if (id == DISPID_UNKNOWN) return _variant_t();
+  std::vector<VARIANT> vars;
+  vars.reserve(args.size());
+  for (auto it = args.end(); it != args.begin();) {
+    --it;
+    vars.push_back(*it);
+  }
+  DISPPARAMS params = {vars.empty() ? nullptr : vars.data(), nullptr,
+                       (UINT)vars.size(), 0};
+  _variant_t result;
+  d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &params,
+            &result, nullptr, nullptr);
+  return result;
+}
+
+_variant_t wpsCall(IDispatch* d, const wchar_t* name,
+                   std::initializer_list<_variant_t> args = {}) {
+  DISPID id = wpsDispId(d, name);
+  if (id == DISPID_UNKNOWN) return _variant_t();
+  std::vector<VARIANT> vars;
+  vars.reserve(args.size());
+  for (auto it = args.end(); it != args.begin();) {
+    --it;
+    vars.push_back(*it);
+  }
+  DISPPARAMS params = {vars.empty() ? nullptr : vars.data(), nullptr,
+                       (UINT)vars.size(), 0};
+  _variant_t result;
+  d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &params,
+            &result, nullptr, nullptr);
+  return result;
+}
+
+bool wpsPut(IDispatch* d, const wchar_t* name, const _variant_t& value) {
+  DISPID id = wpsDispId(d, name);
+  if (id == DISPID_UNKNOWN) return false;
+  DISPID putId = DISPID_PROPERTYPUT;
+  VARIANT v = value;
+  DISPPARAMS params = {&v, &putId, 1, 1};
+  return SUCCEEDED(d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT,
+                             DISPATCH_PROPERTYPUT, &params, nullptr, nullptr,
+                             nullptr));
+}
+
+bool sendTableToWps() {
+  if (g->grid.empty()) return false;
+
+  CLSID clsid;
+  if (FAILED(CLSIDFromProgID(L"KET.Application", &clsid))) return false;
+
+  IUnknown* unknown = nullptr;
+  bool created = false;
+  if (FAILED(GetActiveObject(clsid, nullptr, &unknown))) {
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_IUnknown, (void**)&unknown))) {
+      return false;
+    }
+    created = true;
+  }
+
+  IDispatch* app = nullptr;
+  unknown->QueryInterface(IID_IDispatch, (void**)&app);
+  unknown->Release();
+  if (!app) return false;
+
+  // WPS may already be running headless (for example after a COM automation
+  // run). Make sure the instance we write into is actually visible.
+  wpsPut(app, L"Visible", _variant_t(true));
+  if (created) {
+    _variant_t workbooks = wpsGet(app, L"Workbooks");
+    if (workbooks.pdispVal) wpsCall(workbooks.pdispVal, L"Add");
+  }
+
+  _variant_t sheet = wpsGet(app, L"ActiveSheet");
+  if (!sheet.pdispVal) {
+    _variant_t workbooks = wpsGet(app, L"Workbooks");
+    if (workbooks.pdispVal) wpsCall(workbooks.pdispVal, L"Add");
+    sheet = wpsGet(app, L"ActiveSheet");
+  }
+  if (!sheet.pdispVal) {
+    app->Release();
+    return false;
+  }
+
+  _variant_t active = wpsGet(app, L"ActiveCell");
+  if (!active.pdispVal) {
+    app->Release();
+    return false;
+  }
+  long row = (long)wpsGet(active.pdispVal, L"Row");
+  long col = (long)wpsGet(active.pdispVal, L"Column");
+
+  size_t rows = g->grid.size();
+  size_t cols = 0;
+  for (const auto& r : g->grid) cols = std::max(cols, r.size());
+  if (cols == 0) {
+    app->Release();
+    return false;
+  }
+
+  _variant_t start = wpsGet(sheet.pdispVal, L"Cells",
+                            {_variant_t(row), _variant_t(col)});
+  _variant_t end = wpsGet(sheet.pdispVal, L"Cells",
+                          {_variant_t(row + (long)rows - 1),
+                           _variant_t(col + (long)cols - 1)});
+  _variant_t range = wpsGet(sheet.pdispVal, L"Range", {start, end});
+  bool ok = range.pdispVal != nullptr;
+  if (ok) {
+    ok = wpsPut(range.pdispVal, L"NumberFormat", _variant_t(L"@"));
+    ok = wpsPut(range.pdispVal, L"WrapText", _variant_t(false)) && ok;
+  }
+
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t c = 0; c < g->grid[r].size(); ++c) {
+      _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
+                               {_variant_t(row + (long)r),
+                                _variant_t(col + (long)c)});
+      if (!cell.pdispVal) {
+        ok = false;
+        continue;
+      }
+      std::wstring text = utf8ToWide(g->grid[r][c]);
+      ok = wpsPut(cell.pdispVal, L"Value2", _variant_t(text.c_str())) && ok;
+    }
+  }
+
+  for (size_t c = 0; c < cols; ++c) {
+    int w = 0;
+    for (const auto& r : g->grid) {
+      if (c < r.size()) w = std::max(w, tr::xlsx_detail::displayWidth(r[c]));
+    }
+    _variant_t column = wpsGet(sheet.pdispVal, L"Columns",
+                               {_variant_t(col + (long)c)});
+    if (!column.pdispVal) {
+      ok = false;
+      continue;
+    }
+    ok = wpsPut(column.pdispVal, L"ColumnWidth",
+                _variant_t((double)std::clamp(w + 2, 8, 60))) && ok;
+  }
+
+  long wpsHwnd = (long)wpsGet(app, L"Hwnd");
+  if (wpsHwnd) {
+    ShowWindow((HWND)(INT_PTR)wpsHwnd, SW_RESTORE);
+    SetForegroundWindow((HWND)(INT_PTR)wpsHwnd);
+  }
+
+  app->Release();
+  return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -2446,6 +2632,13 @@ void onCommand(int id) {
       break;
     case kCtrlCopyTable:
       copyTableAsTsv();
+      break;
+    case kCtrlSendToWps:
+      if (sendTableToWps()) {
+        setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
+      } else {
+        setInfoBar(InfoSeverity::Error, L"未找到 WPS 表格，请先打开 WPS 并新建或打开一个工作表。");
+      }
       break;
     case kCtrlZoomIn:
       g->previewFitMode = false;
