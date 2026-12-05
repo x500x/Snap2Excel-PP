@@ -8,7 +8,8 @@
 // - True Windows 11 Mica / Acrylic backdrop via DWM + DirectComposition (with opaque fallback)
 // - Dynamic Windows Accent Color & automatic/manual Light/Dark theme switching
 // - Per-monitor DPI v2 awareness in pure DIP coordinates (crisp text & vector icons at any scale)
-// - Custom title bar with Windows 11 Snap Layouts (HTMAXBUTTON) and proper maximized insets
+// - Custom title bar with Windows 11 Snap Layouts (HTMAXBUTTON), proper maximized insets,
+//   and an always-on-top pin toggle
 // - WinUI 3 elevation borders, smooth hover/press animations, and custom vector icons
 // - Real-time OLE IDropTarget drag & drop with visual drop overlay + Ctrl+V clipboard screenshot paste
 // - Interactive image preview (zoom, pan, fit-to-view) & draggable vertical splitter
@@ -99,6 +100,7 @@ constexpr int kCtrlThemeToggle = 113;
 constexpr int kCtrlInfoClose = 114;
 constexpr int kCtrlInfoCopy = 115;
 constexpr int kCtrlSendToWps = 116;
+constexpr int kCtrlPinToggle = 117;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -411,6 +413,7 @@ enum class IconKind {
   Sun,
   Moon,
   Close,
+  Pin,
 };
 
 struct Ctrl {
@@ -426,6 +429,7 @@ struct Ctrl {
   int sel = 0;
   bool enabled = true;
   bool visible = true;
+  bool checked = false;  // toggled-on state (e.g. always-on-top pin)
   bool hot = false;
   bool down = false;
   float hoverAnim = 0.0f;
@@ -466,6 +470,7 @@ struct AppState {
 
   bool dark = false;
   bool manualThemeOverride = false;
+  bool alwaysOnTop = false;
   bool micaActive = false;
   bool windowActive = true;
   bool trackingMouse = false;
@@ -885,7 +890,8 @@ void drawText(const std::wstring& text, IDWriteTextFormat* fmt, const D2D1_RECT_
                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F& color) {
+void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F& color,
+              bool filled = false) {
   if (kind == IconKind::None) return;
   setBrush(color);
   const float h = size * 0.5f;
@@ -994,6 +1000,22 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       g->dc->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), g->brush, sw, st);
       break;
     }
+    case IconKind::Pin: {
+      // Pushpin: head, tapered neck, needle. Filled head = pinned state.
+      D2D1_RECT_F head = D2D1::RectF(cx - h * 0.55f, cy - h * 0.85f, cx + h * 0.55f, cy - h * 0.32f);
+      if (filled) {
+        g->dc->FillRoundedRectangle(D2D1::RoundedRect(head, 1.4f, 1.4f), g->brush);
+      } else {
+        g->dc->DrawRoundedRectangle(D2D1::RoundedRect(head, 1.4f, 1.4f), g->brush, sw, st);
+      }
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.30f, cy - h * 0.30f),
+                      D2D1::Point2F(cx - h * 0.14f, cy + h * 0.12f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.30f, cy - h * 0.30f),
+                      D2D1::Point2F(cx + h * 0.14f, cy + h * 0.12f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx, cy + h * 0.12f), D2D1::Point2F(cx, cy + h * 0.9f), g->brush,
+                      sw, st);
+      break;
+    }
     default:
       break;
   }
@@ -1040,6 +1062,7 @@ void initControls() {
     g->controls.push_back(std::move(c));
   };
 
+  addBtn(kCtrlPinToggle, L"", BtnVariant::Subtle, IconKind::Pin);
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
@@ -1089,6 +1112,9 @@ void syncControlStates() {
   if (Ctrl* themeBtn = findCtrl(kCtrlThemeToggle)) {
     themeBtn->icon = g->dark ? IconKind::Sun : IconKind::Moon;
   }
+  if (Ctrl* pinBtn = findCtrl(kCtrlPinToggle)) {
+    pinBtn->checked = g->alwaysOnTop;
+  }
   if (Ctrl* runBtn = findCtrl(kCtrlRunOrCancel)) {
     if (g->busy) {
       runBtn->enabled = true;
@@ -1127,6 +1153,10 @@ void layoutUI() {
   g->layout.capMax = D2D1::RectF(W - 2 * capBtnW, 0, W - capBtnW, titleH);
   g->layout.capMin = D2D1::RectF(W - 3 * capBtnW, 0, W - 2 * capBtnW, titleH);
 
+  if (Ctrl* c = findCtrl(kCtrlPinToggle)) {
+    c->rect = D2D1::RectF(g->layout.capMin.left - 76.0f, 6.0f, g->layout.capMin.left - 42.0f,
+                          titleH - 6.0f);
+  }
   if (Ctrl* c = findCtrl(kCtrlThemeToggle)) {
     c->rect = D2D1::RectF(g->layout.capMin.left - 42.0f, 6.0f, g->layout.capMin.left - 8.0f,
                           titleH - 6.0f);
@@ -1868,7 +1898,7 @@ void paintTitleBar() {
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float pillMaxRight = g->layout.capMin.left - 56.0f;
+    float pillMaxRight = g->layout.capMin.left - 90.0f;
     if (pillMaxRight > 200.0f) {
       float pillW = std::min(pillMaxRight - 166.0f, 24.0f + (float)fname.size() * 7.8f);
       D2D1_RECT_F pill = D2D1::RectF(166.0f, midY - 11.0f, 166.0f + pillW, midY + 11.0f);
@@ -2377,11 +2407,18 @@ void paintControls() {
       stroke = g->theme.errorAccent;
       fg = g->theme.errorAccent;
     } else if (c.variant == BtnVariant::Subtle) {
-      fill = c.down ? g->theme.subtlePressed
-                    : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover, c.hoverAnim);
       drawStroke = false;
-      fg = c.enabled ? g->theme.textSecondary : g->theme.textDisabled;
-      if (c.hot && c.enabled) fg = g->theme.textPrimary;
+      if (c.checked) {
+        // Toggled-on state: accent glyph on a soft accent pill.
+        fill = g->theme.accentSubtle;
+        fg = c.enabled ? g->theme.accent : g->theme.textDisabled;
+        if (c.hot && c.enabled) fg = g->theme.accentHover;
+      } else {
+        fill = c.down ? g->theme.subtlePressed
+                      : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover, c.hoverAnim);
+        fg = c.enabled ? g->theme.textSecondary : g->theme.textDisabled;
+        if (c.hot && c.enabled) fg = g->theme.textPrimary;
+      }
     } else {
       fill = !c.enabled ? g->theme.ctrlDisabled
                         : (c.down ? g->theme.ctrlPressed
@@ -2400,7 +2437,7 @@ void paintControls() {
     float cx = (r.left + r.right) * 0.5f;
     float cy = (r.top + r.bottom) * 0.5f;
     if (c.label.empty()) {
-      drawIcon(c.icon, cx, cy, 14.0f, fg);
+      drawIcon(c.icon, cx, cy, 14.0f, fg, c.checked);
     } else if (c.icon != IconKind::None) {
       float estTextW = (float)c.label.size() * 12.0f;
       float groupW = std::min(r.right - r.left - 14.0f, 18.0f + estTextW);
@@ -2660,6 +2697,12 @@ void onCommand(int id) {
       g->dark = !g->dark;
       applyTheme(false);
       break;
+    case kCtrlPinToggle:
+      g->alwaysOnTop = !g->alwaysOnTop;
+      SetWindowPos(g->hwnd, g->alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      syncControlStates();
+      break;
     case kCtrlInfoClose:
       clearInfoBar();
       break;
@@ -2790,8 +2833,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (cap == 2) return HTMAXBUTTON;
       if (cap != 0) return HTCLIENT;
 
-      if (Ctrl* themeBtn = findCtrl(kCtrlThemeToggle)) {
-        if (ptInRect(themeBtn->rect, dp.x, dp.y)) return HTCLIENT;
+      for (int id : {kCtrlPinToggle, kCtrlThemeToggle}) {
+        if (Ctrl* c = findCtrl(id)) {
+          if (ptInRect(c->rect, dp.x, dp.y)) return HTCLIENT;
+        }
       }
       if (dp.y < g->layout.titleBar.bottom && dp.y >= 0.0f) return HTCAPTION;
       return HTCLIENT;
