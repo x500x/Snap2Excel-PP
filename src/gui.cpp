@@ -1,6 +1,9 @@
 // Fluent Design System (WinUI 3 style) Win32 + Direct2D + DirectComposition GUI
 // for the table recognition tool. Pure Windows API — no third-party UI frameworks.
 //
+// Layout: 3-Column Fluent Workspace
+//   [Left: Controls & Model Config] | [Middle: Interactive Image Preview] | [Right: Result DataGrid]
+//
 // Features:
 // - True Windows 11 Mica / Acrylic backdrop via DWM + DirectComposition (with opaque fallback)
 // - Dynamic Windows Accent Color & automatic/manual Light/Dark theme switching
@@ -8,7 +11,7 @@
 // - Custom title bar with Windows 11 Snap Layouts (HTMAXBUTTON) and proper maximized insets
 // - WinUI 3 elevation borders, smooth hover/press animations, and custom vector icons
 // - Real-time OLE IDropTarget drag & drop with visual drop overlay + Ctrl+V clipboard screenshot paste
-// - Interactive image preview (zoom, pan, fit-to-view) & draggable preview/table splitter
+// - Interactive image preview (zoom, pan, fit-to-view) & draggable vertical splitter
 // - Non-blocking Fluent InfoBar for warnings, status, copy feedback, and errors
 // - Sticky-header DataGrid with row numbers, cell selection, TSV clipboard copy, H/V scrollbars
 // - Full keyboard shortcuts (Ctrl+O, Ctrl+V, Ctrl+Enter/F5, Ctrl+S, Ctrl+C, Esc) & Cancel support
@@ -236,7 +239,6 @@ D2D1_COLOR_F queryWindowsAccent(bool dark) {
       float g = ((abgr >> 8) & 0xFF) / 255.0f;
       float b = ((abgr >> 16) & 0xFF) / 255.0f;
       float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-      // Ensure accent has strong contrast against the active theme surface.
       if (dark && lum < 0.42f) {
         r = std::min(1.0f, r * 0.65f + 0.35f);
         g = std::min(1.0f, g * 0.65f + 0.35f);
@@ -412,7 +414,7 @@ struct Ctrl {
   IconKind icon = IconKind::None;
   D2D1_RECT_F rect{};
   std::wstring label;
-  std::wstring captionLabel;  // field label above combo
+  std::wstring captionLabel;
   const ModelChoice* items = nullptr;
   int itemCount = 0;
   int sel = 0;
@@ -420,7 +422,7 @@ struct Ctrl {
   bool visible = true;
   bool hot = false;
   bool down = false;
-  float hoverAnim = 0.0f;  // 0..1 smooth hover state
+  float hoverAnim = 0.0f;
 };
 
 enum class InfoSeverity { None, Info, Warning, Success, Error };
@@ -452,8 +454,9 @@ class FluentDropTarget;
 struct AppState {
   HWND hwnd = nullptr;
   float dpi = 96.0f;
-  D2D1_SIZE_F clientDip{};  // Client size in DIPs
+  D2D1_SIZE_F clientDip{};
   UINT surfaceW = 0, surfaceH = 0;
+  float surfaceDpi = 0.0f;
 
   bool dark = false;
   bool manualThemeOverride = false;
@@ -465,14 +468,15 @@ struct AppState {
   // Direct3D / Direct2D / DirectComposition
   ID3D11Device* d3dDevice = nullptr;
   IDXGIDevice* dxgiDevice = nullptr;
+  IDXGIFactory2* dxgiFactory = nullptr;
+  IDXGISwapChain1* swapChain = nullptr;
   ID2D1Factory1* d2dFactory = nullptr;
   ID2D1Device* d2dDevice = nullptr;
   ID2D1DeviceContext* dc = nullptr;
   IDCompositionDevice* dcompDevice = nullptr;
   IDCompositionTarget* dcompTarget = nullptr;
   IDCompositionVisual* dcompVisual = nullptr;
-  IDCompositionSurface* dcompSurface = nullptr;
-  ID2D1Bitmap1* dcompBitmap = nullptr;
+  ID2D1Bitmap1* backBufferBmp = nullptr;
   ID2D1SolidColorBrush* brush = nullptr;
   ID2D1StrokeStyle* roundStroke = nullptr;
   ID2D1StrokeStyle* dashStroke = nullptr;
@@ -485,6 +489,7 @@ struct AppState {
   IDWriteTextFormat* fmtBodyStrong = nullptr;
   IDWriteTextFormat* fmtBodyCenter = nullptr;
   IDWriteTextFormat* fmtCaption = nullptr;
+  IDWriteTextFormat* fmtCaptionWrapCenter = nullptr;
   IDWriteTextFormat* fmtMicro = nullptr;
   IDWriteInlineObject* ellipsisSign = nullptr;
 
@@ -505,8 +510,8 @@ struct AppState {
   FluentDropTarget* dropTarget = nullptr;
   bool dragOver = false;
 
-  // Splitter
-  float splitRatio = 0.48f;
+  // Vertical Splitter (between middle preview and right result table)
+  float splitRatio = 0.46f;
   bool splitterHot = false;
   bool splitterDragging = false;
 
@@ -565,19 +570,22 @@ struct AppState {
     release(fmtBodyStrong);
     release(fmtBodyCenter);
     release(fmtCaption);
+    release(fmtCaptionWrapCenter);
     release(fmtMicro);
     release(dwrite);
     release(dashStroke);
     release(roundStroke);
     release(brush);
-    release(dcompBitmap);
-    release(dcompSurface);
+    if (dc) dc->SetTarget(nullptr);
+    release(backBufferBmp);
+    release(swapChain);
     release(dcompVisual);
     release(dcompTarget);
     release(dcompDevice);
     release(dc);
     release(d2dDevice);
     release(d2dFactory);
+    release(dxgiFactory);
     release(dxgiDevice);
     release(d3dDevice);
     release(previewBmp);
@@ -713,6 +721,13 @@ void createDeviceResources() {
   if (!g->d3dDevice) return;
 
   g->d3dDevice->QueryInterface(IID_PPV_ARGS(&g->dxgiDevice));
+  if (g->dxgiDevice) {
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(g->dxgiDevice->GetAdapter(&adapter))) {
+      adapter->GetParent(IID_PPV_ARGS(&g->dxgiFactory));
+      release(adapter);
+    }
+  }
   D2D1_FACTORY_OPTIONS options{};
   D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &options,
                     reinterpret_cast<void**>(&g->d2dFactory));
@@ -745,23 +760,32 @@ void createTextFormats() {
   if (!g->dwrite) return;
 
   auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align,
-                     IDWriteTextFormat** out) {
+                     DWRITE_WORD_WRAPPING wrap, IDWriteTextFormat** out) {
     g->dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
                                 DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", out);
     if (*out) {
-      (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+      (*out)->SetWordWrapping(wrap);
       (*out)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
       (*out)->SetTextAlignment(align);
     }
   };
 
-  makeFmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtTitle);
-  makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtSection);
-  makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtBody);
-  makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtBodyStrong);
-  makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &g->fmtBodyCenter);
-  makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtCaption);
-  makeFmt(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, &g->fmtMicro);
+  makeFmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtTitle);
+  makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtSection);
+  makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtBody);
+  makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtBodyStrong);
+  makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtBodyCenter);
+  makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtCaption);
+  makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+          DWRITE_WORD_WRAPPING_WRAP, &g->fmtCaptionWrapCenter);
+  makeFmt(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtMicro);
 
   if (g->fmtBody) {
     g->dwrite->CreateEllipsisTrimmingSign(g->fmtBody, &g->ellipsisSign);
@@ -777,15 +801,57 @@ void createTextFormats() {
 }
 
 void resizeSurface(UINT pxW, UINT pxH) {
-  if (!g->dcompDevice || pxW < 1 || pxH < 1) return;
-  if (pxW == g->surfaceW && pxH == g->surfaceH && g->dcompSurface) return;
-  release(g->dcompBitmap);
-  release(g->dcompSurface);
-  if (SUCCEEDED(g->dcompDevice->CreateSurface(pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM,
-                                              DXGI_ALPHA_MODE_PREMULTIPLIED, &g->dcompSurface))) {
-    g->dcompVisual->SetContent(g->dcompSurface);
+  if (!g->dcompDevice || !g->dxgiFactory || !g->dc || pxW < 1 || pxH < 1) return;
+  if (pxW == g->surfaceW && pxH == g->surfaceH && g->surfaceDpi == g->dpi && g->swapChain &&
+      g->backBufferBmp) {
+    return;
+  }
+
+  g->dc->SetTarget(nullptr);
+  release(g->backBufferBmp);
+
+  if (!g->swapChain) {
+    DXGI_SWAP_CHAIN_DESC1 scDesc{};
+    scDesc.Width = pxW;
+    scDesc.Height = pxH;
+    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scDesc.Stereo = FALSE;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.SampleDesc.Quality = 0;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.Scaling = DXGI_SCALING_STRETCH;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    if (FAILED(g->dxgiFactory->CreateSwapChainForComposition(g->dxgiDevice, &scDesc, nullptr,
+                                                             &g->swapChain))) {
+      return;
+    }
+    g->dcompVisual->SetContent(g->swapChain);
+    g->dcompDevice->Commit();
+  } else if (pxW != g->surfaceW || pxH != g->surfaceH) {
+    if (FAILED(g->swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
+      release(g->swapChain);
+      g->surfaceW = g->surfaceH = 0;
+      g->surfaceDpi = 0.0f;
+      return;
+    }
+  }
+
+  IDXGISurface* dxgiSurface = nullptr;
+  if (SUCCEEDED(g->swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface)))) {
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), g->dpi,
+        g->dpi);
+    g->dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &g->backBufferBmp);
+    release(dxgiSurface);
+  }
+
+  if (g->backBufferBmp) {
     g->surfaceW = pxW;
     g->surfaceH = pxH;
+    g->surfaceDpi = g->dpi;
   }
 }
 
@@ -807,7 +873,7 @@ void strokeRound(const D2D1_RECT_F& r, float radius, float width, const D2D1_COL
 
 void drawText(const std::wstring& text, IDWriteTextFormat* fmt, const D2D1_RECT_F& r,
               const D2D1_COLOR_F& color) {
-  if (!fmt || text.empty()) return;
+  if (!fmt || text.empty() || r.right <= r.left || r.bottom <= r.top) return;
   setBrush(color);
   g->dc->DrawTextW(text.c_str(), (UINT32)text.size(), fmt, r, g->brush,
                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -937,7 +1003,7 @@ void drawChevronDown(float cx, float cy, float size, const D2D1_COLOR_F& color) 
 }
 
 // ---------------------------------------------------------------------------
-// Controls Initialization & Responsive Layout (Pure DIPs)
+// Controls Initialization & 3-Column Responsive Layout (Pure DIPs)
 // ---------------------------------------------------------------------------
 Ctrl* findCtrl(int id) {
   for (Ctrl& c : g->controls) {
@@ -1038,6 +1104,7 @@ void layoutUI() {
   const float pad = 16.0f;
   const float sidebarW = 264.0f;
 
+  // Title bar
   g->layout.titleBar = D2D1::RectF(0, 0, W, titleH);
   g->layout.capClose = D2D1::RectF(W - capBtnW, 0, W, titleH);
   g->layout.capMax = D2D1::RectF(W - 2 * capBtnW, 0, W - capBtnW, titleH);
@@ -1048,13 +1115,12 @@ void layoutUI() {
                           titleH - 6.0f);
   }
 
-  // Left sidebar
+  // Column 1 (Left): Controls & Model Configuration (unchanged)
   g->layout.sidebar = D2D1::RectF(0, titleH, sidebarW, H);
   const float sx = pad;
   const float sw = sidebarW - 2 * pad;
   float y = titleH + 10.0f;
 
-  // Input action pair (side by side)
   const float halfW = (sw - 8.0f) * 0.5f;
   if (Ctrl* c = findCtrl(kCtrlOpenImage)) c->rect = D2D1::RectF(sx, y, sx + halfW, y + 36.0f);
   if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
@@ -1062,14 +1128,13 @@ void layoutUI() {
   }
   y += 36.0f + 16.0f;
 
-  // Model configuration card
   const float cardTop = y;
   const float innerX = sx + 12.0f;
   const float innerW = sw - 24.0f;
-  float cy = cardTop + 38.0f;  // space for card section title
+  float cy = cardTop + 38.0f;
 
   auto placeCombo = [&](int id) {
-    cy += 20.0f;  // caption above combo
+    cy += 20.0f;
     if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
     cy += 34.0f + 12.0f;
   };
@@ -1083,7 +1148,6 @@ void layoutUI() {
   cy += 32.0f + 12.0f;
   g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cy);
 
-  // Bottom action group (anchored to bottom of sidebar with minimum clearance)
   const float bottomGroupH = 42.0f + 10.0f + 36.0f + 8.0f + 36.0f;
   float by = std::max(cy + 16.0f, H - pad - bottomGroupH);
   if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 42.0f);
@@ -1092,12 +1156,12 @@ void layoutUI() {
   by += 36.0f + 8.0f;
   if (Ctrl* c = findCtrl(kCtrlCopyTable)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 36.0f);
 
-  // Right workspace
+  // Columns 2 & 3 workspace (Middle: Image Preview | Right: Result DataGrid)
   const float rx = sidebarW + 4.0f;
-  const float rw = W - rx - pad;
+  const float rw = std::max(320.0f, W - rx - pad);
   float ry = titleH + 10.0f;
 
-  // Optional Fluent InfoBar
+  // Optional Fluent InfoBar spanning across middle + right columns
   if (g->infoBar.visible()) {
     g->layout.infoBar = D2D1::RectF(rx, ry, rx + rw, ry + 40.0f);
     if (Ctrl* c = findCtrl(kCtrlInfoClose)) {
@@ -1108,38 +1172,46 @@ void layoutUI() {
     g->layout.infoBar = D2D1::RectF(0, 0, 0, 0);
   }
 
-  const float availH = std::max(260.0f, H - ry - pad);
-  const float splitterH = 12.0f;
-  const float minTop = 140.0f;
-  const float minBot = 160.0f;
-  float previewH = (availH - splitterH) * g->splitRatio;
-  previewH = std::clamp(previewH, minTop, std::max(minTop, availH - splitterH - minBot));
+  const float botY = H - pad;
+  const float splitterW = 12.0f;
+  const float minMidW = 250.0f;
+  const float minRightW = 280.0f;
+  const float cardHdrH = 42.0f;
 
-  g->layout.previewCard = D2D1::RectF(rx, ry, rx + rw, ry + previewH);
-  g->layout.previewHeader = D2D1::RectF(rx, ry, rx + rw, ry + 38.0f);
-  g->layout.previewCanvas = D2D1::RectF(rx + 1.0f, ry + 38.0f, rx + rw - 1.0f, ry + previewH - 1.0f);
+  float previewW = (rw - splitterW) * g->splitRatio;
+  previewW = std::clamp(previewW, minMidW, std::max(minMidW, rw - splitterW - minRightW));
 
-  // Preview toolbar buttons (right-aligned in previewHeader)
-  float zx = rx + rw - 10.0f;
-  const float zy1 = ry + 6.0f, zy2 = ry + 32.0f;
+  // Column 2 (Middle): Image Preview Card
+  const float midL = rx;
+  const float midR = rx + previewW;
+  g->layout.previewCard = D2D1::RectF(midL, ry, midR, botY);
+  g->layout.previewHeader = D2D1::RectF(midL, ry, midR, ry + cardHdrH);
+  g->layout.previewCanvas = D2D1::RectF(midL + 1.0f, ry + cardHdrH, midR - 1.0f, botY - 1.0f);
+
+  // Preview toolbar buttons (right-aligned inside previewHeader)
+  float zx = midR - 10.0f;
+  const float zy1 = ry + 8.0f, zy2 = ry + cardHdrH - 8.0f;
   if (Ctrl* c = findCtrl(kCtrlZoomIn)) {
     c->rect = D2D1::RectF(zx - 28.0f, zy1, zx, zy2);
     zx -= 32.0f;
   }
   if (Ctrl* c = findCtrl(kCtrlZoomFit)) {
-    c->rect = D2D1::RectF(zx - 54.0f, zy1, zx, zy2);
-    zx -= 58.0f;
+    c->rect = D2D1::RectF(zx - 52.0f, zy1, zx, zy2);
+    zx -= 56.0f;
   }
   if (Ctrl* c = findCtrl(kCtrlZoomOut)) {
     c->rect = D2D1::RectF(zx - 28.0f, zy1, zx, zy2);
   }
 
-  g->layout.splitter = D2D1::RectF(rx, ry + previewH, rx + rw, ry + previewH + splitterH);
+  // Vertical Splitter
+  g->layout.splitter = D2D1::RectF(midR, ry, midR + splitterW, botY);
 
-  const float tableTop = ry + previewH + splitterH;
-  g->layout.tableCard = D2D1::RectF(rx, tableTop, rx + rw, H - pad);
-  g->layout.tableHeader = D2D1::RectF(rx, tableTop, rx + rw, tableTop + 42.0f);
-  g->layout.tableBody = D2D1::RectF(rx + 1.0f, tableTop + 42.0f, rx + rw - 1.0f, H - pad - 1.0f);
+  // Column 3 (Right): Result DataGrid Card
+  const float rightL = midR + splitterW;
+  const float rightR = rx + rw;
+  g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
+  g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
+  g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
 
   syncControlStates();
 }
@@ -1353,7 +1425,6 @@ void pasteImageFromClipboard() {
   if (g->busy) return;
   if (!OpenClipboard(g->hwnd)) return;
 
-  // 1) Copied file(s) from File Explorer
   if (IsClipboardFormatAvailable(CF_HDROP)) {
     HDROP hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
     if (hDrop) {
@@ -1373,7 +1444,6 @@ void pasteImageFromClipboard() {
     }
   }
 
-  // 2) Screenshot bitmap (Win+Shift+S, PrtSc, browser copy image)
   if (IsClipboardFormatAvailable(CF_BITMAP)) {
     HBITMAP hBmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
     if (hBmp) {
@@ -1554,11 +1624,9 @@ void paintTitleBar() {
   g->dc->DrawLine(D2D1::Point2F(badge.left + 10.0f, gridBox.top),
                   D2D1::Point2F(badge.left + 10.0f, gridBox.bottom), g->brush, 1.1f);
 
-  // Title text
   const D2D1_COLOR_F titleCol = g->windowActive ? g->theme.textPrimary : g->theme.textTertiary;
   drawText(L"表格识别工具", g->fmtTitle, D2D1::RectF(46.0f, bar.top, 165.0f, bar.bottom), titleCol);
 
-  // Active file pill next to title
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
     float pillMaxRight = g->layout.capMin.left - 56.0f;
@@ -1573,7 +1641,6 @@ void paintTitleBar() {
     }
   }
 
-  // Native-style caption buttons (Min, Max/Restore, Close)
   auto paintCapBtn = [&](const D2D1_RECT_F& r, int btnId, bool isClose) {
     bool hot = (g->hotCaptionBtn == btnId);
     if (hot) {
@@ -1611,7 +1678,6 @@ void paintTitleBar() {
 }
 
 void paintSidebarSurface() {
-  // Subtle Fluent Settings Card for model selection
   const D2D1_RECT_F& mc = g->layout.modelCard;
   fillRound(mc, 8.0f, g->theme.cardFill);
   strokeRound(mc, 8.0f, 1.0f, g->theme.cardStroke);
@@ -1651,7 +1717,6 @@ void paintInfoBar() {
   fillRound(r, 6.0f, bg);
   strokeRound(r, 6.0f, 1.0f, g->theme.cardStroke);
 
-  // Severity badge circle
   float cy = (r.top + r.bottom) * 0.5f;
   float cx = r.left + 20.0f;
   setBrush(acc);
@@ -1673,22 +1738,19 @@ void paintPreviewCard() {
   fillRound(card, 8.0f, g->theme.cardFill);
   strokeRound(card, 8.0f, 1.0f, g->theme.cardStroke);
 
-  // Card header
   drawText(L"图片预览", g->fmtSection,
-           D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 90.0f, hdr.bottom),
+           D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
   if (g->imgPixelW > 0 && g->imgPixelH > 0) {
-    std::wstring meta = std::to_wstring(g->imgPixelW) + L" × " + std::to_wstring(g->imgPixelH) +
-                        L" px  ·  滚轮缩放，拖拽平移";
+    std::wstring meta = std::to_wstring(g->imgPixelW) + L" × " + std::to_wstring(g->imgPixelH);
     drawText(meta, g->fmtCaption,
-             D2D1::RectF(hdr.left + 86.0f, hdr.top, hdr.right - 140.0f, hdr.bottom),
+             D2D1::RectF(hdr.left + 84.0f, hdr.top, hdr.right - 134.0f, hdr.bottom),
              g->theme.textTertiary);
   }
   setBrush(g->theme.divider);
   g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
                   D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
 
-  // Update Zoom Fit button label with live percentage
   if (Ctrl* fitBtn = findCtrl(kCtrlZoomFit)) {
     if (g->previewFitMode) {
       fitBtn->label = L"适应";
@@ -1713,32 +1775,30 @@ void paintPreviewCard() {
     float cy = (canvas.top + canvas.bottom) * 0.5f + g->previewPanY;
     D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
 
-    // Subtle elevation frame behind image
     fillRound(D2D1::RectF(dst.left - 1, dst.top - 1, dst.right + 1, dst.bottom + 1), 2.0f,
               rgba(0, 0, 0, g->dark ? 0.35f : 0.08f));
     g->dc->DrawBitmap(g->previewBmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
   } else {
-    // Fluent empty-state drop zone
-    D2D1_RECT_F dz = D2D1::RectF(canvas.left + 20.0f, canvas.top + 16.0f, canvas.right - 20.0f,
-                                 canvas.bottom - 16.0f);
+    D2D1_RECT_F dz = D2D1::RectF(canvas.left + 18.0f, canvas.top + 18.0f, canvas.right - 18.0f,
+                                 canvas.bottom - 18.0f);
     strokeRound(dz, 8.0f, 1.25f, g->theme.cardStroke, g->dashStroke);
 
     float cx = (dz.left + dz.right) * 0.5f;
     float cy = (dz.top + dz.bottom) * 0.5f;
-    // Soft icon circle
-    fillRound(D2D1::RectF(cx - 22.0f, cy - 42.0f, cx + 22.0f, cy + 2.0f), 22.0f,
+    fillRound(D2D1::RectF(cx - 24.0f, cy - 52.0f, cx + 24.0f, cy - 4.0f), 24.0f,
               g->theme.accentSubtle);
-    drawIcon(IconKind::OpenFolder, cx, cy - 20.0f, 20.0f, g->theme.accent);
+    drawIcon(IconKind::OpenFolder, cx, cy - 28.0f, 22.0f, g->theme.accent);
 
     drawText(L"拖入表格图片到此处", g->fmtBodyCenter,
-             D2D1::RectF(dz.left, cy + 8.0f, dz.right, cy + 30.0f), g->theme.textPrimary);
-    drawText(L"或点击「打开图片」 / 按 Ctrl+V 直接粘贴截图（PNG · JPG · BMP · WebP）",
-             g->fmtBodyCenter, D2D1::RectF(dz.left + 12.0f, cy + 30.0f, dz.right - 12.0f, cy + 50.0f),
+             D2D1::RectF(dz.left + 12.0f, cy + 6.0f, dz.right - 12.0f, cy + 28.0f),
+             g->theme.textPrimary);
+    drawText(L"点击打开图片，或按 Ctrl+V 粘贴截图\n支持 PNG · JPG · BMP · WebP",
+             g->fmtCaptionWrapCenter,
+             D2D1::RectF(dz.left + 16.0f, cy + 32.0f, dz.right - 16.0f, cy + 72.0f),
              g->theme.textTertiary);
   }
   g->dc->PopAxisAlignedClip();
 
-  // Real-time drag-over overlay
   if (g->dragOver) {
     fillRound(card, 8.0f, g->theme.accentSubtle);
     strokeRound(D2D1::RectF(card.left + 1.0f, card.top + 1.0f, card.right - 1.0f, card.bottom - 1.0f),
@@ -1755,11 +1815,11 @@ void paintSplitter() {
   const D2D1_RECT_F& sp = g->layout.splitter;
   float cx = (sp.left + sp.right) * 0.5f;
   float cy = (sp.top + sp.bottom) * 0.5f;
-  float pillW = (g->splitterHot || g->splitterDragging) ? 56.0f : 36.0f;
+  float pillH = (g->splitterHot || g->splitterDragging) ? 56.0f : 36.0f;
   D2D1_COLOR_F col = g->splitterDragging
                          ? g->theme.accent
                          : (g->splitterHot ? g->theme.scrollThumbHover : g->theme.cardStroke);
-  fillRound(D2D1::RectF(cx - pillW * 0.5f, cy - 2.0f, cx + pillW * 0.5f, cy + 2.0f), 2.0f, col);
+  fillRound(D2D1::RectF(cx - 2.0f, cy - pillH * 0.5f, cx + 2.0f, cy + pillH * 0.5f), 2.0f, col);
 }
 
 void paintProgressRing(float cx, float cy, float radius) {
@@ -1805,18 +1865,17 @@ void paintTableCard() {
   fillRound(card, 8.0f, g->theme.cardFill);
   strokeRound(card, 8.0f, 1.0f, g->theme.cardStroke);
 
-  // Header left: title + status badge
   drawText(L"识别结果", g->fmtSection,
-           D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 88.0f, hdr.bottom),
+           D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
 
-  float statusX = hdr.left + 86.0f;
+  float statusX = hdr.left + 84.0f;
   float midY = (hdr.top + hdr.bottom) * 0.5f;
   if (g->busy) {
     paintProgressRing(statusX + 10.0f, midY, 8.0f);
     std::wstring st = g->progressStage.empty() ? L"正在识别…" : g->progressStage;
     if (!g->indeterminate) st += L"  " + std::to_wstring(g->progressPct) + L"%";
-    drawText(st, g->fmtCaption, D2D1::RectF(statusX + 26.0f, hdr.top, hdr.right - 16.0f, hdr.bottom),
+    drawText(st, g->fmtCaption, D2D1::RectF(statusX + 26.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
              g->theme.accent);
   } else if (!g->grid.empty()) {
     size_t rows = g->grid.size();
@@ -1827,12 +1886,14 @@ void paintTableCard() {
     fillRound(badge, 10.0f, g->theme.accentSubtle);
     drawText(badgeText, g->fmtMicro, badge, g->theme.accent);
 
-    drawText(L"单击选中单元格 · 双击复制内容 · Shift+滚轮横向滚动", g->fmtCaption,
-             D2D1::RectF(badge.right + 12.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
-             g->theme.textTertiary);
+    if (hdr.right - (badge.right + 12.0f) > 90.0f) {
+      drawText(L"双击单元格复制 · Shift+滚轮横向滚动", g->fmtCaption,
+               D2D1::RectF(badge.right + 10.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
+               g->theme.textTertiary);
+    }
   } else {
     drawText(g->progressStage.empty() ? L"就绪" : g->progressStage, g->fmtCaption,
-             D2D1::RectF(statusX, hdr.top, hdr.right - 16.0f, hdr.bottom), g->theme.textTertiary);
+             D2D1::RectF(statusX, hdr.top, hdr.right - 14.0f, hdr.bottom), g->theme.textTertiary);
   }
 
   // Header divider (or animated Fluent ProgressBar when busy)
@@ -1863,7 +1924,6 @@ void paintTableCard() {
                     D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
   }
 
-  // Empty grid state
   if (g->grid.empty()) {
     drawText(g->busy ? L"正在解析表格结构与文字内容…" : L"识别结果将显示在这里",
              g->fmtBodyCenter, body, g->theme.textTertiary);
@@ -1890,13 +1950,12 @@ void paintTableCard() {
   g->scrollX = std::clamp(g->scrollX, 0.0f, g->maxScrollX);
   g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
 
-  // Stretch columns proportionally if they are narrower than the viewport
   float colScale = (totalDataW > 0.0f && totalDataW < viewW) ? (viewW / totalDataW) : 1.0f;
 
   D2D1_RECT_F gridClip = D2D1::RectF(body.left, body.top, body.right - sbSize, body.bottom - sbSize);
   g->dc->PushAxisAlignedClip(gridClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-  // 1) Draw scrollable data rows (row index 1..N-1)
+  // 1) Scrollable data rows (row index 1..N-1)
   D2D1_RECT_F dataClip = D2D1::RectF(body.left, body.top + headerRowH, gridClip.right, gridClip.bottom);
   g->dc->PushAxisAlignedClip(dataClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -1915,7 +1974,6 @@ void paintTableCard() {
       g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rowH), g->brush);
     }
 
-    // Cells
     float x = body.left + gutterW - g->scrollX;
     for (size_t c = 0; c < g->colWidths.size(); ++c) {
       float cw = g->colWidths[c] * colScale;
@@ -1938,7 +1996,6 @@ void paintTableCard() {
       x += cw;
     }
 
-    // Sticky row-number gutter cell on the left
     setBrush(g->theme.gridHeaderFill);
     g->dc->FillRectangle(D2D1::RectF(body.left, y, body.left + gutterW, y + rowH), g->brush);
     drawText(std::to_wstring(row), g->fmtMicro,
@@ -1951,7 +2008,7 @@ void paintTableCard() {
   }
   g->dc->PopAxisAlignedClip();
 
-  // 2) Draw sticky header row (row 0)
+  // 2) Sticky header row (row 0)
   setBrush(g->theme.gridHeaderFill);
   g->dc->FillRectangle(D2D1::RectF(body.left, body.top, gridClip.right, body.top + headerRowH),
                        g->brush);
@@ -1974,7 +2031,7 @@ void paintTableCard() {
     }
     hx += cw;
   }
-  // Top-left corner cell (#)
+
   setBrush(g->theme.gridHeaderFill);
   g->dc->FillRectangle(D2D1::RectF(body.left, body.top, body.left + gutterW, body.top + headerRowH),
                        g->brush);
@@ -2039,7 +2096,6 @@ void paintControls() {
       fillRound(r, 5.0f, fill);
       strokeRound(r, 5.0f, 1.0f, (g->openCombo == i) ? g->theme.accent : g->theme.ctrlStroke);
 
-      // WinUI 3 bottom elevation accent line
       if (c.enabled && g->openCombo != i) {
         setBrush(g->theme.ctrlStrokeBottom);
         g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
@@ -2056,7 +2112,6 @@ void paintControls() {
       continue;
     }
 
-    // Buttons (Standard, Accent, Subtle, Danger)
     D2D1_COLOR_F fill = g->theme.ctrlFill;
     D2D1_COLOR_F stroke = g->theme.ctrlStroke;
     D2D1_COLOR_F fg = c.enabled ? g->theme.textPrimary : g->theme.textDisabled;
@@ -2100,7 +2155,6 @@ void paintControls() {
                       D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
     }
 
-    // Icon + Label centered nicely
     float cx = (r.left + r.right) * 0.5f;
     float cy = (r.top + r.bottom) * 0.5f;
     if (c.label.empty()) {
@@ -2132,7 +2186,6 @@ void paintComboPopup() {
   }
   g->layout.comboPopup = pop;
 
-  // Soft Fluent elevation shadow
   for (int k = 4; k >= 1; --k) {
     float spread = (float)k * 1.5f;
     fillRound(D2D1::RectF(pop.left - spread, pop.top - spread * 0.5f + 3.0f, pop.right + spread,
@@ -2151,7 +2204,6 @@ void paintComboPopup() {
     if (isHot || isSel) {
       fillRound(item, 4.0f, isHot ? g->theme.subtleHover : g->theme.cardFillSecondary);
     }
-    // Signature WinUI 3 vertical accent pill indicator on selected item
     if (isSel) {
       fillRound(D2D1::RectF(item.left + 2.0f, item.top + 8.0f, item.left + 5.0f, item.bottom - 8.0f),
                 1.5f, g->theme.accent);
@@ -2175,32 +2227,13 @@ void paint() {
   g->clientDip = D2D1::SizeF(pxW / scale, pxH / scale);
 
   resizeSurface(pxW, pxH);
-  if (!g->dcompSurface) return;
+  if (!g->swapChain || !g->backBufferBmp) return;
 
-  RECT fullRect = {0, 0, (LONG)pxW, (LONG)pxH};
-  POINT offset{};
-  IDXGISurface* dxgiSurface = nullptr;
-  if (FAILED(g->dcompSurface->BeginDraw(&fullRect, IID_PPV_ARGS(&dxgiSurface), &offset))) return;
-
-  // Bind DXGI surface with actual window DPI so all Direct2D & DirectWrite work in crisp DIPs.
-  D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-      D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), g->dpi, g->dpi);
-  release(g->dcompBitmap);
-  g->dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &g->dcompBitmap);
-  release(dxgiSurface);
-  if (!g->dcompBitmap) {
-    g->dcompSurface->EndDraw();
-    return;
-  }
-
-  g->dc->SetTarget(g->dcompBitmap);
+  g->dc->SetTarget(g->backBufferBmp);
   g->dc->SetDpi(g->dpi, g->dpi);
   g->dc->BeginDraw();
-  g->dc->SetTransform(D2D1::Matrix3x2F::Translation(offset.x / scale, offset.y / scale));
+  g->dc->SetTransform(D2D1::Matrix3x2F::Identity());
 
-  // Clear transparent when Mica/Acrylic is active so the OS backdrop shows through;
-  // otherwise clear to the solid Fluent theme fallback surface.
   g->dc->Clear(g->micaActive ? D2D1::ColorF(0, 0, 0, 0) : g->theme.windowFallback);
 
   paintTitleBar();
@@ -2215,14 +2248,14 @@ void paint() {
   HRESULT hr = g->dc->EndDraw();
   g->dc->SetTarget(nullptr);
   if (FAILED(hr)) {
-    release(g->dcompBitmap);
-    g->dcompSurface->EndDraw();
-    release(g->dcompSurface);
+    release(g->backBufferBmp);
+    release(g->swapChain);
     g->surfaceW = g->surfaceH = 0;
+    g->surfaceDpi = 0.0f;
+    InvalidateRect(g->hwnd, nullptr, FALSE);
     return;
   }
-  g->dcompSurface->EndDraw();
-  g->dcompDevice->Commit();
+  g->swapChain->Present(0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2307,7 +2340,6 @@ void applyBackdrop() {
   int corner = kCornerRound;
   DwmSetWindowAttribute(g->hwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
 
-  // Extend DWM glass/Mica sheet across the entire client area.
   MARGINS margins = {-1, -1, -1, -1};
   DwmExtendFrameIntoClientArea(g->hwnd, &margins);
 
@@ -2425,7 +2457,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
       float scale = g ? (g->dpi / 96.0f) : 1.0f;
-      mmi->ptMinTrackSize.x = (LONG)(840.0f * scale);
+      mmi->ptMinTrackSize.x = (LONG)(960.0f * scale);
       mmi->ptMinTrackSize.y = (LONG)(580.0f * scale);
       return 0;
     }
@@ -2472,7 +2504,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         r.left += frameX;
         r.right -= frameX;
         r.bottom -= frameY;
-        // Inset top edge only when maximized so the custom title bar never clips off-screen.
         if (IsZoomed(hwnd)) {
           r.top += frameY;
         }
@@ -2486,7 +2517,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      // Top resize border (since WM_NCCALCSIZE keeps top flush when restored)
       if (!IsZoomed(hwnd)) {
         const float border = 6.0f;
         bool top = dp.y < border;
@@ -2503,12 +2533,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (bottom) return HTBOTTOM;
       }
 
-      // Windows 11 Snap Layouts flyout on Maximize button!
       int cap = hitCaptionButton(dp.x, dp.y);
       if (cap == 2) return HTMAXBUTTON;
       if (cap != 0) return HTCLIENT;
 
-      // Keep title bar theme toggle interactive
       if (Ctrl* themeBtn = findCtrl(kCtrlThemeToggle)) {
         if (ptInRect(themeBtn->rect, dp.x, dp.y)) return HTCLIENT;
       }
@@ -2530,7 +2558,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_NCLBUTTONDOWN:
-      if (wParam == HTMAXBUTTON) return 0;  // handled on release for crisp feel + Snap Layouts
+      if (wParam == HTMAXBUTTON) return 0;
       return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     case WM_NCLBUTTONUP:
@@ -2576,9 +2604,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       bool dirty = false;
 
       if (g->splitterDragging) {
-        const float topY = g->layout.previewCard.top;
-        const float availH = std::max(260.0f, g->clientDip.height - topY - 16.0f - 12.0f);
-        g->splitRatio = std::clamp((dp.y - topY) / availH, 0.22f, 0.76f);
+        const float leftX = g->layout.previewCard.left;
+        const float rw = std::max(320.0f, (g->clientDip.width - 16.0f) - leftX);
+        const float availW = std::max(1.0f, rw - 12.0f);
+        g->splitRatio = std::clamp((dp.x - leftX - 6.0f) / availW, 0.25f, 0.72f);
         layoutUI();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -2745,7 +2774,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      // Click empty preview area to open image, or drag loaded image to pan
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         if (g->previewBmp) {
           g->panningPreview = true;
@@ -2759,7 +2787,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      // Click DataGrid cell to select
       int r = -1, c = -1;
       if (hitTableCell(dp.x, dp.y, r, c)) {
         g->selRow = r;
@@ -2832,7 +2859,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       D2D1_POINT_2F dp = clientPxToDip(pt);
       int delta = GET_WHEEL_DELTA_WPARAM(wParam);
 
-      // Zoom preview when cursor is over preview canvas
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         g->previewFitMode = false;
         float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
@@ -2841,7 +2867,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      // Scroll DataGrid (Shift+Wheel scrolls horizontally)
       if (!g->grid.empty() && ptInRect(g->layout.tableCard, dp.x, dp.y)) {
         float step = (delta > 0 ? -1.0f : 1.0f) * 64.0f;
         if (GetKeyState(VK_SHIFT) & 0x8000) {
@@ -2906,7 +2931,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ScreenToClient(hwnd, &pt);
         D2D1_POINT_2F dp = clientPxToDip(pt);
         if (g->splitterDragging || ptInRect(g->layout.splitter, dp.x, dp.y)) {
-          SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+          SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
           return TRUE;
         }
         if (g->panningPreview) {
@@ -3056,7 +3081,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   RegisterClassExW(&wc);
 
   HWND hwnd = CreateWindowExW(0, kClassName, L"表格识别工具", WS_OVERLAPPEDWINDOW,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 1200, 820, nullptr, nullptr, hInstance,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 1360, 820, nullptr, nullptr, hInstance,
                               nullptr);
   ShowWindow(hwnd, nCmdShow);
   UpdateWindow(hwnd);
