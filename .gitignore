@@ -1,0 +1,19 @@
+# Build output
+build/
+build_cmake/
+out/
+
+# Fetched models (tools/fetch_models.py)
+models/
+
+# Vendored binaries — reproducible from README.md / tools/ scripts
+third_party/paddle/
+third_party/third_party/
+third_party/opencv5_install/
+third_party/tars/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.dll
+*.lib

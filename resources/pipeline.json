@@ -1,0 +1,40 @@
+{
+  "structure": "SLANet_plus",
+  "det": "PP-OCRv6_medium_det",
+  "rec": "PP-OCRv6_small_rec",
+  "table_cls": "PP-LCNet_x1_0_table_cls",
+  "wired_cell_det": "RT-DETR-L_wired_table_cell_det",
+  "wireless_cell_det": "RT-DETR-L_wireless_table_cell_det",
+  "det_params": {
+    "limit_side_len": 960,
+    "limit_type": "max",
+    "max_side_limit": 4000,
+    "thresh": 0.3,
+    "box_thresh": 0.4,
+    "unclip_ratio": 1.5
+  },
+  "rec_params": {
+    "height": 48,
+    "max_width": 3200,
+    "mean": 0.5,
+    "std": 0.5,
+    "ctc_blank": 0,
+    "use_space_char": true
+  },
+  "cell_det": {
+    "threshold": 0.3,
+    "nms_iou": 0.3
+  },
+  "postprocess": {
+    "drop_empty_edge_rows": true,
+    "empty_row_tag": "<tr><td colspan=\"7\"></td></tr>"
+  },
+  "runtime": {
+    "enable_mkldnn": false,
+    "cpu_threads": 10,
+    "use_doc_orientation_classify": false,
+    "use_doc_unwarping": false,
+    "use_layout_detection": false,
+    "use_table_orientation_classify": false
+  }
+}

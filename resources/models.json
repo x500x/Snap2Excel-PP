@@ -1,0 +1,148 @@
+{
+  "cache_dir": "%LOCALAPPDATA%\\PPTableOCR\\models",
+  "url_template": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/{name}_infer.tar",
+  "models": [
+    {
+      "id": "SLANet_plus",
+      "dir": "SLANet_plus",
+      "type": "structure",
+      "display": "SLANet_plus (recommended)",
+      "size": 7997440,
+      "sha256": "68526c5c6573a8a17cdc14805e026f11c2545e42d89a1317bb58d3e1e4b58318",
+      "default": true
+    },
+    {
+      "id": "SLANet",
+      "dir": "SLANet",
+      "type": "structure",
+      "display": "SLANet",
+      "size": 7997440,
+      "sha256": "1d7760e385208f4e071e9c06052a71177cfa0d5f6556cfe3819f6c9c635f4de6"
+    },
+    {
+      "id": "SLANeXt_wired",
+      "dir": "SLANeXt_wired",
+      "type": "structure",
+      "display": "SLANeXt_wired (requires cell detection)",
+      "size": 365742080,
+      "sha256": "9803e7fb73f895846184ce18208503ca041b57f7d2cac6145bb302c76476f609"
+    },
+    {
+      "id": "SLANeXt_wireless",
+      "dir": "SLANeXt_wireless",
+      "type": "structure",
+      "display": "SLANeXt_wireless (requires cell detection)",
+      "size": 365742080,
+      "sha256": "54c24cdc3a170814e8eee75fc66179b0f09fc94d1b73093e1f9a28b48d1e4ce9"
+    },
+    {
+      "id": "PP-OCRv6_medium_det",
+      "dir": "PP-OCRv6_medium_det",
+      "type": "det",
+      "display": "PP-OCRv6_medium_det (recommended)",
+      "size": 62279680,
+      "sha256": "144d0621e059566e5086e228829171591c144c2deb07b2dad4962214fbabfcf7",
+      "default": true
+    },
+    {
+      "id": "PP-OCRv6_small_det",
+      "dir": "PP-OCRv6_small_det",
+      "type": "det",
+      "display": "PP-OCRv6_small_det (may miss small text)",
+      "size": 0,
+      "sha256": ""
+    },
+    {
+      "id": "PP-OCRv6_tiny_det",
+      "dir": "PP-OCRv6_tiny_det",
+      "type": "det",
+      "display": "PP-OCRv6_tiny_det",
+      "size": 1955840,
+      "sha256": "33a23c5e18d83208f9eeeccd00ed789af891786ac9255c83aeb2495b3db9ce63"
+    },
+    {
+      "id": "PP-OCRv5_server_det",
+      "dir": "PP-OCRv5_server_det",
+      "type": "det",
+      "display": "PP-OCRv5_server_det",
+      "size": 88340480,
+      "sha256": "22a33e0ba6a21425ea4192da03bf4395c9a0c67902bd924b7328fc859073045d"
+    },
+    {
+      "id": "PP-OCRv5_mobile_det",
+      "dir": "PP-OCRv5_mobile_det",
+      "type": "det",
+      "display": "PP-OCRv5_mobile_det",
+      "size": 4935680,
+      "sha256": ""
+    },
+    {
+      "id": "PP-OCRv6_small_rec",
+      "dir": "PP-OCRv6_small_rec",
+      "type": "rec",
+      "display": "PP-OCRv6_small_rec (recommended)",
+      "size": 21442560,
+      "sha256": "da460f968ce9f88325ac3a34fa302077d6e9b0dcefb16ba3137cd7796f879d06",
+      "default": true
+    },
+    {
+      "id": "PP-OCRv6_medium_rec",
+      "dir": "PP-OCRv6_medium_rec",
+      "type": "rec",
+      "display": "PP-OCRv6_medium_rec",
+      "size": 76851200,
+      "sha256": "4eecc1c6a4623765042e6fc15446da0da110b7d875b6b72b2d351d2b2dbd4da6"
+    },
+    {
+      "id": "PP-OCRv6_tiny_rec",
+      "dir": "PP-OCRv6_tiny_rec",
+      "type": "rec",
+      "display": "PP-OCRv6_tiny_rec",
+      "size": 4597760,
+      "sha256": "54403af57bc53981d3dce091c6c80dfc5ae30d58495541777126a54bac450604"
+    },
+    {
+      "id": "PP-OCRv5_server_rec",
+      "dir": "PP-OCRv5_server_rec",
+      "type": "rec",
+      "display": "PP-OCRv5_server_rec",
+      "size": 84869120,
+      "sha256": "d99be2ffd348943ab52876179168be4fb5b14f5f0812f2ae4c76d89ec2ea750a"
+    },
+    {
+      "id": "PP-OCRv5_mobile_rec",
+      "dir": "PP-OCRv5_mobile_rec",
+      "type": "rec",
+      "display": "PP-OCRv5_mobile_rec",
+      "size": 16834560,
+      "sha256": "566b9512b34e34a9f0db54d87b51fa5a0b9ed2cf1ab7e49728cc0b8b5a64f414"
+    },
+    {
+      "id": "PP-LCNet_x1_0_table_cls",
+      "dir": "PP-LCNet_x1_0_table_cls",
+      "type": "aux",
+      "display": "PP-LCNet_x1_0_table_cls",
+      "size": 6860800,
+      "sha256": "d00942b82838dd00b8a04f4db4f5cc0c146d27f4a56eb2fd3986de86e3e844bf",
+      "default": true
+    },
+    {
+      "id": "RT-DETR-L_wired_table_cell_det",
+      "dir": "RT-DETR-L_wired_table_cell_det",
+      "type": "aux",
+      "display": "RT-DETR-L_wired_table_cell_det",
+      "size": 129935360,
+      "sha256": "da4a5ec40f1d86fd00aa6dc739e8e9d18a575b9960c0798be3ec93c47025074d",
+      "default": true
+    },
+    {
+      "id": "RT-DETR-L_wireless_table_cell_det",
+      "dir": "RT-DETR-L_wireless_table_cell_det",
+      "type": "aux",
+      "display": "RT-DETR-L_wireless_table_cell_det",
+      "size": 129935360,
+      "sha256": "6f0a78b0444fb0e50f7762a78c15ca38df6402b814558ef00dbcb1f5fc2a5a3d",
+      "default": true
+    }
+  ]
+}
