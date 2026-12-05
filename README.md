@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.3.1%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-Apache%202.0-green)
 
-**Snap2Excel-PP** 是一款基于 Paddle Inference C++ 实现的离线表格图片识别工具。输入表格图片或剪贴板截图，即可输出与 PaddleX / PaddleOCR 逐单元格完全一致的 Excel（`.xlsx`）文件，同时支持一键写入 WPS 或复制为 TSV。项目提供原生 Win32 + Direct2D 图形界面（`table_rec_gui`）与命令行工具（`table_rec`），零 Python 运行时依赖。
+**Snap2Excel-PP** 是一款基于 Paddle Inference C++ 实现的离线表格图片识别工具。输入表格图片或剪贴板截图，即可输出与 PaddleX / PaddleOCR 逐单元格完全一致的 Excel（`.xlsx`）文件，同时支持一键写入 WPS 或复制为 TSV。项目提供原生 Win32 + Direct2D 图形界面（`Snap2Excel-PP.exe`）与命令行工具（`Snap2Excel-PP-cli.exe`），零 Python 运行时依赖。
 
 ![Snap2Excel-PP 图形界面](assets/screenshot.png)
 
@@ -27,7 +27,7 @@ python tools\fetch_models.py
 ### 2. 使用图形界面（GUI）
 
 ```bat
-build\table_rec_gui.exe --models models
+build\Snap2Excel-PP.exe --models models
 ```
 
 > 未指定 `--models` 时，程序会依次查找可执行文件同级目录的 `models\` 以及上一级目录的 `models\`（即仓库根目录）。
@@ -42,7 +42,7 @@ build\table_rec_gui.exe --models models
 **脚本化调用（适用于自动化测试与批处理）：**
 
 ```bat
-build\table_rec_gui.exe --models models --image table.png --run 1 --export result.xlsx
+build\Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
 ```
 
 指定 `--export` 后，程序将在识别完成并写出 `.xlsx` 文件后自动退出。
@@ -50,7 +50,7 @@ build\table_rec_gui.exe --models models --image table.png --run 1 --export resul
 ### 3. 使用命令行（CLI）
 
 ```bat
-build\table_rec.exe table.png --models models --out result.xlsx
+build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
 
 ## 默认推荐模型组合
@@ -77,8 +77,8 @@ build\table_rec.exe table.png --models models --out result.xlsx
 
 ```bat
 set PADDLEOCR_TOKEN=你的token
-build\table_rec.exe table.png --models models --cloud PP-OCRv6 --out result.xlsx
-build\table_rec_gui.exe --models models --image table.png --cloud PP-OCRv6 --run 1 --export result.xlsx
+build\Snap2Excel-PP-cli.exe table.png --models models --cloud PP-OCRv6 --out result.xlsx
+build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run 1 --export result.xlsx
 ```
 
 **注意事项：**
@@ -108,8 +108,8 @@ build\table_rec_gui.exe --models models --image table.png --cloud PP-OCRv6 --run
 
 ```bat
 rem 方式 1：直接使用 MSVC 命令行脚本
-build.bat        rem 构建 CLI -> build\table_rec.exe
-build_gui.bat    rem 构建 GUI -> build\table_rec_gui.exe
+build.bat        rem 构建 CLI -> build\Snap2Excel-PP-cli.exe
+build_gui.bat    rem 构建 GUI -> build\Snap2Excel-PP.exe
 
 rem 方式 2：使用 CMake（Ninja + cl）一次性构建两个目标
 build_cmake.bat

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(table_rec CXX)
+project(Snap2Excel-PP CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,10 +42,12 @@ target_link_libraries(table_rec_core PUBLIC
 
 # Command-line tool.
 add_executable(table_rec src/main.cpp)
+set_target_properties(table_rec PROPERTIES OUTPUT_NAME "Snap2Excel-PP-cli")
 target_link_libraries(table_rec PRIVATE table_rec_core)
 
 # Win32 + Direct2D GUI. app.rc embeds resources/app.ico as the window/exe icon.
 add_executable(table_rec_gui WIN32 src/gui.cpp resources/app.rc)
+set_target_properties(table_rec_gui PROPERTIES OUTPUT_NAME "Snap2Excel-PP")
 target_compile_definitions(table_rec_gui PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(table_rec_gui PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(table_rec_gui PRIVATE
