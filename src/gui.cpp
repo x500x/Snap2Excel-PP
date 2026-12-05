@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -89,6 +90,7 @@ constexpr int kCtrlPasteImage = 102;
 constexpr int kCtrlComboStruct = 103;
 constexpr int kCtrlComboDet = 104;
 constexpr int kCtrlComboRec = 105;
+constexpr int kCtrlComboSource = 118;
 constexpr int kCtrlResetModels = 106;
 constexpr int kCtrlRunOrCancel = 107;
 constexpr int kCtrlExportXlsx = 108;
@@ -391,6 +393,12 @@ const ModelChoice kRec[] = {
     {L"PP-OCRv6_tiny_rec", L"PP-OCRv6_tiny_rec"},
     {L"PP-OCRv5_server_rec", L"PP-OCRv5_server_rec"},
     {L"PP-OCRv5_mobile_rec", L"PP-OCRv5_mobile_rec"},
+};
+
+const ModelChoice kSource[] = {
+    {L"本地模型（默认）", L"local"},
+    {L"云端 PP-OCRv6", L"PP-OCRv6"},
+    {L"云端 PP-OCRv5", L"PP-OCRv5"},
 };
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1076,7 @@ void initControls() {
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Standard, IconKind::Clipboard);
+  addCombo(kCtrlComboSource, L"文本来源", kSource, ARRAYSIZE(kSource));
   addCombo(kCtrlComboStruct, L"表格结构识别", kStructure, ARRAYSIZE(kStructure));
   addCombo(kCtrlComboDet, L"文本检测", kDet, ARRAYSIZE(kDet));
   addCombo(kCtrlComboRec, L"文本识别", kRec, ARRAYSIZE(kRec));
@@ -1092,12 +1101,15 @@ void syncControlStates() {
 
   const bool hasImg = !g->imagePath.empty();
   const bool hasGrid = !g->grid.empty();
+  bool cloud = false;
+  if (Ctrl* c = findCtrl(kCtrlComboSource)) cloud = (c->sel > 0);
 
   setState(kCtrlOpenImage, !g->busy);
   setState(kCtrlPasteImage, !g->busy);
+  setState(kCtrlComboSource, !g->busy);
   setState(kCtrlComboStruct, !g->busy);
-  setState(kCtrlComboDet, !g->busy);
-  setState(kCtrlComboRec, !g->busy);
+  setState(kCtrlComboDet, !g->busy && !cloud);
+  setState(kCtrlComboRec, !g->busy && !cloud);
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
@@ -1185,6 +1197,7 @@ void layoutUI() {
     if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
     cy += 34.0f + 8.0f;
   };
+  placeCombo(kCtrlComboSource);
   placeCombo(kCtrlComboStruct);
   placeCombo(kCtrlComboDet);
   placeCombo(kCtrlComboRec);
@@ -1831,6 +1844,20 @@ void startRecognition() {
   dirs.tableCls = join("PP-LCNet_x1_0_table_cls");
   dirs.wiredCell = join("RT-DETR-L_wired_table_cell_det");
   dirs.wirelessCell = join("RT-DETR-L_wireless_table_cell_det");
+
+  const std::wstring source = selDir(kCtrlComboSource, kSource, ARRAYSIZE(kSource));
+  if (source != L"local") {
+    const char* token = std::getenv("PADDLEOCR_TOKEN");
+    if (!token || !*token) {
+      setInfoBar(InfoSeverity::Error,
+                 L"未设置 PADDLEOCR_TOKEN 环境变量，无法使用云端识别。");
+      return;
+    }
+    dirs.useCloudOcr = true;
+    dirs.cloudToken = token;
+    dirs.cloudModel = wideToUtf8(source);
+  }
+
   std::string image8 = wideToUtf8(g->imagePath);
 
   g->busy = true;
@@ -2660,6 +2687,7 @@ void onCommand(int id) {
       for (Ctrl& c : g->controls) {
         if (c.kind == CtrlKind::Combo) c.sel = 0;
       }
+      syncControlStates();
       setInfoBar(InfoSeverity::Info, L"已恢复为推荐模型组合。");
       break;
     case kCtrlRunOrCancel:
@@ -2719,6 +2747,15 @@ void onSelectComboItem(int comboIdx, int item) {
   Ctrl& c = g->controls[comboIdx];
   if (item < 0 || item >= c.itemCount) return;
   c.sel = item;
+  if (c.id == kCtrlComboSource) {
+    if (item > 0) {
+      setInfoBar(InfoSeverity::Info,
+                 L"云端模式：图片将上传至百度 AI Studio；请设置 PADDLEOCR_TOKEN 环境变量。");
+    } else {
+      setInfoBar(InfoSeverity::Info, L"已切换回本地模型。");
+    }
+    syncControlStates();
+  }
   if (c.id == kCtrlComboDet && item == 1) {
     setInfoBar(InfoSeverity::Warning, L"提示：PP-OCRv6_small_det 对小字号文本可能漏检，建议使用 medium_det。");
   }
@@ -3405,6 +3442,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   if (!imageArg.empty()) {
     loadImageFromPath(imageArg);
     g->autoExportPath = argValue(lpCmdLine, L"--export");
+    std::wstring cloudArg = argValue(lpCmdLine, L"--cloud");
+    if (!cloudArg.empty()) {
+      initControls();
+      if (Ctrl* c = findCtrl(kCtrlComboSource)) {
+        for (int i = 0; i < c->itemCount; ++i) {
+          if (cloudArg == c->items[i].dir) {
+            c->sel = i;
+            break;
+          }
+        }
+        syncControlStates();
+      }
+    }
     if (argValue(lpCmdLine, L"--run") == L"1") startRecognition();
   }
 

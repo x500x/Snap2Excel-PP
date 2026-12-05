@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "cloud_ocr.h"
 #include "pipeline.h"
 
 namespace tr {
@@ -18,6 +19,7 @@ struct Recognizer::Impl {
   std::unique_ptr<CellDetModel> cellWired;
   std::unique_ptr<CellDetModel> cellWireless;
   std::unique_ptr<OcrPipeline> ocr;
+  std::unique_ptr<CloudOcr> cloudOcr;
 };
 
 Recognizer::Recognizer(const ModelDirs& dirs) : impl_(std::make_shared<Impl>()) {
@@ -25,7 +27,10 @@ Recognizer::Recognizer(const ModelDirs& dirs) : impl_(std::make_shared<Impl>()) 
   impl_->structure = std::make_unique<StructModel>(dirs.structure);
   impl_->cellWired = std::make_unique<CellDetModel>(dirs.wiredCell);
   impl_->cellWireless = std::make_unique<CellDetModel>(dirs.wirelessCell);
-  impl_->ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec);
+  if (dirs.useCloudOcr)
+    impl_->cloudOcr = std::make_unique<CloudOcr>(dirs.cloudToken, dirs.cloudModel);
+  else
+    impl_->ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec);
 }
 
 namespace {
@@ -50,7 +55,9 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   TableResult result;
 
   report(8, L"文本检测与识别");
-  std::vector<OcrBox> ocrBoxes = impl_->ocr->run(bgr);
+  std::vector<OcrBox> ocrBoxes = impl_->cloudOcr
+                                     ? impl_->cloudOcr->run(bgr, progress, cancel)
+                                     : impl_->ocr->run(bgr);
   checkCancel(cancel);
 
   report(55, L"表格分类");

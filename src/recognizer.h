@@ -16,6 +16,12 @@ struct ModelDirs {
   std::string tableCls;    // PP-LCNet_x1_0_table_cls
   std::string wiredCell;   // RT-DETR-L_wired_table_cell_det
   std::string wirelessCell;  // RT-DETR-L_wireless_table_cell_det
+
+  // Optional cloud OCR (PP-OCRv5 / PP-OCRv6). When enabled, det/rec are not loaded
+  // and the OCR stage calls the PaddleOCR AI Studio API instead.
+  bool useCloudOcr = false;
+  std::string cloudToken;
+  std::string cloudModel = "PP-OCRv6";
 };
 
 struct TableResult {

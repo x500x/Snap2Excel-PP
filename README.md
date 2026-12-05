@@ -26,6 +26,7 @@ src/
   models.h        DB 文本检测、CTC 文本识别、SLANet 表格结构模型（含前后处理）
   pipeline.h      表格分类、RT-DETR 单元格检测、OCR 流水线、单元格↔文本匹配、HTML 生成
   recognizer.h/.cpp  可复用的端到端流水线（CLI 与 GUI 共用）
+  cloud_ocr.h/.cpp   可选云端 OCR（PaddleOCR AI Studio 异步任务 API）
   xlsx.h          无依赖的 XLSX 写出器（inline string + stored ZIP）
   main.cpp        CLI 入口
   gui.cpp         Win32 + Direct2D 图形界面
@@ -112,6 +113,38 @@ build\table_rec_gui.exe --models models --image 图片.png --run 1 --export 结�
 | 单元格检测 | RT-DETR-L_wired/wireless_table_cell_det（threshold 0.3，NMS IoU 0.3） |
 | 文档方向/矫正/版面 | 关闭 |
 | MKLDNN | 关闭 |
+
+## 云端识别（可选）
+
+默认完全离线。也可以在 GUI 的「文本来源」里选择 `云端 PP-OCRv6` / `云端 PP-OCRv5`，
+或用 CLI 的 `--cloud`，把**文本检测 + 文本识别**换成 PaddleOCR AI Studio 的异步 API；
+表格结构、表格分类、单元格检测仍然在本地运行。
+
+1. 在 [AI Studio 访问令牌](https://aistudio.baidu.com/account/accessToken) 获取 Token。
+2. 设置环境变量后启动 GUI：
+
+   ```bat
+   set PADDLEOCR_TOKEN=你的token
+   build\table_rec_gui.exe --models models
+   ```
+
+3. CLI / GUI 脚本化模式：
+
+   ```bat
+   set PADDLEOCR_TOKEN=你的token
+   build\table_rec.exe 图片.png --models models --cloud PP-OCRv6 --out 结果.xlsx
+   build\table_rec_gui.exe --models models --image 图片.png --cloud PP-OCRv6 --run 1 --export 结果.xlsx
+   ```
+
+注意：
+
+- PP-OCRv6 对相邻表头文本的切分通常优于 PP-OCRv5；实测同一张图，PP-OCRv6 云端 +
+  本地结构可与 golden 逐格一致，PP-OCRv5 会把相邻表头粘成一行。
+- PP-OCRv6 高峰时段可能长时间排队（提交返回 `10010`，或任务长时间 `pending`）。
+  客户端会短暂重试并显示排队状态，可随时取消；10 分钟未完成会提示改用 PP-OCRv5 或本地。
+- 每个模型每日 20000 页配额；本地上传单文件 ≤ 50 MB；队列满/超配额返回 429。
+- 图片会上传至百度 AI Studio，请勿用于敏感数据。
+- 云端结果不保证与本地 golden test 逐格一致；`run_golden.bat` 仍然只跑本地模型。
 
 ## Golden test
 

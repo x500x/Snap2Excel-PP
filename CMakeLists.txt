@@ -14,6 +14,7 @@ set(OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opencv5_install")
 # Recognition core shared by the CLI and the GUI.
 add_library(table_rec_core STATIC
   src/recognizer.cpp
+  src/cloud_ocr.cpp
   third_party/clipper.cpp)
 
 target_include_directories(table_rec_core PUBLIC
@@ -30,12 +31,13 @@ target_link_directories(table_rec_core PUBLIC
 target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/MT /O2>)
 # Our sources are UTF-8 (Chinese UI strings); clipper.cpp is Latin-1, so /utf-8 is applied
 # per source file rather than per target.
-set_source_files_properties(src/recognizer.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")
+set_source_files_properties(src/recognizer.cpp src/cloud_ocr.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")
 
 target_link_libraries(table_rec_core PUBLIC
   paddle_inference common phi
   opencv_imgcodecs500 opencv_imgproc500 opencv_geometry500
   opencv_flann500 opencv_features500 opencv_core500
+  winhttp
   libjpeg-turbo libpng zlib libclapack)
 
 # Command-line tool.
@@ -50,15 +52,16 @@ target_link_libraries(table_rec_gui PRIVATE
   table_rec_core
   user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs)
 
-# Runtime DLLs from Paddle Inference must sit next to each exe.
-foreach(target table_rec table_rec_gui)
-  add_custom_command(TARGET ${target} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${PADDLE_ROOT}/lib" "$<TARGET_FILE_DIR:${target}>"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/onednn/lib"
-      "$<TARGET_FILE_DIR:${target}>"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib"
-      "$<TARGET_FILE_DIR:${target}>")
-endforeach()
+# Runtime DLLs from Paddle Inference must sit next to each exe. Copy once after both
+# targets are linked; per-target POST_BUILD copies race when Ninja builds in parallel.
+add_custom_target(copy_runtime_dlls ALL
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${PADDLE_ROOT}/lib" "${CMAKE_BINARY_DIR}"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/onednn/lib"
+    "${CMAKE_BINARY_DIR}"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib"
+    "${CMAKE_BINARY_DIR}"
+  DEPENDS table_rec table_rec_gui
+  COMMENT "Copying Paddle runtime DLLs")
