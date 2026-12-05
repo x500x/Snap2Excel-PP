@@ -26,6 +26,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <wincrypt.h>
 #include <dwmapi.h>
 #include <d2d1_1.h>
 #include <dcomp.h>
@@ -64,6 +65,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "crypt32.lib")
 
 namespace {
 
@@ -91,6 +93,7 @@ constexpr int kCtrlComboStruct = 103;
 constexpr int kCtrlComboDet = 104;
 constexpr int kCtrlComboRec = 105;
 constexpr int kCtrlComboSource = 118;
+constexpr int kCtrlCloudToken = 119;
 constexpr int kCtrlResetModels = 106;
 constexpr int kCtrlRunOrCancel = 107;
 constexpr int kCtrlExportXlsx = 108;
@@ -1080,6 +1083,7 @@ void initControls() {
   addCombo(kCtrlComboStruct, L"表格结构识别", kStructure, ARRAYSIZE(kStructure));
   addCombo(kCtrlComboDet, L"文本检测", kDet, ARRAYSIZE(kDet));
   addCombo(kCtrlComboRec, L"文本识别", kRec, ARRAYSIZE(kRec));
+  addBtn(kCtrlCloudToken, L"Token", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
@@ -1110,6 +1114,7 @@ void syncControlStates() {
   setState(kCtrlComboStruct, !g->busy);
   setState(kCtrlComboDet, !g->busy && !cloud);
   setState(kCtrlComboRec, !g->busy && !cloud);
+  setState(kCtrlCloudToken, !g->busy);
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
@@ -1198,6 +1203,12 @@ void layoutUI() {
     cy += 34.0f + 8.0f;
   };
   placeCombo(kCtrlComboSource);
+  if (Ctrl* c = findCtrl(kCtrlComboSource)) {
+    const float btnW = 58.0f;
+    c->rect.right = innerX + innerW - btnW - 6.0f;
+    if (Ctrl* b = findCtrl(kCtrlCloudToken))
+      b->rect = D2D1::RectF(c->rect.right + 6.0f, c->rect.top, innerX + innerW, c->rect.bottom);
+  }
   placeCombo(kCtrlComboStruct);
   placeCombo(kCtrlComboDet);
   placeCombo(kCtrlComboRec);
@@ -1302,6 +1313,130 @@ void clearInfoBar() {
   g->infoBar.message.clear();
   layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------------------
+// Cloud token storage & dialog
+// ---------------------------------------------------------------------------
+constexpr const wchar_t* kSettingsKey = L"Software\\PPTableOCR";
+constexpr const wchar_t* kTokenValue = L"CloudToken";
+
+std::string loadCloudToken() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+    return {};
+  DWORD type = 0, size = 0;
+  if (RegQueryValueExW(key, kTokenValue, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+      type != REG_BINARY || size == 0) {
+    RegCloseKey(key);
+    return {};
+  }
+  std::vector<BYTE> blob(size);
+  if (RegQueryValueExW(key, kTokenValue, nullptr, nullptr, blob.data(), &size) != ERROR_SUCCESS) {
+    RegCloseKey(key);
+    return {};
+  }
+  RegCloseKey(key);
+
+  DATA_BLOB in{(DWORD)size, blob.data()};
+  DATA_BLOB out{};
+  if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    return {};
+  std::string token((const char*)out.pbData, out.cbData);
+  LocalFree(out.pbData);
+  return token;
+}
+
+bool saveCloudToken(const std::string& token) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS)
+    return false;
+  bool ok = true;
+  if (token.empty()) {
+    RegDeleteValueW(key, kTokenValue);
+  } else {
+    DATA_BLOB in{(DWORD)token.size(), (BYTE*)token.data()};
+    DATA_BLOB out{};
+    if (CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+      ok = RegSetValueExW(key, kTokenValue, 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
+      LocalFree(out.pbData);
+    } else {
+      ok = false;
+    }
+  }
+  RegCloseKey(key);
+  return ok;
+}
+
+struct TokenDialogState {
+  std::string token;
+  bool saved = false;
+};
+
+INT_PTR CALLBACK tokenDialogProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case WM_INITDIALOG: {
+      auto* state = reinterpret_cast<TokenDialogState*>(lParam);
+      SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)state);
+      SetDlgItemTextW(dlg, IDC_CLOUD_TOKEN_EDIT, utf8ToWide(state->token).c_str());
+      RECT r{}, pr{};
+      GetWindowRect(dlg, &r);
+      GetWindowRect(g->hwnd, &pr);
+      const int w = r.right - r.left, h = r.bottom - r.top;
+      SetWindowPos(dlg, nullptr, pr.left + ((pr.right - pr.left) - w) / 2,
+                   pr.top + ((pr.bottom - pr.top) - h) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+      return TRUE;
+    }
+    case WM_COMMAND:
+      switch (LOWORD(wParam)) {
+        case IDOK: {
+          auto* state =
+              reinterpret_cast<TokenDialogState*>(GetWindowLongPtrW(dlg, GWLP_USERDATA));
+          wchar_t buf[4096] = L"";
+          GetDlgItemTextW(dlg, IDC_CLOUD_TOKEN_EDIT, buf, ARRAYSIZE(buf));
+          if (state) {
+            state->token = wideToUtf8(buf);
+            state->saved = true;
+          }
+          EndDialog(dlg, IDOK);
+          return TRUE;
+        }
+        case IDCANCEL:
+          EndDialog(dlg, IDCANCEL);
+          return TRUE;
+        case IDC_CLOUD_TOKEN_SHOW:
+          if (HIWORD(wParam) == BN_CLICKED) {
+            const bool show = IsDlgButtonChecked(dlg, IDC_CLOUD_TOKEN_SHOW) == BST_CHECKED;
+            SendDlgItemMessageW(dlg, IDC_CLOUD_TOKEN_EDIT, EM_SETPASSWORDCHAR,
+                                show ? 0 : 0x25CF, 0);
+            InvalidateRect(GetDlgItem(dlg, IDC_CLOUD_TOKEN_EDIT), nullptr, TRUE);
+          }
+          return TRUE;
+      }
+      break;
+  }
+  return FALSE;
+}
+
+void showCloudTokenDialog() {
+  TokenDialogState state;
+  state.token = loadCloudToken();
+  if (state.token.empty()) {
+    const char* env = std::getenv("PADDLEOCR_TOKEN");
+    if (env && *env) state.token = env;
+  }
+  if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_CLOUD_TOKEN), g->hwnd,
+                      tokenDialogProc, (LPARAM)&state) != IDOK)
+    return;
+  if (!saveCloudToken(state.token)) {
+    setInfoBar(InfoSeverity::Error, L"Token 保存失败。");
+    return;
+  }
+  if (state.token.empty())
+    setInfoBar(InfoSeverity::Info, L"已清除云端 Token。");
+  else
+    setInfoBar(InfoSeverity::Success, L"云端 Token 已保存（DPAPI 加密）。");
 }
 
 void ensureAnimTimer() {
@@ -1847,14 +1982,19 @@ void startRecognition() {
 
   const std::wstring source = selDir(kCtrlComboSource, kSource, ARRAYSIZE(kSource));
   if (source != L"local") {
-    const char* token = std::getenv("PADDLEOCR_TOKEN");
-    if (!token || !*token) {
+    std::string token = loadCloudToken();
+    if (token.empty()) {
+      const char* env = std::getenv("PADDLEOCR_TOKEN");
+      if (env && *env) token = env;
+    }
+    if (token.empty()) {
       setInfoBar(InfoSeverity::Error,
-                 L"未设置 PADDLEOCR_TOKEN 环境变量，无法使用云端识别。");
+                 L"未设置云端 Token。请在「Token」中填写，或设置 PADDLEOCR_TOKEN。");
+      showCloudTokenDialog();
       return;
     }
     dirs.useCloudOcr = true;
-    dirs.cloudToken = token;
+    dirs.cloudToken = std::move(token);
     dirs.cloudModel = wideToUtf8(source);
   }
 
@@ -2683,6 +2823,9 @@ void onCommand(int id) {
     case kCtrlPasteImage:
       pasteImageFromClipboard();
       break;
+    case kCtrlCloudToken:
+      showCloudTokenDialog();
+      break;
     case kCtrlResetModels:
       for (Ctrl& c : g->controls) {
         if (c.kind == CtrlKind::Combo) c.sel = 0;
@@ -2750,7 +2893,7 @@ void onSelectComboItem(int comboIdx, int item) {
   if (c.id == kCtrlComboSource) {
     if (item > 0) {
       setInfoBar(InfoSeverity::Info,
-                 L"云端模式：图片将上传至百度 AI Studio；请设置 PADDLEOCR_TOKEN 环境变量。");
+                 L"云端模式：图片将上传至百度 AI Studio；点击「Token」填写访问令牌。");
     } else {
       setInfoBar(InfoSeverity::Info, L"已切换回本地模型。");
     }
@@ -3235,6 +3378,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (ctrlDown && wParam == 'O' && !g->busy) {
         openImageDialog();
+        return 0;
+      }
+      if (ctrlDown && wParam == 'T' && !g->busy) {
+        showCloudTokenDialog();
         return 0;
       }
       if (ctrlDown && wParam == 'V' && !g->busy) {

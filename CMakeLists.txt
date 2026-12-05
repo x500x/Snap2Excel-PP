@@ -50,7 +50,7 @@ target_compile_definitions(table_rec_gui PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(table_rec_gui PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(table_rec_gui PRIVATE
   table_rec_core
-  user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs)
+  user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs crypt32)
 
 # Runtime DLLs from Paddle Inference must sit next to each exe. Copy once after both
 # targets are linked; per-target POST_BUILD copies race when Ninja builds in parallel.
