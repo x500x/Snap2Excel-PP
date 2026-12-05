@@ -95,7 +95,6 @@ constexpr int kCtrlComboDet = 104;
 constexpr int kCtrlComboRec = 105;
 constexpr int kCtrlComboSource = 118;
 constexpr int kCtrlCloudTokenEdit = 119;
-constexpr int kCtrlCloudTokenShow = 120;
 constexpr int kCtrlCloudTokenSave = 121;
 constexpr int kCtrlResetModels = 106;
 constexpr int kCtrlRunOrCancel = 107;
@@ -480,6 +479,9 @@ enum class IconKind {
   Moon,
   Close,
   Pin,
+  Eye,
+  EyeOff,
+  Check,
 };
 
 struct Ctrl {
@@ -500,6 +502,7 @@ struct Ctrl {
   bool focused = false;
   int caret = 0;
   bool masked = true;
+  bool eyeHot = false;   // pointer over the inline reveal glyph
   bool hot = false;
   bool down = false;
   float hoverAnim = 0.0f;
@@ -1100,6 +1103,24 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       sw, st);
       break;
     }
+    case IconKind::Eye:
+    case IconKind::EyeOff: {
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.92f, h * 0.58f), g->brush, sw,
+                         st);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.24f, h * 0.24f), g->brush);
+      if (kind == IconKind::EyeOff) {
+        g->dc->DrawLine(D2D1::Point2F(cx - h * 0.95f, cy + h * 0.75f),
+                        D2D1::Point2F(cx + h * 0.95f, cy - h * 0.75f), g->brush, sw, st);
+      }
+      break;
+    }
+    case IconKind::Check: {
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.6f, cy + h * 0.02f),
+                      D2D1::Point2F(cx - h * 0.12f, cy + h * 0.5f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.12f, cy + h * 0.5f),
+                      D2D1::Point2F(cx + h * 0.62f, cy - h * 0.5f), g->brush, sw, st);
+      break;
+    }
     default:
       break;
   }
@@ -1170,8 +1191,7 @@ void initControls() {
   addCombo(kCtrlComboDet, L"文本检测", kDet, ARRAYSIZE(kDet));
   addCombo(kCtrlComboRec, L"文本识别", kRec, ARRAYSIZE(kRec));
   addEdit(kCtrlCloudTokenEdit, L"云端 Token");
-  addBtn(kCtrlCloudTokenShow, L"显示", BtnVariant::Subtle, IconKind::None);
-  addBtn(kCtrlCloudTokenSave, L"保存", BtnVariant::Standard, IconKind::None);
+  addBtn(kCtrlCloudTokenSave, L"保存 Token", BtnVariant::Subtle, IconKind::Check);
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
@@ -1203,7 +1223,6 @@ void syncControlStates() {
   setState(kCtrlComboDet, !g->busy && !cloud, !cloud);
   setState(kCtrlComboRec, !g->busy && !cloud, !cloud);
   setState(kCtrlCloudTokenEdit, !g->busy, cloud);
-  setState(kCtrlCloudTokenShow, !g->busy, cloud);
   setState(kCtrlCloudTokenSave, !g->busy, cloud);
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
@@ -1302,11 +1321,8 @@ void layoutUI() {
       e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
       cy += 34.0f + 8.0f;
     }
-    const float half = (innerW - 8.0f) * 0.5f;
-    if (Ctrl* b = findCtrl(kCtrlCloudTokenShow))
-      b->rect = D2D1::RectF(innerX, cy, innerX + half, cy + 32.0f);
     if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
-      b->rect = D2D1::RectF(innerX + half + 8.0f, cy, innerX + innerW, cy + 32.0f);
+      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
     cy += 32.0f + 8.0f;
   }
   placeCombo(kCtrlComboStruct);
@@ -2516,23 +2532,26 @@ void paintControls() {
                               : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim);
       fillRound(r, 5.0f, fill);
       strokeRound(r, 5.0f, 1.0f, c.focused ? g->theme.accent : g->theme.ctrlStroke);
-      if (c.enabled) {
+      if (c.enabled && !c.focused) {
         setBrush(g->theme.ctrlStrokeBottom);
         g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
                         D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
       }
 
+      const bool hasReveal = c.enabled && !c.text.empty();
+      const float eyeW = hasReveal ? 30.0f : 0.0f;
       const float pad = 10.0f;
       const std::wstring shown = c.masked ? std::wstring(c.text.size(), L'\x25CF') : c.text;
       const size_t caret = std::min<size_t>((size_t)std::max(0, c.caret), shown.size());
       const float caretX = textWidth(shown.substr(0, caret), g->fmtBody);
       const float textW = textWidth(shown, g->fmtBody);
-      const float viewW = (r.right - r.left) - 2.0f * pad;
+      const float viewW = (r.right - r.left) - 2.0f * pad - eyeW;
       const float offset =
           textW > viewW ? std::clamp(caretX - viewW + 10.0f, 0.0f, textW - viewW) : 0.0f;
-      g->dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      g->dc->PushAxisAlignedClip(D2D1::RectF(r.left, r.top, r.right - eyeW, r.bottom),
+                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
       if (c.text.empty()) {
-        drawText(L"粘贴 PaddleOCR Token", g->fmtBody,
+        drawText(L"粘贴访问令牌", g->fmtBody,
                  D2D1::RectF(r.left + pad, r.top, r.right - pad, r.bottom),
                  g->theme.textTertiary);
       } else {
@@ -2543,11 +2562,23 @@ void paintControls() {
       }
       if (c.focused && g->caretPhase) {
         const float x = r.left + pad + caretX - offset;
-        setBrush(g->theme.textPrimary);
+        setBrush(g->theme.accent);
         g->dc->DrawLine(D2D1::Point2F(x, r.top + 8.0f), D2D1::Point2F(x, r.bottom - 8.0f),
                         g->brush, 1.0f);
       }
       g->dc->PopAxisAlignedClip();
+
+      if (hasReveal) {
+        if (c.eyeHot) {
+          D2D1_COLOR_F hb = g->theme.ctrlHover;
+          hb.a = std::min(1.0f, hb.a + 0.06f);
+          fillRound(D2D1::RectF(r.right - 28.0f, r.top + 4.0f, r.right - 4.0f, r.bottom - 4.0f),
+                    4.0f, hb);
+        }
+        D2D1_COLOR_F eyeCol = c.eyeHot ? g->theme.textPrimary : g->theme.textSecondary;
+        drawIcon(c.masked ? IconKind::Eye : IconKind::EyeOff, r.right - 15.0f,
+                 (r.top + r.bottom) * 0.5f, 15.0f, eyeCol);
+      }
       continue;
     }
 
@@ -2851,17 +2882,6 @@ void onCommand(int id) {
     case kCtrlPasteImage:
       pasteImageFromClipboard();
       break;
-    case kCtrlCloudTokenShow: {
-      Ctrl* edit = findCtrl(kCtrlCloudTokenEdit);
-      Ctrl* toggle = findCtrl(kCtrlCloudTokenShow);
-      if (edit && toggle) {
-        edit->masked = !edit->masked;
-        toggle->label = edit->masked ? L"显示" : L"隐藏";
-        toggle->checked = !edit->masked;
-      }
-      InvalidateRect(g->hwnd, nullptr, FALSE);
-      break;
-    }
     case kCtrlCloudTokenSave: {
       Ctrl* edit = findCtrl(kCtrlCloudTokenEdit);
       if (!edit) break;
@@ -3224,6 +3244,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         dirty = true;
       }
 
+      for (Ctrl& e : g->controls) {
+        if (e.kind != CtrlKind::Edit) continue;
+        bool eh = e.visible && e.enabled && !e.text.empty() && dp.x >= e.rect.right - 30.0f &&
+                  dp.x <= e.rect.right && dp.y >= e.rect.top && dp.y <= e.rect.bottom;
+        if (eh != e.eyeHot) {
+          e.eyeHot = eh;
+          dirty = true;
+        }
+      }
+
       bool vHot = ptInRect(D2D1::RectF(g->vThumbRect.left - 3, g->vThumbRect.top,
                                        g->vThumbRect.right + 3, g->vThumbRect.bottom),
                            dp.x, dp.y);
@@ -3255,6 +3285,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->hotCtrl = -1;
         ensureAnimTimer();
         dirty = true;
+      }
+      for (Ctrl& e : g->controls) {
+        if (e.kind == CtrlKind::Edit && e.eyeHot) {
+          e.eyeHot = false;
+          dirty = true;
+        }
       }
       if (g->hotCaptionBtn != 0 || g->splitterHot || g->vThumbHot || g->hThumbHot || g->hoverRow >= 0) {
         g->hotCaptionBtn = 0;
@@ -3324,9 +3360,27 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (ctrl >= 0 && g->controls[ctrl].kind == CtrlKind::Edit && g->controls[ctrl].enabled) {
         Ctrl& e = g->controls[ctrl];
+        if (!e.text.empty() && dp.x >= e.rect.right - 30.0f) {
+          // Inline reveal glyph: toggle masking without stealing focus.
+          e.masked = !e.masked;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          ReleaseCapture();
+          return 0;
+        }
         g->focusEdit = ctrl;
         e.focused = true;
-        e.caret = (int)e.text.size();
+        const std::wstring shown = e.masked ? std::wstring(e.text.size(), L'\x25CF') : e.text;
+        const float localX = dp.x - (e.rect.left + 10.0f);
+        int best = 0;
+        float bestDist = 1e9f;
+        for (int k = 0; k <= (int)shown.size(); ++k) {
+          float d = std::fabs(textWidth(shown.substr(0, k), g->fmtBody) - localX);
+          if (d < bestDist) {
+            bestDist = d;
+            best = k;
+          }
+        }
+        e.caret = best;
         g->caretPhase = true;
         SetTimer(hwnd, kCaretTimerId, 500, nullptr);
         SetFocus(hwnd);
