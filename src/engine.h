@@ -1,7 +1,9 @@
 #pragma once
 // Thin RAII wrapper around Paddle Inference (PIR / inference.json + inference.pdiparams).
+#include <fstream>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,16 @@ struct Tensor {
 class Engine {
  public:
   Engine(const std::string& modelDir, int threads = 10) {
+    // Paddle reports a missing model as a raw JSON parse error, so fail with a
+    // message that says which directory is missing.
+    std::ifstream json(modelDir + "/inference.json", std::ios::binary);
+    std::ifstream params(modelDir + "/inference.pdiparams", std::ios::binary);
+    if (!json || json.peek() == std::char_traits<char>::eof() || !params) {
+      throw std::runtime_error(
+          "未找到模型文件：" + modelDir +
+          "（请先运行 tools/fetch_models.py 下载模型，或在模型下拉框中选择已下载的模型）");
+    }
+
     paddle_infer::Config cfg;
     cfg.SetModel(modelDir + "/inference.json", modelDir + "/inference.pdiparams");
     cfg.DisableGpu();

@@ -3058,6 +3058,13 @@ std::wstring findModelsDir(const wchar_t* cmdLine) {
   std::wstring dir = exe;
   size_t slash = dir.find_last_of(L"\\/");
   if (slash != std::wstring::npos) dir = dir.substr(0, slash);
+  // Next to the exe, then in the repo root when the exe lives in build\.
+  for (const std::wstring& candidate : {dir + L"\\models", dir + L"\\..\\models"}) {
+    if (GetFileAttributesW((candidate + L"\\PP-LCNet_x1_0_table_cls\\inference.json").c_str()) !=
+        INVALID_FILE_ATTRIBUTES) {
+      return candidate;
+    }
+  }
   return dir + L"\\models";
 }
 
