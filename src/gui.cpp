@@ -2496,20 +2496,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_NCCALCSIZE: {
-      if (wParam) {
-        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
-        const int frameX = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-        const int frameY = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-        RECT& r = params->rgrc[0];
-        r.left += frameX;
-        r.right -= frameX;
-        r.bottom -= frameY;
-        if (IsZoomed(hwnd)) {
-          r.top += frameY;
-        }
-        return 0;
+      // Creation arrives here with wParam == FALSE (a plain window RECT); resizes use
+      // wParam == TRUE (NCCALCSIZE_PARAMS). Strip the caption frame in both forms.
+      RECT* r = wParam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
+                       : reinterpret_cast<RECT*>(lParam);
+      const int frameX = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+      const int frameY = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+      r->left += frameX;
+      r->right -= frameX;
+      r->bottom -= frameY;
+      if (IsZoomed(hwnd)) {
+        r->top += frameY;
       }
-      return DefWindowProcW(hwnd, msg, wParam, lParam);
+      return 0;
     }
 
     case WM_NCHITTEST: {
