@@ -130,3 +130,7 @@ run_golden.bat
 6. **首尾空行**：SLANet_plus 会多预测 `<tr><td colspan="7"></td></tr>`，导出前按 `pipeline.json` 里的 tag 删除。
 7. **RT-DETR 第二路输出是 int64**（box 数量），读张量时要按 dtype 分派，不能一律 `float32`。
 8. **Paddle 3.3.1 需要显式开启新 IR/执行器**（`EnableNewIR` + `EnableNewExecutor` + `SetOptimizationLevel(3)`），否则 PIR 模型报 `memory_optimize_pass` 错误。
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE) 许可。
