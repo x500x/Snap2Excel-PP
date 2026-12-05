@@ -121,9 +121,11 @@ build\table_rec_gui.exe --models models --image 图片.png --run 1 --export 结�
 表格结构、表格分类、单元格检测仍然在本地运行。
 
 1. 在 [AI Studio 访问令牌](https://aistudio.baidu.com/account/accessToken) 获取 Token。
-2. GUI：把「文本来源」切到云端后，点旁边的「Token」按钮（或按 `Ctrl+T`）填写。Token 会用
-   Windows DPAPI 加密后保存在当前用户注册表（`HKCU\Software\PPTableOCR`），仅当前用户可解密。
-   也可以用 `PADDLEOCR_TOKEN` 环境变量提供，GUI 会先读保存的 Token，再回退到环境变量。
+2. GUI：把「文本来源」切到云端后，模型配置里会出现「云端 Token」输入框（本地模式不显示）。
+   粘贴令牌后点「保存」或按 `Enter`；「显示/隐藏」可切换掩码，`Ctrl+T` 可快速聚焦输入框。
+   Token 会用 Windows DPAPI 加密后保存在当前用户注册表（`HKCU\Software\PPTableOCR`），
+   仅当前用户可解密。也可以用 `PADDLEOCR_TOKEN` 环境变量提供，GUI 会先读保存的 Token，
+   再回退到环境变量。
 3. CLI / GUI 脚本化模式使用环境变量：
 
    ```bat

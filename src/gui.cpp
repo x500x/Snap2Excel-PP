@@ -75,6 +75,7 @@ constexpr UINT WM_APP_ERROR = WM_APP + 3;
 constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
 
 constexpr UINT_PTR kAnimTimerId = 1;
+constexpr UINT_PTR kCaretTimerId = 2;
 constexpr wchar_t kClassName[] = L"TableRecFluentWindow";
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -93,7 +94,9 @@ constexpr int kCtrlComboStruct = 103;
 constexpr int kCtrlComboDet = 104;
 constexpr int kCtrlComboRec = 105;
 constexpr int kCtrlComboSource = 118;
-constexpr int kCtrlCloudToken = 119;
+constexpr int kCtrlCloudTokenEdit = 119;
+constexpr int kCtrlCloudTokenShow = 120;
+constexpr int kCtrlCloudTokenSave = 121;
 constexpr int kCtrlResetModels = 106;
 constexpr int kCtrlRunOrCancel = 107;
 constexpr int kCtrlExportXlsx = 108;
@@ -154,6 +157,58 @@ std::string wideToUtf8(const std::wstring& w) {
   std::string s(n, '\0');
   WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
   return s;
+}
+
+// Cloud token is stored per user as a DPAPI-protected blob.
+constexpr const wchar_t* kSettingsKey = L"Software\\PPTableOCR";
+constexpr const wchar_t* kTokenValue = L"CloudToken";
+
+std::string loadCloudToken() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+    return {};
+  DWORD type = 0, size = 0;
+  if (RegQueryValueExW(key, kTokenValue, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+      type != REG_BINARY || size == 0) {
+    RegCloseKey(key);
+    return {};
+  }
+  std::vector<BYTE> blob(size);
+  if (RegQueryValueExW(key, kTokenValue, nullptr, nullptr, blob.data(), &size) != ERROR_SUCCESS) {
+    RegCloseKey(key);
+    return {};
+  }
+  RegCloseKey(key);
+
+  DATA_BLOB in{(DWORD)size, blob.data()};
+  DATA_BLOB out{};
+  if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    return {};
+  std::string token((const char*)out.pbData, out.cbData);
+  LocalFree(out.pbData);
+  return token;
+}
+
+bool saveCloudToken(const std::string& token) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS)
+    return false;
+  bool ok = true;
+  if (token.empty()) {
+    RegDeleteValueW(key, kTokenValue);
+  } else {
+    DATA_BLOB in{(DWORD)token.size(), (BYTE*)token.data()};
+    DATA_BLOB out{};
+    if (CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+      ok = RegSetValueExW(key, kTokenValue, 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
+      LocalFree(out.pbData);
+    } else {
+      ok = false;
+    }
+  }
+  RegCloseKey(key);
+  return ok;
 }
 
 std::wstring fileNameFromPath(const std::wstring& path) {
@@ -407,7 +462,7 @@ const ModelChoice kSource[] = {
 // ---------------------------------------------------------------------------
 // UI Control Model & State
 // ---------------------------------------------------------------------------
-enum class CtrlKind { Button, Combo };
+enum class CtrlKind { Button, Combo, Edit };
 enum class BtnVariant { Standard, Accent, Subtle, Danger };
 enum class IconKind {
   None,
@@ -441,6 +496,10 @@ struct Ctrl {
   bool enabled = true;
   bool visible = true;
   bool checked = false;  // toggled-on state (e.g. always-on-top pin)
+  std::wstring text;     // Edit contents
+  bool focused = false;
+  int caret = 0;
+  bool masked = true;
   bool hot = false;
   bool down = false;
   float hoverAnim = 0.0f;
@@ -542,6 +601,8 @@ struct AppState {
   int hotCtrl = -1;
   int activeCtrl = -1;
   int openCombo = -1;
+  int focusEdit = -1;
+  bool caretPhase = true;
   int hotPopupItem = -1;
   int hotCaptionBtn = 0;  // 0=none, 1=min, 2=max, 3=close
   InfoBarState infoBar;
@@ -901,6 +962,18 @@ void drawText(const std::wstring& text, IDWriteTextFormat* fmt, const D2D1_RECT_
                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+float textWidth(const std::wstring& text, IDWriteTextFormat* fmt) {
+  if (!g->dwrite || !fmt || text.empty()) return 0.0f;
+  IDWriteTextLayout* layout = nullptr;
+  if (FAILED(g->dwrite->CreateTextLayout(text.c_str(), (UINT32)text.size(), fmt, 10000.0f, 100.0f,
+                                         &layout)))
+    return 0.0f;
+  DWRITE_TEXT_METRICS metrics{};
+  layout->GetMetrics(&metrics);
+  layout->Release();
+  return metrics.widthIncludingTrailingWhitespace;
+}
+
 void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F& color,
               bool filled = false) {
   if (kind == IconKind::None) return;
@@ -1072,6 +1145,19 @@ void initControls() {
     c.sel = 0;
     g->controls.push_back(std::move(c));
   };
+  auto addEdit = [&](int id, const wchar_t* caption) {
+    Ctrl c{};
+    c.id = id;
+    c.kind = CtrlKind::Edit;
+    c.captionLabel = caption;
+    c.text = utf8ToWide(loadCloudToken());
+    if (c.text.empty()) {
+      const char* env = std::getenv("PADDLEOCR_TOKEN");
+      if (env && *env) c.text = utf8ToWide(env);
+    }
+    c.caret = (int)c.text.size();
+    g->controls.push_back(std::move(c));
+  };
 
   addBtn(kCtrlPinToggle, L"", BtnVariant::Subtle, IconKind::Pin);
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
@@ -1083,7 +1169,9 @@ void initControls() {
   addCombo(kCtrlComboStruct, L"表格结构识别", kStructure, ARRAYSIZE(kStructure));
   addCombo(kCtrlComboDet, L"文本检测", kDet, ARRAYSIZE(kDet));
   addCombo(kCtrlComboRec, L"文本识别", kRec, ARRAYSIZE(kRec));
-  addBtn(kCtrlCloudToken, L"Token", BtnVariant::Subtle, IconKind::None);
+  addEdit(kCtrlCloudTokenEdit, L"云端 Token");
+  addBtn(kCtrlCloudTokenShow, L"显示", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlCloudTokenSave, L"保存", BtnVariant::Standard, IconKind::None);
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
@@ -1112,9 +1200,11 @@ void syncControlStates() {
   setState(kCtrlPasteImage, !g->busy);
   setState(kCtrlComboSource, !g->busy);
   setState(kCtrlComboStruct, !g->busy);
-  setState(kCtrlComboDet, !g->busy && !cloud);
-  setState(kCtrlComboRec, !g->busy && !cloud);
-  setState(kCtrlCloudToken, !g->busy);
+  setState(kCtrlComboDet, !g->busy && !cloud, !cloud);
+  setState(kCtrlComboRec, !g->busy && !cloud, !cloud);
+  setState(kCtrlCloudTokenEdit, !g->busy, cloud);
+  setState(kCtrlCloudTokenShow, !g->busy, cloud);
+  setState(kCtrlCloudTokenSave, !g->busy, cloud);
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
@@ -1202,16 +1292,28 @@ void layoutUI() {
     if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
     cy += 34.0f + 8.0f;
   };
+  bool cloud = false;
+  if (Ctrl* c = findCtrl(kCtrlComboSource)) cloud = (c->sel > 0);
+
   placeCombo(kCtrlComboSource);
-  if (Ctrl* c = findCtrl(kCtrlComboSource)) {
-    const float btnW = 58.0f;
-    c->rect.right = innerX + innerW - btnW - 6.0f;
-    if (Ctrl* b = findCtrl(kCtrlCloudToken))
-      b->rect = D2D1::RectF(c->rect.right + 6.0f, c->rect.top, innerX + innerW, c->rect.bottom);
+  if (cloud) {
+    if (Ctrl* e = findCtrl(kCtrlCloudTokenEdit)) {
+      cy += 20.0f;
+      e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
+      cy += 34.0f + 8.0f;
+    }
+    const float half = (innerW - 8.0f) * 0.5f;
+    if (Ctrl* b = findCtrl(kCtrlCloudTokenShow))
+      b->rect = D2D1::RectF(innerX, cy, innerX + half, cy + 32.0f);
+    if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
+      b->rect = D2D1::RectF(innerX + half + 8.0f, cy, innerX + innerW, cy + 32.0f);
+    cy += 32.0f + 8.0f;
   }
   placeCombo(kCtrlComboStruct);
-  placeCombo(kCtrlComboDet);
-  placeCombo(kCtrlComboRec);
+  if (!cloud) {
+    placeCombo(kCtrlComboDet);
+    placeCombo(kCtrlComboRec);
+  }
 
   if (Ctrl* c = findCtrl(kCtrlResetModels)) {
     c->rect = D2D1::RectF(innerX, cy + 2.0f, innerX + innerW, cy + 32.0f);
@@ -1315,129 +1417,6 @@ void clearInfoBar() {
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-// ---------------------------------------------------------------------------
-// Cloud token storage & dialog
-// ---------------------------------------------------------------------------
-constexpr const wchar_t* kSettingsKey = L"Software\\PPTableOCR";
-constexpr const wchar_t* kTokenValue = L"CloudToken";
-
-std::string loadCloudToken() {
-  HKEY key = nullptr;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
-    return {};
-  DWORD type = 0, size = 0;
-  if (RegQueryValueExW(key, kTokenValue, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
-      type != REG_BINARY || size == 0) {
-    RegCloseKey(key);
-    return {};
-  }
-  std::vector<BYTE> blob(size);
-  if (RegQueryValueExW(key, kTokenValue, nullptr, nullptr, blob.data(), &size) != ERROR_SUCCESS) {
-    RegCloseKey(key);
-    return {};
-  }
-  RegCloseKey(key);
-
-  DATA_BLOB in{(DWORD)size, blob.data()};
-  DATA_BLOB out{};
-  if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
-    return {};
-  std::string token((const char*)out.pbData, out.cbData);
-  LocalFree(out.pbData);
-  return token;
-}
-
-bool saveCloudToken(const std::string& token) {
-  HKEY key = nullptr;
-  if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
-                      nullptr) != ERROR_SUCCESS)
-    return false;
-  bool ok = true;
-  if (token.empty()) {
-    RegDeleteValueW(key, kTokenValue);
-  } else {
-    DATA_BLOB in{(DWORD)token.size(), (BYTE*)token.data()};
-    DATA_BLOB out{};
-    if (CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-      ok = RegSetValueExW(key, kTokenValue, 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
-      LocalFree(out.pbData);
-    } else {
-      ok = false;
-    }
-  }
-  RegCloseKey(key);
-  return ok;
-}
-
-struct TokenDialogState {
-  std::string token;
-  bool saved = false;
-};
-
-INT_PTR CALLBACK tokenDialogProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
-  switch (msg) {
-    case WM_INITDIALOG: {
-      auto* state = reinterpret_cast<TokenDialogState*>(lParam);
-      SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)state);
-      SetDlgItemTextW(dlg, IDC_CLOUD_TOKEN_EDIT, utf8ToWide(state->token).c_str());
-      RECT r{}, pr{};
-      GetWindowRect(dlg, &r);
-      GetWindowRect(g->hwnd, &pr);
-      const int w = r.right - r.left, h = r.bottom - r.top;
-      SetWindowPos(dlg, nullptr, pr.left + ((pr.right - pr.left) - w) / 2,
-                   pr.top + ((pr.bottom - pr.top) - h) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-      return TRUE;
-    }
-    case WM_COMMAND:
-      switch (LOWORD(wParam)) {
-        case IDOK: {
-          auto* state =
-              reinterpret_cast<TokenDialogState*>(GetWindowLongPtrW(dlg, GWLP_USERDATA));
-          wchar_t buf[4096] = L"";
-          GetDlgItemTextW(dlg, IDC_CLOUD_TOKEN_EDIT, buf, ARRAYSIZE(buf));
-          if (state) {
-            state->token = wideToUtf8(buf);
-            state->saved = true;
-          }
-          EndDialog(dlg, IDOK);
-          return TRUE;
-        }
-        case IDCANCEL:
-          EndDialog(dlg, IDCANCEL);
-          return TRUE;
-        case IDC_CLOUD_TOKEN_SHOW:
-          if (HIWORD(wParam) == BN_CLICKED) {
-            const bool show = IsDlgButtonChecked(dlg, IDC_CLOUD_TOKEN_SHOW) == BST_CHECKED;
-            SendDlgItemMessageW(dlg, IDC_CLOUD_TOKEN_EDIT, EM_SETPASSWORDCHAR,
-                                show ? 0 : 0x25CF, 0);
-            InvalidateRect(GetDlgItem(dlg, IDC_CLOUD_TOKEN_EDIT), nullptr, TRUE);
-          }
-          return TRUE;
-      }
-      break;
-  }
-  return FALSE;
-}
-
-void showCloudTokenDialog() {
-  TokenDialogState state;
-  state.token = loadCloudToken();
-  if (state.token.empty()) {
-    const char* env = std::getenv("PADDLEOCR_TOKEN");
-    if (env && *env) state.token = env;
-  }
-  if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_CLOUD_TOKEN), g->hwnd,
-                      tokenDialogProc, (LPARAM)&state) != IDOK)
-    return;
-  if (!saveCloudToken(state.token)) {
-    setInfoBar(InfoSeverity::Error, L"Token 保存失败。");
-    return;
-  }
-  if (state.token.empty())
-    setInfoBar(InfoSeverity::Info, L"已清除云端 Token。");
-  else
-    setInfoBar(InfoSeverity::Success, L"云端 Token 已保存（DPAPI 加密）。");
-}
 
 void ensureAnimTimer() {
   if (!g->animTimerRunning && g->hwnd) {
@@ -1982,15 +1961,15 @@ void startRecognition() {
 
   const std::wstring source = selDir(kCtrlComboSource, kSource, ARRAYSIZE(kSource));
   if (source != L"local") {
-    std::string token = loadCloudToken();
+    std::string token;
+    if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) token = wideToUtf8(edit->text);
     if (token.empty()) {
       const char* env = std::getenv("PADDLEOCR_TOKEN");
       if (env && *env) token = env;
     }
     if (token.empty()) {
       setInfoBar(InfoSeverity::Error,
-                 L"未设置云端 Token。请在「Token」中填写，或设置 PADDLEOCR_TOKEN。");
-      showCloudTokenDialog();
+                 L"请先在「云端 Token」中填写访问令牌，或设置 PADDLEOCR_TOKEN。");
       return;
     }
     dirs.useCloudOcr = true;
@@ -2002,6 +1981,11 @@ void startRecognition() {
 
   g->busy = true;
   g->cancel = false;
+  if (g->focusEdit >= 0) {
+    g->controls[g->focusEdit].focused = false;
+    g->focusEdit = -1;
+    KillTimer(g->hwnd, kCaretTimerId);
+  }
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
   g->indeterminate = true;
@@ -2523,6 +2507,50 @@ void paintControls() {
     const D2D1_RECT_F& r = c.rect;
     if (r.right <= r.left || r.bottom <= r.top) continue;
 
+    if (c.kind == CtrlKind::Edit) {
+      drawText(c.captionLabel, g->fmtCaption,
+               D2D1::RectF(r.left + 2.0f, r.top - 20.0f, r.right, r.top - 2.0f),
+               g->theme.textSecondary);
+      D2D1_COLOR_F fill = !c.enabled
+                              ? g->theme.ctrlDisabled
+                              : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim);
+      fillRound(r, 5.0f, fill);
+      strokeRound(r, 5.0f, 1.0f, c.focused ? g->theme.accent : g->theme.ctrlStroke);
+      if (c.enabled) {
+        setBrush(g->theme.ctrlStrokeBottom);
+        g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
+                        D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
+      }
+
+      const float pad = 10.0f;
+      const std::wstring shown = c.masked ? std::wstring(c.text.size(), L'\x25CF') : c.text;
+      const size_t caret = std::min<size_t>((size_t)std::max(0, c.caret), shown.size());
+      const float caretX = textWidth(shown.substr(0, caret), g->fmtBody);
+      const float textW = textWidth(shown, g->fmtBody);
+      const float viewW = (r.right - r.left) - 2.0f * pad;
+      const float offset =
+          textW > viewW ? std::clamp(caretX - viewW + 10.0f, 0.0f, textW - viewW) : 0.0f;
+      g->dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      if (c.text.empty()) {
+        drawText(L"粘贴 PaddleOCR Token", g->fmtBody,
+                 D2D1::RectF(r.left + pad, r.top, r.right - pad, r.bottom),
+                 g->theme.textTertiary);
+      } else {
+        drawText(shown, g->fmtBody,
+                 D2D1::RectF(r.left + pad - offset, r.top,
+                             r.left + pad - offset + textW + 2.0f, r.bottom),
+                 c.enabled ? g->theme.textPrimary : g->theme.textDisabled);
+      }
+      if (c.focused && g->caretPhase) {
+        const float x = r.left + pad + caretX - offset;
+        setBrush(g->theme.textPrimary);
+        g->dc->DrawLine(D2D1::Point2F(x, r.top + 8.0f), D2D1::Point2F(x, r.bottom - 8.0f),
+                        g->brush, 1.0f);
+      }
+      g->dc->PopAxisAlignedClip();
+      continue;
+    }
+
     if (c.kind == CtrlKind::Combo) {
       drawText(c.captionLabel, g->fmtCaption,
                D2D1::RectF(r.left + 2.0f, r.top - 20.0f, r.right, r.top - 2.0f),
@@ -2823,14 +2851,35 @@ void onCommand(int id) {
     case kCtrlPasteImage:
       pasteImageFromClipboard();
       break;
-    case kCtrlCloudToken:
-      showCloudTokenDialog();
+    case kCtrlCloudTokenShow: {
+      Ctrl* edit = findCtrl(kCtrlCloudTokenEdit);
+      Ctrl* toggle = findCtrl(kCtrlCloudTokenShow);
+      if (edit && toggle) {
+        edit->masked = !edit->masked;
+        toggle->label = edit->masked ? L"显示" : L"隐藏";
+        toggle->checked = !edit->masked;
+      }
+      InvalidateRect(g->hwnd, nullptr, FALSE);
       break;
+    }
+    case kCtrlCloudTokenSave: {
+      Ctrl* edit = findCtrl(kCtrlCloudTokenEdit);
+      if (!edit) break;
+      if (!saveCloudToken(wideToUtf8(edit->text))) {
+        setInfoBar(InfoSeverity::Error, L"Token 保存失败。");
+      } else if (edit->text.empty()) {
+        setInfoBar(InfoSeverity::Info, L"已清除云端 Token。");
+      } else {
+        setInfoBar(InfoSeverity::Success, L"云端 Token 已保存（DPAPI 加密）。");
+      }
+      break;
+    }
     case kCtrlResetModels:
       for (Ctrl& c : g->controls) {
         if (c.kind == CtrlKind::Combo) c.sel = 0;
       }
       syncControlStates();
+      layoutUI();
       setInfoBar(InfoSeverity::Info, L"已恢复为推荐模型组合。");
       break;
     case kCtrlRunOrCancel:
@@ -2892,12 +2941,29 @@ void onSelectComboItem(int comboIdx, int item) {
   c.sel = item;
   if (c.id == kCtrlComboSource) {
     if (item > 0) {
+      if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) {
+        if (edit->text.empty()) {
+          edit->text = utf8ToWide(loadCloudToken());
+          if (edit->text.empty()) {
+            const char* env = std::getenv("PADDLEOCR_TOKEN");
+            if (env && *env) edit->text = utf8ToWide(env);
+          }
+          edit->caret = (int)edit->text.size();
+        }
+      }
       setInfoBar(InfoSeverity::Info,
-                 L"云端模式：图片将上传至百度 AI Studio；点击「Token」填写访问令牌。");
+                 L"云端模式：图片将上传至百度 AI Studio；请在下方填写 Token。");
     } else {
+      if (g->focusEdit >= 0) {
+        g->controls[g->focusEdit].focused = false;
+        g->focusEdit = -1;
+        KillTimer(g->hwnd, kCaretTimerId);
+      }
       setInfoBar(InfoSeverity::Info, L"已切换回本地模型。");
     }
     syncControlStates();
+    layoutUI();
+    InvalidateRect(g->hwnd, nullptr, FALSE);
   }
   if (c.id == kCtrlComboDet && item == 1) {
     setInfoBar(InfoSeverity::Warning, L"提示：PP-OCRv6_small_det 对小字号文本可能漏检，建议使用 medium_det。");
@@ -3067,6 +3133,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
       if (wParam == kAnimTimerId) {
         tickAnimations();
+        return 0;
+      }
+      if (wParam == kCaretTimerId) {
+        g->caretPhase = !g->caretPhase;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
       break;
@@ -3245,6 +3316,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       int ctrl = hitControl(dp.x, dp.y);
+      if (g->focusEdit >= 0 && ctrl != g->focusEdit) {
+        g->controls[g->focusEdit].focused = false;
+        g->focusEdit = -1;
+        KillTimer(hwnd, kCaretTimerId);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      if (ctrl >= 0 && g->controls[ctrl].kind == CtrlKind::Edit && g->controls[ctrl].enabled) {
+        Ctrl& e = g->controls[ctrl];
+        g->focusEdit = ctrl;
+        e.focused = true;
+        e.caret = (int)e.text.size();
+        g->caretPhase = true;
+        SetTimer(hwnd, kCaretTimerId, 500, nullptr);
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        ReleaseCapture();
+        return 0;
+      }
       if (ctrl >= 0 && g->controls[ctrl].enabled) {
         g->activeCtrl = ctrl;
         g->controls[ctrl].down = true;
@@ -3358,8 +3447,93 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
 
+    case WM_CHAR: {
+      if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
+          g->controls[g->focusEdit].enabled) {
+        Ctrl& e = g->controls[g->focusEdit];
+        wchar_t ch = (wchar_t)wParam;
+        if (ch >= 0x20 && ch < 0x7F) {
+          e.text.insert(e.caret, 1, ch);
+          e.caret++;
+          g->caretPhase = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_KILLFOCUS:
+      if (g->focusEdit >= 0) {
+        g->controls[g->focusEdit].focused = false;
+        g->focusEdit = -1;
+        KillTimer(hwnd, kCaretTimerId);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+
     case WM_KEYDOWN: {
       bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+      if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
+          g->controls[g->focusEdit].enabled) {
+        Ctrl& e = g->controls[g->focusEdit];
+        bool handled = true;
+        if (wParam == VK_BACK) {
+          if (e.caret > 0) {
+            e.text.erase(e.caret - 1, 1);
+            e.caret--;
+          }
+        } else if (wParam == VK_DELETE) {
+          if (e.caret < (int)e.text.size()) e.text.erase(e.caret, 1);
+        } else if (wParam == VK_LEFT) {
+          if (e.caret > 0) e.caret--;
+        } else if (wParam == VK_RIGHT) {
+          if (e.caret < (int)e.text.size()) e.caret++;
+        } else if (wParam == VK_HOME) {
+          e.caret = 0;
+        } else if (wParam == VK_END) {
+          e.caret = (int)e.text.size();
+        } else if (wParam == VK_RETURN) {
+          onCommand(kCtrlCloudTokenSave);
+        } else if (wParam == VK_ESCAPE) {
+          e.text = utf8ToWide(loadCloudToken());
+          if (e.text.empty()) {
+            const char* env = std::getenv("PADDLEOCR_TOKEN");
+            if (env && *env) e.text = utf8ToWide(env);
+          }
+          e.caret = (int)e.text.size();
+          e.focused = false;
+          g->focusEdit = -1;
+          KillTimer(hwnd, kCaretTimerId);
+        } else if (ctrlDown && wParam == 'V') {
+          std::wstring clip;
+          if (OpenClipboard(hwnd)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+              if (auto* p = (const wchar_t*)GlobalLock(h)) {
+                clip = p;
+                GlobalUnlock(h);
+              }
+            }
+            CloseClipboard();
+          }
+          for (wchar_t ch : clip) {
+            if (ch >= 0x20 && ch < 0x7F) {
+              e.text.insert(e.caret, 1, ch);
+              e.caret++;
+            }
+          }
+        } else if (ctrlDown && wParam == 'C') {
+          copyTextToClipboard(e.text);
+        } else {
+          handled = false;
+        }
+        if (handled) {
+          e.caret = std::clamp(e.caret, 0, (int)e.text.size());
+          g->caretPhase = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       if (wParam == VK_ESCAPE) {
         if (g->openCombo >= 0) {
           g->openCombo = -1;
@@ -3381,7 +3555,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       if (ctrlDown && wParam == 'T' && !g->busy) {
-        showCloudTokenDialog();
+        for (int i = 0; i < (int)g->controls.size(); ++i) {
+          Ctrl& c = g->controls[i];
+          if (c.id == kCtrlCloudTokenEdit && c.visible && c.enabled) {
+            g->focusEdit = i;
+            c.focused = true;
+            c.caret = (int)c.text.size();
+            g->caretPhase = true;
+            SetTimer(hwnd, kCaretTimerId, 500, nullptr);
+            SetFocus(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+          }
+        }
         return 0;
       }
       if (ctrlDown && wParam == 'V' && !g->busy) {
@@ -3600,6 +3786,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
           }
         }
         syncControlStates();
+        layoutUI();
       }
     }
     if (argValue(lpCmdLine, L"--run") == L"1") startRecognition();
