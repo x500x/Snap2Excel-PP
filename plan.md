@@ -17,7 +17,7 @@
 5. 输出 XLSX，并在界面内预览表格结果。
 
 ### 验收标准（硬性）
-- C++ 工具对 `<redacted-path>` 的输出，与 `<redacted-path>` **逐单元格完全一致**。
+- C++ 工具对 `sample.png` 的输出，与 `reference.xlsx` **逐单元格完全一致**。
 - 同一输入下，C++ 与 Python 端模型输出张量数值一致（FP32，无 ONNX 转换）。
 - 断网时可加载已缓存模型正常工作。
 
@@ -88,7 +88,7 @@ Windows 版本：Win10 1809+ / Win11；Mica 需 Win11 22H2，低版本降级为 
   "size": 7997440,
   "sha256": "...",
   "default": true,
-  "local_dir_override": "<redacted-path>"
+  "local_dir_override": "models/SLANet_plus"
 }
 ```
 
@@ -334,8 +334,8 @@ Idle → Downloading → Ready → Running → Done
 ## 10. 测试策略
 
 ### 10.1 Golden test
-- 输入：`<redacted-path>`
-- 期望：`<redacted-path>`
+- 输入：`sample.png`
+- 期望：`reference.xlsx`
 - 比较：逐单元格字符串相等
 - 每次修改前后处理代码后自动跑
 

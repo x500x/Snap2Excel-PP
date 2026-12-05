@@ -98,7 +98,7 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 | 依赖 | 说明 / 来源 |
 | --- | --- |
 | Paddle Inference 3.3.1 (Windows CPU, VS2019 x64) | [paddle_inference.zip](https://paddle-inference-lib.bj.bcebos.com/3.3.1/cxx_c/Windows/CPU/x86-64_avx-mkl-vs2019/paddle_inference.zip) |
-| OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat` 从 5.0.0 源码构建至 `third_party/opencv5_install` |
+| OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
 | Clipper 6.4.2 | 来自 `pyclipper 1.3.0.post6` sdist 的 `clipper.cpp` / `clipper.hpp` |
 | nlohmann/json 3.11.3 | 单头文件 |
 
@@ -115,16 +115,18 @@ rem 方式 2：使用 CMake（Ninja + cl）一次性构建两个目标
 build_cmake.bat
 ```
 
+> 构建脚本以脚本所在目录为根、使用相对路径，无需修改任何路径。若未自动找到 MSVC 工具链，请在 **Developer Command Prompt** 中运行，或设置环境变量 `VCVARS64` 指向 `vcvars64.bat` 的完整路径。
+
 ## 验收与 Golden Test
 
 ```bat
-run_golden.bat
+run_golden.bat <图片> <参考.xlsx>
 ```
 
-脚本会对固定测试图片执行识别，并调用 `tools/compare_xlsx.py` 与 Python 参考输出进行逐单元格比对，`EXITCODE=0` 表示完全一致：
+脚本用给定图片运行 CLI 完成识别，并调用 `tools/compare_xlsx.py` 与参考 XLSX 逐单元格比对，`EXITCODE=0` 表示完全一致：
 
 ```text
-16 rows x 7 cols, 0 mismatched cell(s)
+N rows x M cols, 0 mismatched cell(s)
 ```
 
 CPU 单张端到端耗时约 **11 s**（引擎初始化约 **1.4–2.2 s**）。

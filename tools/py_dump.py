@@ -15,7 +15,7 @@ import numpy as np
 from paddleocr import TableRecognitionPipelineV2
 
 M = "SLANet_plus"
-D = r"<redacted-path>"
+D = os.environ.get("SLANET_PLUS_MODEL_DIR", os.path.join("models", M))
 
 
 def main():
