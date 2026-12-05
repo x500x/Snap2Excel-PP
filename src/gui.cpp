@@ -49,6 +49,8 @@
 #include "recognizer.h"
 #include "xlsx.h"
 
+#include "../resources/resource.h"
+
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -3334,6 +3336,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   wc.lpfnWndProc = wndProc;
   wc.hInstance = hInstance;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  // Window/taskbar icon from resources/app.rc. Explicit sizes pick the crispest frame.
+  wc.hIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                               GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+  wc.hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
   wc.hbrBackground = nullptr;
   wc.lpszClassName = kClassName;
   RegisterClassExW(&wc);

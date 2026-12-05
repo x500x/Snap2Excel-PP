@@ -32,10 +32,13 @@ src/
 resources/
   models.json     模型清单（URL 模板、size、sha256、默认项）
   pipeline.json   实际生效的流水线参数
+  app.rc/app.ico  窗口与 exe 图标（app.ico 由 tools/make_icon.py 生成）
+  resource.h      图标资源 ID
 tools/
   fetch_models.py   下载 + 校验 + 解包模型到 ./models
   compare_xlsx.py   逐单元格比对两个 xlsx（golden test）
   py_dump.py        导出 Python 参考实现的中间结果
+  make_icon.py      生成 resources/app.ico（圆角蓝底 + 白色表格网格）
 third_party/        Paddle Inference / OpenCV / Clipper（见下）
 models/             已解包的模型（由 fetch_models.py 生成）
 ```
