@@ -1,6 +1,7 @@
 # table_rec — PaddleOCR 表格识别 C++ 工具
 
-一个纯 C++ 的命令行工具：输入一张表格图片，输出逐单元格与 PaddleX/PaddleOCR 完全一致的 XLSX。
+纯 C++ 实现：输入一张表格图片，输出逐单元格与 PaddleX/PaddleOCR 完全一致的 XLSX。
+提供命令行工具 `table_rec` 和 Win32 + Direct2D 图形界面 `table_rec_gui`。
 
 - 推理：Paddle Inference C++（`libpaddle_inference`，FP32，无 ONNX、无量化）
 - 前/后处理：与 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 逐行对齐
@@ -20,20 +21,22 @@ CPU 单张端到端约 11 s（初始化约 1.4–2.2 s）。
 
 ```
 src/
-  engine.h     Paddle Inference 的 RAII 封装（PIR / inference.json + inference.pdiparams）
-  yaml_lite.h  只解析 inference.yml 用到的 YAML 子集
-  models.h     DB 文本检测、CTC 文本识别、SLANet 表格结构模型（含前后处理）
-  pipeline.h   表格分类、RT-DETR 单元格检测、OCR 流水线、单元格↔文本匹配、HTML 生成
-  xlsx.h       无依赖的 XLSX 写出器（inline string + stored ZIP）
-  main.cpp     CLI 与端到端编排
+  engine.h        Paddle Inference 的 RAII 封装（PIR / inference.json + inference.pdiparams）
+  yaml_lite.h     只解析 inference.yml 用到的 YAML 子集
+  models.h        DB 文本检测、CTC 文本识别、SLANet 表格结构模型（含前后处理）
+  pipeline.h      表格分类、RT-DETR 单元格检测、OCR 流水线、单元格↔文本匹配、HTML 生成
+  recognizer.h/.cpp  可复用的端到端流水线（CLI 与 GUI 共用）
+  xlsx.h          无依赖的 XLSX 写出器（inline string + stored ZIP）
+  main.cpp        CLI 入口
+  gui.cpp         Win32 + Direct2D 图形界面
 resources/
-  models.json  模型清单（URL 模板、size、sha256、默认项）
-  pipeline.json 实际生效的流水线参数
+  models.json     模型清单（URL 模板、size、sha256、默认项）
+  pipeline.json   实际生效的流水线参数
 tools/
   fetch_models.py   下载 + 校验 + 解包模型到 ./models
   compare_xlsx.py   逐单元格比对两个 xlsx（golden test）
-  py_*.py           生成 golden 数据的 Python 参考脚本
-third_party/        Paddle Inference / OpenCV / Clipper / nlohmann-json（见下）
+  py_dump.py        导出 Python 参考实现的中间结果
+third_party/        Paddle Inference / OpenCV / Clipper（见下）
 models/             已解包的模型（由 fetch_models.py 生成）
 ```
 
@@ -52,9 +55,10 @@ models/             已解包的模型（由 fetch_models.py 生成）
 
 ```bat
 rem 1) 直接用 MSVC 命令行
-build.bat
+build.bat        rem 构建 CLI -> build\table_rec.exe
+build_gui.bat    rem 构建 GUI -> build\table_rec_gui.exe
 
-rem 2) CMake（Ninja + cl）
+rem 2) CMake（Ninja + cl），一次构建两个目标
 build_cmake.bat
 ```
 
@@ -70,9 +74,29 @@ python tools\fetch_models.py
 
 ## 运行
 
+命令行：
+
 ```bat
 build\table_rec.exe <图片> --models models --out 结果.xlsx
 ```
+
+图形界面：
+
+```bat
+build\table_rec_gui.exe --models models
+```
+
+界面左侧选择表格结构 / 文本检测 / 文本识别模型（「恢复最优方案」回到默认组合），
+右侧拖入或打开图片后点「开始识别」，结果表格显示在下方，点「导出 XLSX」保存。
+预览区和结果表随窗口缩放；模型目录默认取可执行文件旁的 `models\`。
+
+GUI 也支持脚本化调用，便于自动化测试：
+
+```bat
+build\table_rec_gui.exe --models models --image 图片.png --run 1 --export 结果.xlsx
+```
+
+`--export` 会在识别成功后写出 xlsx 并自动退出。
 
 默认模型组合（已验证最优）：
 

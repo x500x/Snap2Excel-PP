@@ -1,0 +1,50 @@
+#pragma once
+// Reusable end-to-end table recognition pipeline shared by the CLI and the GUI.
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace tr {
+
+// Resolved model directories (each contains inference.json / .pdiparams / .yml).
+struct ModelDirs {
+  std::string structure;   // SLANet family
+  std::string det;         // PP-OCRv6_*_det
+  std::string rec;         // PP-OCRv6_*_rec
+  std::string tableCls;    // PP-LCNet_x1_0_table_cls
+  std::string wiredCell;   // RT-DETR-L_wired_table_cell_det
+  std::string wirelessCell;  // RT-DETR-L_wireless_table_cell_det
+};
+
+struct TableResult {
+  std::vector<std::vector<std::string>> grid;  // UTF-8 cell text
+  std::string html;                            // pred_html before empty-row stripping
+  std::string tableCls;                        // "wired_table" / "wireless_table"
+};
+
+// Progress is reported as 0..100 plus a short human-readable stage name.
+using ProgressFn = std::function<void(int percent, const std::wstring& stage)>;
+
+class Cancelled {};
+
+// Owns the loaded models; constructing is the expensive part (~1.5 s).
+class Recognizer {
+ public:
+  explicit Recognizer(const ModelDirs& dirs);
+
+  // Runs the full pipeline on one image. `cancel` may be null. Throws Cancelled or
+  // std::runtime_error. Returns cell text as a rectangular grid.
+  TableResult run(const std::string& imagePath, const ProgressFn& progress,
+                  const std::atomic<bool>* cancel) const;
+
+ private:
+  struct Impl;
+  std::shared_ptr<Impl> impl_;
+};
+
+// Parses pred_html into a rectangular grid, applying rowspan/colspan.
+std::vector<std::vector<std::string>> htmlToGrid(const std::string& html);
+
+}  // namespace tr
