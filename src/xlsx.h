@@ -4,6 +4,7 @@
 // Produces a valid OOXML workbook with one worksheet, all cells written as inline strings
 // (matching how paddlex's tablepyxl path materialises every cell as a string). ZIP entries are
 // stored (method 0) so no compression library is needed.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -83,6 +84,23 @@ inline std::string colName(int col0) {  // 0-based -> A, B, ... AA
   return s;
 }
 
+// Approximate display width in Excel character units (CJK counts as 2).
+inline int displayWidth(const std::string& s) {
+  int w = 0;
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = s[i];
+    if (c < 0x80) {
+      ++w;
+      ++i;
+    } else {
+      int len = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
+      w += 2;
+      i += len;
+    }
+  }
+  return w;
+}
+
 }  // namespace xlsx_detail
 
 // rows[r][c] is the cell text. Missing/short rows are treated as empty.
@@ -93,11 +111,27 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
   int maxCols = 0;
   for (const auto& r : rows) maxCols = std::max(maxCols, (int)r.size());
 
+  std::vector<int> widths(std::max(0, maxCols), 0);
+  for (const auto& r : rows) {
+    for (size_t c = 0; c < r.size(); ++c) {
+      widths[c] = std::max(widths[c], displayWidth(r[c]));
+    }
+  }
+
   std::string sheet;
   sheet += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
   sheet += "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
   sheet += "<dimension ref=\"A1:" + colName(std::max(0, maxCols - 1)) +
            std::to_string(std::max<size_t>(1, rows.size())) + "\"/>";
+  if (!widths.empty()) {
+    sheet += "<cols>";
+    for (int c = 0; c < maxCols; ++c) {
+      int w = std::clamp(widths[c] + 2, 8, 60);
+      sheet += "<col min=\"" + std::to_string(c + 1) + "\" max=\"" + std::to_string(c + 1) +
+               "\" width=\"" + std::to_string(w) + "\" customWidth=\"1\"/>";
+    }
+    sheet += "</cols>";
+  }
   sheet += "<sheetData>";
   for (size_t r = 0; r < rows.size(); ++r) {
     sheet += "<row r=\"" + std::to_string(r + 1) + "\">";
