@@ -93,6 +93,7 @@ constexpr int kCtrlZoomFit = 111;
 constexpr int kCtrlZoomIn = 112;
 constexpr int kCtrlThemeToggle = 113;
 constexpr int kCtrlInfoClose = 114;
+constexpr int kCtrlInfoCopy = 115;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -1036,6 +1037,7 @@ void initControls() {
 
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
+  addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Standard, IconKind::Clipboard);
   addCombo(kCtrlComboStruct, L"表格结构识别", kStructure, ARRAYSIZE(kStructure));
@@ -1074,6 +1076,8 @@ void syncControlStates() {
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoomIn, hasImg, hasImg);
   setState(kCtrlInfoClose, true, g->infoBar.visible());
+  setState(kCtrlInfoCopy, true,
+           g->infoBar.visible() && g->infoBar.severity == InfoSeverity::Error);
 
   if (Ctrl* themeBtn = findCtrl(kCtrlThemeToggle)) {
     themeBtn->icon = g->dark ? IconKind::Sun : IconKind::Moon;
@@ -1166,6 +1170,9 @@ void layoutUI() {
     g->layout.infoBar = D2D1::RectF(rx, ry, rx + rw, ry + 40.0f);
     if (Ctrl* c = findCtrl(kCtrlInfoClose)) {
       c->rect = D2D1::RectF(rx + rw - 34.0f, ry + 6.0f, rx + rw - 6.0f, ry + 34.0f);
+    }
+    if (Ctrl* c = findCtrl(kCtrlInfoCopy)) {
+      c->rect = D2D1::RectF(rx + rw - 64.0f, ry + 6.0f, rx + rw - 36.0f, ry + 34.0f);
     }
     ry += 40.0f + 12.0f;
   } else {
@@ -1296,20 +1303,23 @@ void recomputeColumnWidths() {
   }
 }
 
-void copyTextToClipboard(const std::wstring& text) {
+void copyTextToClipboard(const std::wstring& text, const std::string& html = {}) {
   if (text.empty() || !OpenClipboard(g->hwnd)) return;
   EmptyClipboard();
-  size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-  HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-  if (hMem) {
-    void* ptr = GlobalLock(hMem);
-    if (ptr) {
-      memcpy(ptr, text.c_str(), bytes);
+  auto put = [](UINT format, const void* data, size_t bytes) {
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) return;
+    if (void* ptr = GlobalLock(hMem)) {
+      memcpy(ptr, data, bytes);
       GlobalUnlock(hMem);
-      SetClipboardData(CF_UNICODETEXT, hMem);
+      if (!SetClipboardData(format, hMem)) GlobalFree(hMem);
     } else {
       GlobalFree(hMem);
     }
+  };
+  put(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+  if (!html.empty()) {
+    put(RegisterClipboardFormatW(L"HTML Format"), html.c_str(), html.size() + 1);
   }
   CloseClipboard();
 }
@@ -1317,19 +1327,60 @@ void copyTextToClipboard(const std::wstring& text) {
 void copyTableAsTsv() {
   if (g->grid.empty()) return;
   std::wstring out;
-  for (size_t r = 0; r < g->grid.size(); ++r) {
-    for (size_t c = 0; c < g->grid[r].size(); ++c) {
-      if (c > 0) out += L'\t';
-      std::wstring cell = utf8ToWide(g->grid[r][c]);
-      for (wchar_t& ch : cell) {
-        if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
-      }
-      out += cell;
+  std::string body = "<table>";
+  auto escapeHtml = [](const std::string& s) {
+    std::string e;
+    for (char ch : s) {
+      if (ch == '&') e += "&amp;";
+      else if (ch == '<') e += "&lt;";
+      else if (ch == '>') e += "&gt;";
+      else e += ch;
     }
+    return e;
+  };
+  for (size_t r = 0; r < g->grid.size(); ++r) {
+    body += "<tr>";
+    for (size_t c = 0; c < g->grid[r].size(); ++c) {
+      std::string cell = g->grid[r][c];
+      for (char& ch : cell) {
+        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+      }
+      if (c > 0) out += L'\t';
+      out += utf8ToWide(cell);
+      // x:str makes WPS/Excel keep the exact OCR text. Otherwise WPS re-parses
+      // numbers ("40.000" -> "40") and shows ###### for values with thousands
+      // separators that do not fit its default column width.
+      body += "<td x:str>" + escapeHtml(cell) + "</td>";
+    }
+    body += "</tr>";
     if (r + 1 < g->grid.size()) out += L"\r\n";
   }
-  copyTextToClipboard(out);
-  setInfoBar(InfoSeverity::Success, L"已复制整张表格（TSV 格式），可直接粘贴到 Excel。");
+  body += "</table>";
+
+  // CF_HTML: offsets are byte positions in the UTF-8 payload.
+  const std::string open =
+      "<html xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><body><!--StartFragment-->";
+  const std::string close = "<!--EndFragment--></body></html>";
+  const std::string doc = open + body + close;
+  const std::string headerTemplate =
+      "Version:0.9\r\nStartHTML:00000000\r\nEndHTML:00000000\r\n"
+      "StartFragment:00000000\r\nEndFragment:00000000\r\n";
+  size_t startHtml = headerTemplate.size();
+  size_t startFrag = startHtml + open.size();
+  size_t endFrag = startFrag + body.size();
+  size_t endHtml = startHtml + doc.size();
+  auto pad8 = [](size_t v) {
+    std::string s = std::to_string(v);
+    if (s.size() < 8) s.insert(0, 8 - s.size(), '0');
+    return s;
+  };
+  std::string html = "Version:0.9\r\nStartHTML:" + pad8(startHtml) +
+                     "\r\nEndHTML:" + pad8(endHtml) +
+                     "\r\nStartFragment:" + pad8(startFrag) +
+                     "\r\nEndFragment:" + pad8(endFrag) + "\r\n" + doc;
+
+  copyTextToClipboard(out, html);
+  setInfoBar(InfoSeverity::Success, L"已复制整张表格（TSV），可直接粘贴到 Excel / WPS。");
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,8 +1777,11 @@ void paintInfoBar() {
                               : rgba(255, 255, 255);
   drawText(glyph, g->fmtMicro, D2D1::RectF(cx - 8.0f, cy - 8.0f, cx + 8.0f, cy + 8.0f), glyphCol);
 
+  // Error messages get a copy button, so keep the text clear of it.
+  const float textRight =
+      r.right - (g->infoBar.severity == InfoSeverity::Error ? 70.0f : 40.0f);
   drawText(g->infoBar.message, g->fmtBody,
-           D2D1::RectF(r.left + 38.0f, r.top, r.right - 40.0f, r.bottom), g->theme.textPrimary);
+           D2D1::RectF(r.left + 38.0f, r.top, textRight, r.bottom), g->theme.textPrimary);
 }
 
 void paintPreviewCard() {
@@ -2413,6 +2467,10 @@ void onCommand(int id) {
       break;
     case kCtrlInfoClose:
       clearInfoBar();
+      break;
+    case kCtrlInfoCopy:
+      copyTextToClipboard(g->infoBar.message);
+      setInfoBar(InfoSeverity::Success, L"错误信息已复制到剪贴板。");
       break;
   }
   InvalidateRect(g->hwnd, nullptr, FALSE);
