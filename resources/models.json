@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "cache_dir": "%LOCALAPPDATA%\\PPTableOCR\\models",
   "url_template": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/{name}_infer.tar",
   "models": [
@@ -50,8 +50,8 @@
       "dir": "PP-OCRv6_small_det",
       "type": "det",
       "display": "PP-OCRv6_small_det (may miss small text)",
-      "size": 0,
-      "sha256": ""
+      "size": 10055680,
+      "sha256": "bfb7c1e59f0faa6b540ebdca93aea3f4b1f2477805b389fbee117820d68fe9f5"
     },
     {
       "id": "PP-OCRv6_tiny_det",
@@ -75,7 +75,7 @@
       "type": "det",
       "display": "PP-OCRv5_mobile_det",
       "size": 4935680,
-      "sha256": ""
+      "sha256": "50446e5d01ac2a73d5319c89513281f6578414c888c602f9af13f93feefffc58"
     },
     {
       "id": "PP-OCRv6_small_rec",
