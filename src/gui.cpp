@@ -143,6 +143,19 @@ constexpr int kSetHitResetAll = 3;
 constexpr int kSetHitFieldBase = 100;
 constexpr int kSetHitClearBase = 200;
 
+// Hit-test target IDs inside the Quick Export Chooser (快捷键识别完成导出) modal.
+constexpr int kExpHitNone = 0;
+constexpr int kExpHitClose = 1;
+constexpr int kExpHitViewResult = 2;
+constexpr int kExpHitOptionBase = 100;
+
+enum ExportActionId {
+  kExportCopyTsv = 0,
+  kExportSendWps,
+  kExportSaveXlsx,
+  kExportOptionCount
+};
+
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
 constexpr wchar_t kClassName[] = L"TableRecFluentWindow";
@@ -539,6 +552,22 @@ enum class IconKind {
   Settings,
   GitHub,
   GitHubUpdate,
+  TrayMinimize,
+  PowerExit,
+  Spreadsheet,
+};
+
+struct ExportOptionMeta {
+  const wchar_t* title;
+  const wchar_t* subtitle;
+  IconKind icon;
+  const wchar_t* shortcutKey;
+};
+
+constexpr ExportOptionMeta kExportOptions[kExportOptionCount] = {
+    {L"复制表格 (TSV)", L"复制到剪贴板，可直接粘贴到 Excel / WPS", IconKind::Copy, L"1"},
+    {L"写入 WPS", L"直接写入当前 WPS 工作表并自动调整列宽", IconKind::Spreadsheet, L"2"},
+    {L"导出 XLSX", L"保存为标准 Excel (.xlsx) 工作簿文件", IconKind::Export, L"3"},
 };
 
 struct Ctrl {
@@ -677,7 +706,8 @@ struct AppState {
   bool trayAdded = false;
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
-  bool autoCopyAfterRun = false;   // hotkey flow: copy the table to the clipboard on done
+  bool showExportDialogAfterRun = false;  // hotkey flow: open export chooser modal on done
+  bool hotkeyTriggeredFromTray = false;   // true if main window was hidden/minimized on hotkey
   bool firstTrayTipShown = false;
   bool closeDialogOpen = false;
   int closeDialogHot = 0;          // 1 = 最小化到托盘, 2 = 完全退出, 3 = 关闭按钮, 0 = none
@@ -686,6 +716,17 @@ struct AppState {
   D2D1_RECT_F closeDialogMinBtn{};
   D2D1_RECT_F closeDialogExitBtn{};
   D2D1_RECT_F closeDialogCloseBtn{};
+
+  // Quick Export Chooser modal (shown when global-hotkey recognition finishes).
+  bool exportDialogOpen = false;
+  bool exportDialogReturnToTray = false;
+  int exportDialogHot = kExpHitNone;
+  int exportDialogDown = kExpHitNone;
+  int exportDialogSelected = 0;    // keyboard-focused export option [0, kExportOptionCount)
+  D2D1_RECT_F exportDialogRect{};
+  D2D1_RECT_F exportDialogCloseBtn{};
+  D2D1_RECT_F exportDialogViewBtn{};
+  D2D1_RECT_F exportDialogOptionRects[kExportOptionCount]{};
 
   // Settings (快捷键设置) modal.
   bool settingsOpen = false;
@@ -1380,6 +1421,62 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       g->dc->SetTransform(prev);
       break;
     }
+    case IconKind::TrayMinimize: {
+      // Downward arrow settling into a tray bar at the bottom.
+      g->dc->DrawLine(D2D1::Point2F(cx, cy - h * 0.78f), D2D1::Point2F(cx, cy + h * 0.24f),
+                      g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.42f, cy - h * 0.16f),
+                      D2D1::Point2F(cx, cy + h * 0.28f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.42f, cy - h * 0.16f),
+                      D2D1::Point2F(cx, cy + h * 0.28f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.78f, cy + h * 0.36f),
+                      D2D1::Point2F(cx - h * 0.78f, cy + h * 0.76f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.78f, cy + h * 0.76f),
+                      D2D1::Point2F(cx + h * 0.78f, cy + h * 0.76f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.78f, cy + h * 0.76f),
+                      D2D1::Point2F(cx + h * 0.78f, cy + h * 0.36f), g->brush, sw, st);
+      break;
+    }
+    case IconKind::PowerExit: {
+      // Clean Fluent power glyph: open ring with vertical top stem.
+      const float r = h * 0.74f;
+      const float aStart = (-90.0f + 36.0f) * kPi / 180.0f;
+      const float aEnd = (-90.0f + 324.0f) * kPi / 180.0f;
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          sink->BeginFigure(D2D1::Point2F(cx + r * std::cos(aStart), cy + r * std::sin(aStart)),
+                            D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddArc(D2D1::ArcSegment(
+              D2D1::Point2F(cx + r * std::cos(aEnd), cy + r * std::sin(aEnd)), D2D1::SizeF(r, r),
+              0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          sink->Close();
+          g->dc->DrawGeometry(geo, g->brush, sw, st);
+          release(sink);
+        }
+        release(geo);
+      }
+      g->dc->DrawLine(D2D1::Point2F(cx, cy - h * 0.88f), D2D1::Point2F(cx, cy - h * 0.08f),
+                      g->brush, sw, st);
+      break;
+    }
+    case IconKind::Spreadsheet: {
+      // Crisp mini spreadsheet grid matching the app's titlebar table motif.
+      D2D1_RECT_F box = D2D1::RectF(cx - h * 0.80f, cy - h * 0.74f, cx + h * 0.80f, cy + h * 0.74f);
+      g->dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.0f, 2.0f), g->brush, sw, st);
+      float rowY = cy - h * 0.18f;
+      float rowY2 = cy + h * 0.30f;
+      float colX = cx - h * 0.18f;
+      g->dc->DrawLine(D2D1::Point2F(box.left, rowY), D2D1::Point2F(box.right, rowY), g->brush,
+                      sw * 0.9f, st);
+      g->dc->DrawLine(D2D1::Point2F(box.left, rowY2), D2D1::Point2F(box.right, rowY2), g->brush,
+                      sw * 0.85f, st);
+      g->dc->DrawLine(D2D1::Point2F(colX, rowY), D2D1::Point2F(colX, box.bottom), g->brush,
+                      sw * 0.85f, st);
+      break;
+    }
     default:
       break;
   }
@@ -1730,19 +1827,55 @@ void layoutModals() {
   const float W = g->clientDip.width, H = g->clientDip.height;
   if (W < 10.0f || H < 10.0f) return;
 
-  // Close-confirmation dialog.
+  // Close-confirmation dialog (WinUI 3 ContentDialog proportions with recessed footer).
   {
-    const float dlgW = 440.0f, dlgH = 192.0f;
+    const float dlgW = std::min(452.0f, W - 40.0f);
+    const float dlgH = 218.0f;
+    const float footerH = 66.0f;
     const float dcx = W * 0.5f, dcy = H * 0.5f;
     D2D1_RECT_F& d = g->closeDialogRect;
     d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
-    g->closeDialogCloseBtn = D2D1::RectF(d.right - 40.0f, d.top + 12.0f, d.right - 12.0f, d.top + 40.0f);
-    const float bH = 34.0f, bGap = 8.0f, bPadR = 24.0f, bPadB = 18.0f;
-    const float btnBottom = d.bottom - bPadB, btnRight = d.right - bPadR;
-    const float minW = 128.0f, exitW = 96.0f;
-    g->closeDialogMinBtn = D2D1::RectF(btnRight - minW, btnBottom - bH, btnRight, btnBottom);
-    g->closeDialogExitBtn = D2D1::RectF(btnRight - minW - bGap - exitW, btnBottom - bH,
+    g->closeDialogCloseBtn =
+        D2D1::RectF(d.right - 40.0f, d.top + 14.0f, d.right - 12.0f, d.top + 42.0f);
+    const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
+    const float footerMidY = d.bottom - footerH * 0.5f;
+    const float btnTop = footerMidY - bH * 0.5f;
+    const float btnBottom = footerMidY + bH * 0.5f;
+    const float btnRight = d.right - bPadR;
+    const float minW = 140.0f, exitW = 108.0f;
+    g->closeDialogMinBtn = D2D1::RectF(btnRight - minW, btnTop, btnRight, btnBottom);
+    g->closeDialogExitBtn = D2D1::RectF(btnRight - minW - bGap - exitW, btnTop,
                                         btnRight - minW - bGap, btnBottom);
+  }
+
+  // Quick Export Chooser dialog (auto-sized for kExportOptionCount options).
+  {
+    const float headerH = 74.0f;
+    const float cardH = 60.0f;
+    const float cardGap = 8.0f;
+    const float bodyPadB = 18.0f;
+    const float footerH = 62.0f;
+    const float listH = kExportOptionCount * cardH +
+                        std::max(0, kExportOptionCount - 1) * cardGap;
+    const float expW = std::min(468.0f, W - 40.0f);
+    const float expH = std::min(headerH + listH + bodyPadB + footerH, H - 40.0f);
+    const float ecx = W * 0.5f, ecy = H * 0.5f;
+    D2D1_RECT_F& er = g->exportDialogRect;
+    er = D2D1::RectF(ecx - expW * 0.5f, ecy - expH * 0.5f, ecx + expW * 0.5f, ecy + expH * 0.5f);
+    g->exportDialogCloseBtn =
+        D2D1::RectF(er.right - 40.0f, er.top + 14.0f, er.right - 12.0f, er.top + 42.0f);
+    const float cardL = er.left + 20.0f;
+    const float cardR = er.right - 20.0f;
+    const float firstTop = er.top + headerH;
+    for (int i = 0; i < kExportOptionCount; ++i) {
+      float top = firstTop + (float)i * (cardH + cardGap);
+      g->exportDialogOptionRects[i] = D2D1::RectF(cardL, top, cardR, top + cardH);
+    }
+    const float bH = 34.0f, bW = 96.0f;
+    const float footerMidY = er.bottom - footerH * 0.5f;
+    g->exportDialogViewBtn =
+        D2D1::RectF(er.right - 20.0f - bW, footerMidY - bH * 0.5f, er.right - 20.0f,
+                    footerMidY + bH * 0.5f);
   }
 
   // Settings dialog: clamp to leave a margin so it always fits the window.
@@ -2320,12 +2453,12 @@ void openImageDialog() {
   release(dlg);
 }
 
-void exportXlsxDialog() {
-  if (g->grid.empty()) return;
+bool exportXlsxDialog() {
+  if (g->grid.empty()) return false;
   IFileSaveDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&dlg)))) {
-    return;
+    return false;
   }
   COMDLG_FILTERSPEC filters[] = {{L"Excel 工作簿 (*.xlsx)", L"*.xlsx"}};
   dlg->SetTitle(L"导出识别结果");
@@ -2341,6 +2474,7 @@ void exportXlsxDialog() {
   }
   dlg->SetFileName(defaultName.c_str());
 
+  bool exported = false;
   if (SUCCEEDED(dlg->Show(g->hwnd))) {
     IShellItem* item = nullptr;
     if (SUCCEEDED(dlg->GetResult(&item))) {
@@ -2351,6 +2485,7 @@ void exportXlsxDialog() {
         try {
           tr::writeXlsx(wideToUtf8(outPath), g->grid, "Sheet1");
           setInfoBar(InfoSeverity::Success, L"已导出到：" + fileNameFromPath(outPath));
+          exported = true;
         } catch (const std::exception& e) {
           setInfoBar(InfoSeverity::Error, L"导出失败：" + utf8ToWide(e.what()));
         }
@@ -2359,6 +2494,7 @@ void exportXlsxDialog() {
     }
   }
   release(dlg);
+  return exported;
 }
 
 // ---------------------------------------------------------------------------
@@ -3226,17 +3362,47 @@ void paintComboPopup() {
 }
 
 void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool closeHot,
-                       bool closeDown) {
+                       bool closeDown, float footerH = 0.0f) {
   const bool dark = g->dark;
+  // Soft calibrated scrim so the Mica window & table remain subtly legible underneath.
   fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-            rgba(0, 0, 0, dark ? 0.55f : 0.42f));
-  for (int k = 14; k >= 1; --k) {
-    float s = (float)k * 1.6f;
-    fillRound(D2D1::RectF(d.left - s, d.top - s + 4.0f, d.right + s, d.bottom + s + 4.0f),
-              kRadiusModal + s, rgba(0, 0, 0, dark ? 0.022f : 0.016f));
+            rgba(0, 0, 0, dark ? 0.52f : 0.34f));
+
+  // Directional Fluent elevation shadow (downward-biased, tapered opacity, plus crisp contact).
+  for (int k = 8; k >= 1; --k) {
+    float spread = (float)k * 1.45f;
+    float yOff = 2.0f + (float)k * 1.35f;
+    float alpha = (dark ? 0.032f : 0.018f) * (1.0f - (float)(k - 1) / 9.0f);
+    fillRound(D2D1::RectF(d.left - spread, d.top - spread * 0.45f + yOff, d.right + spread,
+                          d.bottom + spread + yOff),
+              kRadiusModal + spread * 0.7f, rgba(0, 0, 0, alpha));
   }
-  D2D1_COLOR_F card = dark ? rgba(44, 44, 44, 1.0f) : rgba(252, 252, 252, 1.0f);
-  fillRound(d, kRadiusModal, card);
+  fillRound(D2D1::RectF(d.left - 0.5f, d.top + 1.0f, d.right + 0.5f, d.bottom + 1.5f),
+            kRadiusModal + 0.5f, rgba(0, 0, 0, dark ? 0.24f : 0.09f));
+
+  // WinUI 3 ContentDialog two-tone layered surface (body + optional recessed footer strip).
+  D2D1_COLOR_F bodyFill = dark ? rgba(38, 38, 40, 0.99f) : rgba(252, 252, 252, 0.99f);
+  fillRound(d, kRadiusModal, bodyFill);
+
+  if (footerH > 0.0f && footerH < (d.bottom - d.top)) {
+    const float footerTop = d.bottom - footerH;
+    D2D1_COLOR_F footerFill = dark ? rgba(29, 29, 31, 0.99f) : rgba(243, 243, 245, 0.99f);
+    g->dc->PushAxisAlignedClip(D2D1::RectF(d.left, footerTop, d.right, d.bottom),
+                               D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    fillRound(d, kRadiusModal, footerFill);
+    g->dc->PopAxisAlignedClip();
+
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(d.left + 1.0f, footerTop),
+                    D2D1::Point2F(d.right - 1.0f, footerTop), g->brush, 1.0f);
+  }
+
+  // Subtle top specular rim highlight for Win11 elevated glass fidelity.
+  setBrush(rgba(255, 255, 255, dark ? 0.075f : 0.85f));
+  g->dc->DrawLine(D2D1::Point2F(d.left + kRadiusModal, d.top + 1.0f),
+                  D2D1::Point2F(d.right - kRadiusModal, d.top + 1.0f), g->brush, 1.0f);
+
+  // Crisp outer stroke on top of both body and footer.
   strokeRound(d, kRadiusModal, 1.0f, g->theme.flyoutStroke);
 
   if (closeHot) {
@@ -3249,25 +3415,47 @@ void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool c
 }
 
 void paintModalButton(const D2D1_RECT_F& r, const wchar_t* label, bool accent, bool hot,
-                      bool down) {
+                      bool down, IconKind icon = IconKind::None, bool dangerHover = false) {
   D2D1_COLOR_F fill, stroke, fg;
+  bool drawBottomBevel = false;
   if (accent) {
     fill = down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
     stroke = rgba(0, 0, 0, 0.10f);
     fg = g->theme.textOnAccent;
+  } else if (dangerHover && (hot || down)) {
+    D2D1_COLOR_F base = g->theme.errorBg;
+    fill = down ? adjustLuminance(base, 0.90f) : base;
+    stroke = g->theme.errorAccent;
+    fg = g->theme.errorAccent;
   } else {
     fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
     stroke = g->theme.ctrlStroke;
     fg = g->theme.textPrimary;
+    drawBottomBevel = true;
   }
   fillRound(r, kRadiusCtrl, fill);
   strokeRound(r, kRadiusCtrl, 1.0f, stroke);
-  if (!accent) {
+  if (drawBottomBevel) {
     setBrush(g->theme.ctrlStrokeBottom);
     g->dc->DrawLine(D2D1::Point2F(r.left + 5.0f, r.bottom - 0.5f),
                     D2D1::Point2F(r.right - 5.0f, r.bottom - 0.5f), g->brush, 1.0f);
   }
-  drawText(label, g->fmtBodyCenter, r, fg);
+  if (icon != IconKind::None) {
+    IDWriteTextFormat* lblFmt = accent ? g->fmtBodyStrong : g->fmtBody;
+    const float iconSz = 13.0f;
+    const float gap = 6.5f;
+    const float tw = textWidth(label, lblFmt);
+    const float maxGroupW = std::max(0.0f, (r.right - r.left) - 16.0f);
+    const float groupW = std::min(maxGroupW, iconSz + gap + tw);
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float startX = cx - groupW * 0.5f;
+    drawIcon(icon, startX + iconSz * 0.5f, cy, iconSz, fg);
+    drawText(label, lblFmt, D2D1::RectF(startX + iconSz + gap, r.top, r.right - 8.0f, r.bottom),
+             fg);
+  } else {
+    drawText(label, g->fmtBodyCenter, r, fg);
+  }
 }
 
 float paintKeycapRow(const std::vector<std::wstring>& keys, float startX, float midY,
@@ -3321,35 +3509,168 @@ std::vector<std::wstring> hotkeyTokens(UINT mods, UINT vk) {
 void paintCloseDialog() {
   if (!g->closeDialogOpen) return;
   const D2D1_RECT_F& dlg = g->closeDialogRect;
+  const float footerH = 66.0f;
 
   paintModalSurface(dlg, g->closeDialogCloseBtn, g->closeDialogHot == 3,
-                    g->closeDialogDown == 3 && g->closeDialogHot == 3);
+                    g->closeDialogDown == 3 && g->closeDialogHot == 3, footerH);
+
+  // Header badge + title matching the app's Fluent header motif.
+  const D2D1_RECT_F badge =
+      D2D1::RectF(dlg.left + 22.0f, dlg.top + 20.0f, dlg.left + 50.0f, dlg.top + 48.0f);
+  fillRound(badge, kRadiusCtrl, g->theme.accentSubtle);
+  strokeRound(badge, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+  drawIcon(IconKind::TrayMinimize, (badge.left + badge.right) * 0.5f,
+           (badge.top + badge.bottom) * 0.5f, 14.0f, g->theme.accent);
 
   drawText(L"关闭表格识别工具", g->fmtDialogTitle,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 18.0f, dlg.right - 48.0f, dlg.top + 46.0f),
+           D2D1::RectF(badge.right + 12.0f, dlg.top + 20.0f, dlg.right - 48.0f, dlg.top + 48.0f),
            g->theme.textPrimary);
-  drawText(L"是否将程序最小化到系统托盘，在后台继续运行？", g->fmtBody,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 54.0f, dlg.right - 24.0f, dlg.top + 76.0f),
+
+  drawText(L"关闭主窗口时，是否最小化到系统托盘在后台继续运行？", g->fmtBody,
+           D2D1::RectF(dlg.left + 22.0f, dlg.top + 62.0f, dlg.right - 22.0f, dlg.top + 84.0f),
            g->theme.textSecondary);
-  std::wstring tipLine =
-      isGlobalHotkeyActive()
-          ? (L"最小化后按 " +
-             hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
-                            g->shortcuts[kScGlobalClipboard].vk) +
-             L" 可随时识别剪贴板图片。")
-          : L"最小化后可在系统托盘右键随时唤起或识别剪贴板图片。";
-  drawText(tipLine, g->fmtCaption,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 78.0f, dlg.right - 24.0f, dlg.top + 98.0f),
+
+  // Recessed inline hint card with native keycap badges (matches Settings modal style).
+  const D2D1_RECT_F hintCard =
+      D2D1::RectF(dlg.left + 22.0f, dlg.top + 96.0f, dlg.right - 22.0f, dlg.top + 132.0f);
+  fillRound(hintCard, kRadiusCtrl, g->theme.cardFillSecondary);
+  strokeRound(hintCard, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+  const float hintMidY = (hintCard.top + hintCard.bottom) * 0.5f;
+  if (isGlobalHotkeyActive()) {
+    const std::wstring prefix = L"后台按";
+    const float pw = textWidth(prefix, g->fmtCaption);
+    drawText(prefix, g->fmtCaption,
+             D2D1::RectF(hintCard.left + 12.0f, hintCard.top, hintCard.left + 14.0f + pw,
+                         hintCard.bottom),
+             g->theme.textTertiary);
+    std::vector<std::wstring> tokens =
+        hotkeyTokens(g->shortcuts[kScGlobalClipboard].mods, g->shortcuts[kScGlobalClipboard].vk);
+    float endX = paintKeycapRow(tokens, hintCard.left + 18.0f + pw, hintMidY,
+                                hintCard.right - 120.0f, false, false);
+    drawText(L"随时识别剪贴板图片", g->fmtCaption,
+             D2D1::RectF(endX + 8.0f, hintCard.top, hintCard.right - 10.0f, hintCard.bottom),
+             g->theme.textTertiary);
+  } else {
+    setBrush(g->theme.textTertiary);
+    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hintCard.left + 16.0f, hintMidY), 2.5f, 2.5f),
+                       g->brush);
+    drawText(L"最小化后可右键托盘图标随时唤起或识别剪贴板图片", g->fmtCaption,
+             D2D1::RectF(hintCard.left + 26.0f, hintCard.top, hintCard.right - 12.0f,
+                         hintCard.bottom),
+             g->theme.textTertiary);
+  }
+
+  // Footer left hint + right action buttons (Exit gets calm rest / subtle danger hover).
+  drawText(L"Esc 取消", g->fmtCaption,
+           D2D1::RectF(dlg.left + 22.0f, dlg.bottom - footerH, g->closeDialogExitBtn.left - 12.0f,
+                       dlg.bottom),
            g->theme.textTertiary);
 
-  setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(dlg.left + 24.0f, dlg.bottom - 66.0f),
-                  D2D1::Point2F(dlg.right - 24.0f, dlg.bottom - 66.0f), g->brush, 1.0f);
-
   paintModalButton(g->closeDialogExitBtn, L"完全退出", false, g->closeDialogHot == 2,
-                   g->closeDialogDown == 2 && g->closeDialogHot == 2);
+                   g->closeDialogDown == 2 && g->closeDialogHot == 2, IconKind::PowerExit, true);
   paintModalButton(g->closeDialogMinBtn, L"最小化到托盘", true, g->closeDialogHot == 1,
-                   g->closeDialogDown == 1 && g->closeDialogHot == 1);
+                   g->closeDialogDown == 1 && g->closeDialogHot == 1, IconKind::TrayMinimize,
+                   false);
+}
+
+void paintExportDialog() {
+  if (!g->exportDialogOpen) return;
+  const D2D1_RECT_F& d = g->exportDialogRect;
+  const float footerH = 62.0f;
+
+  paintModalSurface(d, g->exportDialogCloseBtn, g->exportDialogHot == kExpHitClose,
+                    g->exportDialogDown == kExpHitClose && g->exportDialogHot == kExpHitClose,
+                    footerH);
+
+  // Header: success badge + title + table-size pill (matches DataGrid header pill).
+  const D2D1_RECT_F badge =
+      D2D1::RectF(d.left + 20.0f, d.top + 18.0f, d.left + 48.0f, d.top + 46.0f);
+  fillRound(badge, kRadiusCtrl, g->theme.successBg);
+  strokeRound(badge, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+  drawIcon(IconKind::Check, (badge.left + badge.right) * 0.5f, (badge.top + badge.bottom) * 0.5f,
+           13.5f, g->theme.successAccent);
+
+  const std::wstring titleStr = L"识别完成，选择导出方式";
+  const float titleX = badge.right + 12.0f;
+  drawText(titleStr, g->fmtDialogTitle,
+           D2D1::RectF(titleX, d.top + 16.0f, d.right - 48.0f, d.top + 42.0f),
+           g->theme.textPrimary);
+
+  // Subtitle + compact "N 行 × M 列" pill right below the title.
+  const std::wstring dimStr = std::to_wstring(g->grid.size()) + L" 行 × " +
+                              std::to_wstring(g->colWidths.size()) + L" 列";
+  const float pillW = std::max(58.0f, textWidth(dimStr, g->fmtMicro) + 16.0f);
+  const D2D1_RECT_F dimPill =
+      D2D1::RectF(titleX, d.top + 44.0f, titleX + pillW, d.top + 62.0f);
+  fillRound(dimPill, 9.0f, g->theme.cardFillSecondary);
+  strokeRound(dimPill, 9.0f, 1.0f, g->theme.cardStroke);
+  drawText(dimStr, g->fmtMicro, dimPill, g->theme.textSecondary);
+
+  drawText(L"点击卡片或按数字键即可快速导出", g->fmtCaption,
+           D2D1::RectF(dimPill.right + 8.0f, d.top + 44.0f, d.right - 20.0f, d.top + 62.0f),
+           g->theme.textTertiary);
+
+  // Interactive Fluent export option cards.
+  for (int i = 0; i < kExportOptionCount; ++i) {
+    const D2D1_RECT_F& r = g->exportDialogOptionRects[i];
+    if (r.bottom > d.bottom - footerH - 4.0f) break;
+    const ExportOptionMeta& opt = kExportOptions[i];
+    const bool hot = (g->exportDialogHot == kExpHitOptionBase + i);
+    const bool down = hot && (g->exportDialogDown == kExpHitOptionBase + i);
+    const bool selected = (g->exportDialogSelected == i);
+    const bool active = hot || selected;
+
+    D2D1_COLOR_F fill = down ? g->theme.ctrlPressed
+                             : (hot ? g->theme.ctrlHover
+                                    : (selected ? g->theme.cardFill : g->theme.cardFillSecondary));
+    D2D1_COLOR_F stroke = active ? g->theme.accent : g->theme.cardStroke;
+    fillRound(r, 8.0f, fill);
+    strokeRound(r, 8.0f, active ? 1.25f : 1.0f, stroke);
+    if (!active) {
+      setBrush(g->theme.ctrlStrokeBottom);
+      g->dc->DrawLine(D2D1::Point2F(r.left + 6.0f, r.bottom - 0.5f),
+                      D2D1::Point2F(r.right - 6.0f, r.bottom - 0.5f), g->brush, 1.0f);
+    }
+
+    // Left Fluent accent indicator pill (matches ComboBox selected item motif).
+    if (active) {
+      fillRound(D2D1::RectF(r.left + 3.0f, r.top + 14.0f, r.left + 6.0f, r.bottom - 14.0f), 1.5f,
+                g->theme.accent);
+    }
+
+    // Left 36x36 rounded icon badge.
+    const float midY = (r.top + r.bottom) * 0.5f;
+    const D2D1_RECT_F iconBox =
+        D2D1::RectF(r.left + 14.0f, midY - 18.0f, r.left + 50.0f, midY + 18.0f);
+    fillRound(iconBox, kRadiusCtrl, active ? g->theme.accentSubtle : g->theme.ctrlFill);
+    strokeRound(iconBox, kRadiusCtrl, 1.0f, active ? g->theme.accentSubtle : g->theme.ctrlStroke);
+    drawIcon(opt.icon, (iconBox.left + iconBox.right) * 0.5f,
+             (iconBox.top + iconBox.bottom) * 0.5f, 15.0f,
+             active ? g->theme.accent : g->theme.textPrimary);
+
+    // Right keycap badge ("1", "2", "3").
+    const float keyCapW = 24.0f;
+    const float keyX = r.right - 14.0f - keyCapW;
+    paintKeycapRow({opt.shortcutKey}, keyX, midY, r.right - 10.0f, active, false);
+
+    // Two-line label & description.
+    const float textL = iconBox.right + 12.0f;
+    const float textR = keyX - 10.0f;
+    drawText(opt.title, g->fmtBodyStrong, D2D1::RectF(textL, r.top + 10.0f, textR, midY + 1.0f),
+             g->theme.textPrimary);
+    drawText(opt.subtitle, g->fmtCaption, D2D1::RectF(textL, midY + 1.0f, textR, r.bottom - 9.0f),
+             g->theme.textSecondary);
+  }
+
+  // Footer keyboard hints + "查看结果" button.
+  drawText(L"↑↓ 切换 · Enter 确认 · Esc 关闭", g->fmtCaption,
+           D2D1::RectF(d.left + 20.0f, d.bottom - footerH, g->exportDialogViewBtn.left - 12.0f,
+                       d.bottom),
+           g->theme.textTertiary);
+  paintModalButton(g->exportDialogViewBtn, L"查看结果", false,
+                   g->exportDialogHot == kExpHitViewResult,
+                   g->exportDialogDown == kExpHitViewResult &&
+                       g->exportDialogHot == kExpHitViewResult);
 }
 
 void paintSettings() {
@@ -3358,7 +3679,7 @@ void paintSettings() {
   const float L = d.left, T = d.top, R = d.right;
 
   paintModalSurface(d, g->settingsCloseBtn, g->settingsHot == kSetHitClose,
-                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose);
+                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose, 62.0f);
 
   drawText(L"快捷键设置", g->fmtDialogTitle,
            D2D1::RectF(L + 24.0f, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -3491,10 +3812,6 @@ void paintSettings() {
     paintShortcutRow(i);
   }
 
-  setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, d.bottom - 62.0f),
-                  D2D1::Point2F(R - 24.0f, d.bottom - 62.0f), g->brush, 1.0f);
-
   paintModalButton(g->settingsResetBtn, L"全部恢复默认", false,
                    g->settingsHot == kSetHitResetAll,
                    g->settingsDown == kSetHitResetAll && g->settingsHot == kSetHitResetAll);
@@ -3503,7 +3820,7 @@ void paintSettings() {
 }
 
 void paintTooltip() {
-  if (g->closeDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
+  if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
   const Ctrl& c = g->controls[g->hotCtrl];
   if (!c.visible || c.tooltip.empty()) return;
@@ -3558,6 +3875,7 @@ void paint() {
   paintComboPopup();
   paintTooltip();
   paintCloseDialog();
+  paintExportDialog();
   paintSettings();
 
   HRESULT hr = g->dc->EndDraw();
@@ -3612,6 +3930,16 @@ int hitCloseDialogButton(float x, float y) {
   if (ptInRect(g->closeDialogExitBtn, x, y)) return 2;
   if (ptInRect(g->closeDialogMinBtn, x, y)) return 1;
   return 0;
+}
+
+int hitExportDialogElement(float x, float y) {
+  if (!g->exportDialogOpen) return kExpHitNone;
+  if (ptInRect(g->exportDialogCloseBtn, x, y)) return kExpHitClose;
+  if (ptInRect(g->exportDialogViewBtn, x, y)) return kExpHitViewResult;
+  for (int i = 0; i < kExportOptionCount; ++i) {
+    if (ptInRect(g->exportDialogOptionRects[i], x, y)) return kExpHitOptionBase + i;
+  }
+  return kExpHitNone;
 }
 
 int hitSettingsElement(float x, float y) {
@@ -3895,6 +4223,8 @@ void cancelShortcutCapture() {
 
 void openSettings() {
   if (g->settingsOpen) return;
+  g->exportDialogOpen = false;
+  g->closeDialogOpen = false;
   g->settingsOpen = true;
   g->capturingSlot = -1;
   g->capturingMods = 0;
@@ -4151,6 +4481,7 @@ void minimizeToTray() {
 
 void openCloseDialog() {
   if (g->closeDialogOpen) return;
+  g->exportDialogOpen = false;
   g->closeDialogOpen = true;
   g->closeDialogHot = 0;
   g->closeDialogDown = 0;
@@ -4160,8 +4491,69 @@ void openCloseDialog() {
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-// Convert the newest clipboard image to a table and copy the result to the clipboard so it
-// can be pasted straight into Excel/WPS. Works whether the window is shown or in the tray.
+void closeExportDialog() {
+  g->exportDialogOpen = false;
+  g->exportDialogReturnToTray = false;
+  g->exportDialogHot = kExpHitNone;
+  g->exportDialogDown = kExpHitNone;
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void openExportDialog(bool returnToTray) {
+  if (g->grid.empty()) return;
+  g->closeDialogOpen = false;
+  if (g->settingsOpen) closeSettings();
+  g->exportDialogOpen = true;
+  g->exportDialogReturnToTray = returnToTray;
+  g->exportDialogHot = kExpHitNone;
+  g->exportDialogDown = kExpHitNone;
+  g->exportDialogSelected = 0;
+  g->openCombo = -1;
+  if (g->focusEdit >= 0) {
+    g->controls[g->focusEdit].focused = false;
+    g->focusEdit = -1;
+    KillTimer(g->hwnd, kCaretTimerId);
+  }
+  layoutUI();
+  SetForegroundWindow(g->hwnd);
+  SetFocus(g->hwnd);
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void executeExportDialogOption(int idx) {
+  if (idx < 0 || idx >= kExportOptionCount) return;
+  const bool returnToTray = g->exportDialogReturnToTray;
+  closeExportDialog();
+  switch (idx) {
+    case kExportCopyTsv:
+      copyTableAsTsv();
+      if (returnToTray) {
+        ShowWindow(g->hwnd, SW_HIDE);
+        showTrayBalloon(L"表格已复制", L"已复制到剪贴板，可直接在 Excel / WPS 中粘贴。");
+      }
+      break;
+    case kExportSendWps:
+      if (sendTableToWps()) {
+        setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
+        if (returnToTray) {
+          ShowWindow(g->hwnd, SW_HIDE);
+          showTrayBalloon(L"已写入 WPS", L"表格已写入当前 WPS 工作表（含列宽）。");
+        }
+      } else {
+        setInfoBar(InfoSeverity::Error, L"未找到 WPS 表格，请先打开 WPS 并新建或打开一个工作表。");
+      }
+      break;
+    case kExportSaveXlsx:
+      if (exportXlsxDialog() && returnToTray) {
+        ShowWindow(g->hwnd, SW_HIDE);
+      }
+      break;
+  }
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+// Convert the newest clipboard image to a table and prompt the user with the Fluent Quick
+// Export modal when done. Works whether the window is shown or minimized to the tray.
 void triggerClipboardToTable() {
   if (g->busy) {
     setInfoBar(InfoSeverity::Warning, L"正在识别中，请等待当前任务完成。");
@@ -4182,10 +4574,15 @@ void triggerClipboardToTable() {
   }
   loadImageFromPath(path);
   if (g->imagePath != path) return;  // load failed; error already shown
-  g->autoCopyAfterRun = true;
+  g->hotkeyTriggeredFromTray = (!IsWindowVisible(g->hwnd) || IsIconic(g->hwnd));
+  g->showExportDialogAfterRun = true;
   startRecognition();
-  if (!g->busy) g->autoCopyAfterRun = false;  // start was refused (config/token); error shown
-  else setInfoBar(InfoSeverity::Info, L"正在识别剪贴板图片，完成后将自动复制到剪贴板…");
+  if (!g->busy) {
+    g->showExportDialogAfterRun = false;
+    g->hotkeyTriggeredFromTray = false;
+  } else {
+    setInfoBar(InfoSeverity::Info, L"正在识别剪贴板图片，完成后将弹出导出选项…");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4369,6 +4766,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         closeSettings();
         return 0;
       }
+      if (g->exportDialogOpen) {
+        closeExportDialog();
+        return 0;
+      }
       if (!g->closeDialogOpen) openCloseDialog();
       return 0;
 
@@ -4474,7 +4875,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      if (g->closeDialogOpen || g->settingsOpen) return HTCLIENT;  // modal: no drag / resize
+      if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen) return HTCLIENT;  // modal: no drag / resize
 
       if (!IsZoomed(hwnd)) {
         const float border = 6.0f;
@@ -4573,6 +4974,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           g->closeDialogHot = h;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
+        return 0;
+      }
+      if (g->exportDialogOpen) {
+        int h = hitExportDialogElement(dp.x, dp.y);
+        bool dirty = (h != g->exportDialogHot);
+        g->exportDialogHot = h;
+        if (h >= kExpHitOptionBase && h < kExpHitOptionBase + kExportOptionCount) {
+          int idx = h - kExpHitOptionBase;
+          if (idx != g->exportDialogSelected) {
+            g->exportDialogSelected = idx;
+            dirty = true;
+          }
+        }
+        if (dirty) InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
       if (g->settingsOpen) {
@@ -4747,6 +5162,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (g->exportDialogOpen) {
+        int b = hitExportDialogElement(dp.x, dp.y);
+        if (b != kExpHitNone) {
+          g->exportDialogDown = b;
+          g->exportDialogHot = b;
+          if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
+            g->exportDialogSelected = b - kExpHitOptionBase;
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (!ptInRect(g->exportDialogRect, dp.x, dp.y)) {
+          closeExportDialog();
+        }
+        return 0;
+      }
 
       if (g->settingsOpen) {
         if (!ptInRect(g->settingsRect, dp.x, dp.y)) {
@@ -4887,6 +5316,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONDBLCLK: {
+      if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
@@ -4919,6 +5349,25 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
           } else if (b == 3) {
             g->closeDialogOpen = false;
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (g->exportDialogOpen) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        int b = hitExportDialogElement(dp.x, dp.y);
+        int down = g->exportDialogDown;
+        g->exportDialogDown = kExpHitNone;
+        ReleaseCapture();
+        if (b != kExpHitNone && b == down) {
+          if (b == kExpHitClose || b == kExpHitViewResult) {
+            closeExportDialog();
+            return 0;
+          } else if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
+            executeExportDialogOption(b - kExpHitOptionBase);
+            return 0;
           }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -4976,6 +5425,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CAPTURECHANGED:
       g->activeCtrl = -1;
+      g->closeDialogDown = 0;
+      g->exportDialogDown = kExpHitNone;
+      g->settingsDown = kSetHitNone;
       g->splitterDragging = false;
       g->panningPreview = false;
       g->vThumbDown = false;
@@ -4984,6 +5436,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_MOUSEWHEEL: {
+      if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -5060,6 +5513,25 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == VK_RETURN) {
           minimizeToTray();
+        }
+        return 0;
+      }
+      if (g->exportDialogOpen) {
+        if (wParam == VK_ESCAPE) {
+          closeExportDialog();
+        } else if (wParam == VK_UP) {
+          g->exportDialogSelected =
+              (g->exportDialogSelected + kExportOptionCount - 1) % kExportOptionCount;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == VK_DOWN) {
+          g->exportDialogSelected = (g->exportDialogSelected + 1) % kExportOptionCount;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == VK_RETURN) {
+          executeExportDialogOption(g->exportDialogSelected);
+        } else if (wParam >= '1' && wParam < (WPARAM)('1' + kExportOptionCount)) {
+          executeExportDialogOption((int)(wParam - '1'));
+        } else if (wParam >= VK_NUMPAD1 && wParam < (WPARAM)(VK_NUMPAD1 + kExportOptionCount)) {
+          executeExportDialogOption((int)(wParam - VK_NUMPAD1));
         }
         return 0;
       }
@@ -5234,6 +5706,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                                    : LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
       }
+      if (g->exportDialogOpen) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        SetCursor(hitExportDialogElement(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
+                                                     : LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+      }
       if (g->settingsOpen) {
         POINT pt{};
         GetCursorPos(&pt);
@@ -5307,19 +5788,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));
         }
       }
-      // Global-hotkey flow: put the finished table on the clipboard so the user can paste
-      // it straight into Excel/WPS, and notify via the tray without stealing focus.
-      if (g->autoCopyAfterRun) {
-        g->autoCopyAfterRun = false;
-        copyTableAsTsv();
-        showTrayBalloon(L"表格已复制", L"识别完成，可直接在 Excel / WPS 中粘贴。");
+      // Global-hotkey flow: surface the Fluent Quick Export Chooser modal so the user can
+      // pick any export target (TSV clipboard, WPS, XLSX) or inspect the recognized table.
+      if (g->showExportDialogAfterRun) {
+        const bool fromTray = g->hotkeyTriggeredFromTray;
+        g->showExportDialogAfterRun = false;
+        g->hotkeyTriggeredFromTray = false;
+        if (g->grid.empty()) {
+          showTrayBalloon(L"表格识别工具", L"未识别出有效表格内容。");
+        } else {
+          if (fromTray) showMainWindow();
+          openExportDialog(fromTray);
+        }
       }
       return 0;
     }
 
     case WM_APP_CANCELLED: {
       if (g->worker.joinable()) g->worker.join();
-      g->autoCopyAfterRun = false;
+      g->showExportDialogAfterRun = false;
+      g->hotkeyTriggeredFromTray = false;
       g->busy = false;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -5365,7 +5853,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
       delete msgText;
       if (g->worker.joinable()) g->worker.join();
-      g->autoCopyAfterRun = false;
+      g->showExportDialogAfterRun = false;
+      g->hotkeyTriggeredFromTray = false;
       g->busy = false;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
