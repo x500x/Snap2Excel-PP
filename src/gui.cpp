@@ -87,12 +87,61 @@ constexpr int kTrayMenuHotkey = 9002;
 constexpr int kTrayMenuExit = 9003;
 constexpr int kTrayMenuSettings = 9004;
 
-// Default global hotkey (Ctrl+Win+V) and its registry value names under kSettingsKey.
-constexpr UINT kDefaultHotkeyMods = MOD_CONTROL | MOD_WIN;
-constexpr UINT kDefaultHotkeyVk = 'V';
-constexpr const wchar_t* kHotkeyModsValue = L"HotkeyMods";
-constexpr const wchar_t* kHotkeyVkValue = L"HotkeyVk";
-constexpr const wchar_t* kHotkeyEnabledValue = L"HotkeyEnabled";
+#ifndef MAPVK_VSC_TO_VK_EX
+#define MAPVK_VSC_TO_VK_EX 3
+#endif
+
+// All customizable shortcuts (1 global + 7 in-app). Leaving a shortcut empty (vk == 0) disables
+// it; setting a non-conflicting key combination enables it immediately — no separate toggle switch.
+enum ShortcutId {
+  kScGlobalClipboard = 0,
+  kScOpenImage,
+  kScPasteImage,
+  kScStartRec,
+  kScCancelOrClose,
+  kScExportXlsx,
+  kScCopyResult,
+  kScFocusToken,
+  kShortcutCount
+};
+
+struct ShortcutBinding {
+  UINT mods = 0;
+  UINT vk = 0;
+  bool empty() const { return vk == 0; }
+  bool matches(UINT m, UINT k) const { return vk != 0 && mods == m && vk == k; }
+};
+
+struct ShortcutMeta {
+  const wchar_t* label;
+  const wchar_t* regModsName;
+  const wchar_t* regVkName;
+  UINT defaultMods;
+  UINT defaultVk;
+  bool isGlobal;
+};
+
+constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
+    {L"识别剪贴板图片", L"HotkeyMods", L"HotkeyVk", MOD_CONTROL | MOD_WIN, 'V', true},
+    {L"打开图片", L"ScOpenMods", L"ScOpenVk", MOD_CONTROL, 'O', false},
+    {L"粘贴剪贴板截图", L"ScPasteMods", L"ScPasteVk", MOD_CONTROL, 'V', false},
+    {L"开始识别", L"ScRunMods", L"ScRunVk", 0, VK_F5, false},
+    {L"取消识别 / 关闭弹层", L"ScCancelMods", L"ScCancelVk", 0, VK_ESCAPE, false},
+    {L"导出 XLSX", L"ScExportMods", L"ScExportVk", MOD_CONTROL, 'S', false},
+    {L"复制单元格 / 整张表格", L"ScCopyMods", L"ScCopyVk", MOD_CONTROL, 'C', false},
+    {L"聚焦云端 Token 输入框", L"ScTokenMods", L"ScTokenVk", MOD_CONTROL, 'T', false},
+};
+
+// Legacy registry value from earlier versions; read once for migration and removed on save.
+constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
+
+// Hit-test target IDs inside the Settings (快捷键设置) modal.
+constexpr int kSetHitNone = 0;
+constexpr int kSetHitClose = 1;
+constexpr int kSetHitDone = 2;
+constexpr int kSetHitResetAll = 3;
+constexpr int kSetHitFieldBase = 100;
+constexpr int kSetHitClearBase = 200;
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
@@ -627,9 +676,7 @@ struct AppState {
   NOTIFYICONDATAW trayIcon{};
   bool trayAdded = false;
   bool hotkeyRegistered = false;
-  UINT hotkeyMods = kDefaultHotkeyMods;  // configurable, persisted to the registry
-  UINT hotkeyVk = kDefaultHotkeyVk;
-  bool hotkeyEnabled = true;
+  ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
   bool autoCopyAfterRun = false;   // hotkey flow: copy the table to the clipboard on done
   bool firstTrayTipShown = false;
   bool closeDialogOpen = false;
@@ -642,19 +689,17 @@ struct AppState {
 
   // Settings (快捷键设置) modal.
   bool settingsOpen = false;
-  bool capturingHotkey = false;    // armed: the next key combination is captured
+  int capturingSlot = -1;          // >= 0: armed to capture shortcut for this ShortcutId
   UINT capturingMods = 0;          // live held modifiers while capturing
   std::wstring hotkeyError;        // inline validation message
-  int settingsHot = 0;             // 0 none, 1 field, 2 reset, 3 toggle, 4 done, 5 close
-  int settingsDown = 0;
+  int settingsHot = kSetHitNone;
+  int settingsDown = kSetHitNone;
   D2D1_RECT_F settingsRect{};
-  D2D1_RECT_F settingsHotkeyField{};
+  D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
+  D2D1_RECT_F settingsClearRects[kShortcutCount]{};
   D2D1_RECT_F settingsResetBtn{};
-  D2D1_RECT_F settingsToggleTrack{};
-  D2D1_RECT_F settingsToggleRow{};  // clickable label + switch
   D2D1_RECT_F settingsDoneBtn{};
   D2D1_RECT_F settingsCloseBtn{};
-  D2D1_RECT_F settingsListTop{};    // top-left anchor of the in-app shortcut list
 
   // Result DataGrid
   std::vector<std::vector<std::string>> grid;
@@ -750,6 +795,7 @@ void ensureAnimTimer();
 void setInfoBar(InfoSeverity sev, const std::wstring& msg);
 void syncControlStates();
 std::wstring hotkeyToString(UINT mods, UINT vk);
+bool isGlobalHotkeyActive();
 void updateTrayTooltip();
 void startUpdateCheck(bool manual);
 
@@ -1702,22 +1748,41 @@ void layoutModals() {
   // Settings dialog: clamp to leave a margin so it always fits the window.
   {
     const float setW = std::min(620.0f, W - 40.0f);
-    const float setH = std::min(498.0f, H - 40.0f);
+    const float setH = std::min(536.0f, H - 40.0f);
     const float scx = W * 0.5f, scy = H * 0.5f;
     D2D1_RECT_F& sr = g->settingsRect;
     sr = D2D1::RectF(scx - setW * 0.5f, scy - setH * 0.5f, scx + setW * 0.5f, scy + setH * 0.5f);
     const float L = sr.left, T = sr.top, R = sr.right;
     g->settingsCloseBtn = D2D1::RectF(R - 40.0f, T + 12.0f, R - 12.0f, T + 40.0f);
-    const float rowTop = T + 106.0f;
-    const float rowBot = rowTop + 40.0f;
-    g->settingsToggleTrack = D2D1::RectF(R - 66.0f, rowTop + 10.0f, R - 24.0f, rowTop + 30.0f);
-    g->settingsToggleRow = D2D1::RectF(R - 116.0f, rowTop, R - 24.0f, rowBot);
-    g->settingsResetBtn = D2D1::RectF(g->settingsToggleRow.left - 102.0f, rowTop,
-                                      g->settingsToggleRow.left - 12.0f, rowBot);
-    g->settingsHotkeyField = D2D1::RectF(L + 24.0f, rowTop, g->settingsResetBtn.left - 10.0f, rowBot);
+    g->settingsResetBtn =
+        D2D1::RectF(L + 24.0f, sr.bottom - 50.0f, L + 136.0f, sr.bottom - 16.0f);
     g->settingsDoneBtn =
-        D2D1::RectF(R - 116.0f, sr.bottom - 52.0f, R - 24.0f, sr.bottom - 18.0f);
-    g->settingsListTop = D2D1::RectF(L + 24.0f, T + 224.0f, R - 24.0f, sr.bottom - 66.0f);
+        D2D1::RectF(R - 116.0f, sr.bottom - 50.0f, R - 24.0f, sr.bottom - 16.0f);
+
+    const float fieldL = L + 244.0f;
+    const float fieldR = R - 24.0f;
+
+    // Row 0: Global hotkey
+    const float gTop = T + 96.0f;
+    const float gH = 34.0f;
+    g->settingsFieldRects[kScGlobalClipboard] = D2D1::RectF(fieldL, gTop, fieldR, gTop + gH);
+    g->settingsClearRects[kScGlobalClipboard] =
+        D2D1::RectF(fieldR - 28.0f, gTop + 5.0f, fieldR - 4.0f, gTop + 29.0f);
+
+    // Rows 1..kShortcutCount-1: In-app shortcuts
+    const float listTop = T + 200.0f;
+    const float listBot = sr.bottom - 66.0f;
+    const int inAppCount = kShortcutCount - 1;
+    const float availH = std::max(140.0f, listBot - listTop);
+    const float rowStep = std::min(38.0f, availH / (float)inAppCount);
+    const float rowH = std::min(32.0f, std::max(24.0f, rowStep - 6.0f));
+    for (int i = 1; i < kShortcutCount; ++i) {
+      float ry = listTop + (float)(i - 1) * rowStep;
+      g->settingsFieldRects[i] = D2D1::RectF(fieldL, ry, fieldR, ry + rowH);
+      float cy = ry + rowH * 0.5f;
+      g->settingsClearRects[i] =
+          D2D1::RectF(fieldR - 28.0f, cy - 12.0f, fieldR - 4.0f, cy + 12.0f);
+    }
   }
 }
 
@@ -2654,13 +2719,17 @@ void paintPreviewCard() {
              D2D1::RectF(dz.left + 10.0f, cy + 22.0f, dz.right - 10.0f, cy + 40.0f),
              g->theme.textTertiary);
 
-    // Subtle shortcut hint pill below the caption
-    const std::wstring hint = L"Ctrl + V 粘贴截图";
-    float hw = std::min(dz.right - dz.left - 24.0f, textWidth(hint, g->fmtMicro) + 18.0f);
-    D2D1_RECT_F hp = D2D1::RectF(cx - hw * 0.5f, cy + 46.0f, cx + hw * 0.5f, cy + 66.0f);
-    fillRound(hp, 10.0f, g->theme.ctrlFill);
-    strokeRound(hp, 10.0f, 0.9f, g->theme.ctrlStroke);
-    drawText(hint, g->fmtMicro, hp, g->theme.textSecondary);
+    // Subtle shortcut hint pill below the caption (reflects current paste shortcut; hidden if cleared)
+    if (!g->shortcuts[kScPasteImage].empty()) {
+      const std::wstring hint =
+          hotkeyToString(g->shortcuts[kScPasteImage].mods, g->shortcuts[kScPasteImage].vk) +
+          L" 粘贴截图";
+      float hw = std::min(dz.right - dz.left - 24.0f, textWidth(hint, g->fmtMicro) + 18.0f);
+      D2D1_RECT_F hp = D2D1::RectF(cx - hw * 0.5f, cy + 46.0f, cx + hw * 0.5f, cy + 66.0f);
+      fillRound(hp, 10.0f, g->theme.ctrlFill);
+      strokeRound(hp, 10.0f, 0.9f, g->theme.ctrlStroke);
+      drawText(hint, g->fmtMicro, hp, g->theme.textSecondary);
+    }
   }
   g->dc->PopAxisAlignedClip();
 
@@ -3263,8 +3332,10 @@ void paintCloseDialog() {
            D2D1::RectF(dlg.left + 24.0f, dlg.top + 54.0f, dlg.right - 24.0f, dlg.top + 76.0f),
            g->theme.textSecondary);
   std::wstring tipLine =
-      g->hotkeyEnabled
-          ? (L"最小化后按 " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) +
+      isGlobalHotkeyActive()
+          ? (L"最小化后按 " +
+             hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
+                            g->shortcuts[kScGlobalClipboard].vk) +
              L" 可随时识别剪贴板图片。")
           : L"最小化后可在系统托盘右键随时唤起或识别剪贴板图片。";
   drawText(tipLine, g->fmtCaption,
@@ -3285,83 +3356,101 @@ void paintSettings() {
   if (!g->settingsOpen) return;
   const D2D1_RECT_F& d = g->settingsRect;
   const float L = d.left, T = d.top, R = d.right;
-  const bool dark = g->dark;
 
-  paintModalSurface(d, g->settingsCloseBtn, g->settingsHot == 5,
-                    g->settingsDown == 5 && g->settingsHot == 5);
+  paintModalSurface(d, g->settingsCloseBtn, g->settingsHot == kSetHitClose,
+                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose);
 
   drawText(L"快捷键设置", g->fmtDialogTitle,
-           D2D1::RectF(L + 24.0f, T + 16.0f, R - 48.0f, T + 46.0f), g->theme.textPrimary);
+           D2D1::RectF(L + 24.0f, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
+  drawText(L"点击输入框录制组合键；留空即关闭，设置不冲突的组合键即生效。", g->fmtCaption,
+           D2D1::RectF(L + 24.0f, T + 44.0f, R - 24.0f, T + 62.0f), g->theme.textTertiary);
 
-  // --- Global hotkey ---
-  drawText(L"全局快捷键", g->fmtSection, D2D1::RectF(L + 24.0f, T + 58.0f, R - 24.0f, T + 80.0f),
-           g->theme.textPrimary);
-  drawText(L"在任意窗口中直接识别剪贴板表格图片，点击输入框即可录制新组合键。", g->fmtCaption,
-           D2D1::RectF(L + 24.0f, T + 81.0f, R - 24.0f, T + 99.0f), g->theme.textTertiary);
+  auto paintShortcutRow = [&](int idx) {
+    const D2D1_RECT_F& fld = g->settingsFieldRects[idx];
+    const D2D1_RECT_F& clr = g->settingsClearRects[idx];
+    const ShortcutBinding& sc = g->shortcuts[idx];
+    const bool capturing = (g->capturingSlot == idx);
+    const bool fieldHot = (g->settingsHot == kSetHitFieldBase + idx);
+    const bool clearHot = (g->settingsHot == kSetHitClearBase + idx);
+    const bool clearDown = clearHot && (g->settingsDown == kSetHitClearBase + idx);
+    const bool globalConflict = (idx == kScGlobalClipboard && !sc.empty() && !g->hotkeyRegistered);
 
-  const D2D1_RECT_F& fld = g->settingsHotkeyField;
-  {
-    bool hot = (g->settingsHot == 1) || g->capturingHotkey;
-    D2D1_COLOR_F fill = g->capturingHotkey
+    drawText(kShortcutMeta[idx].label, g->fmtBody,
+             D2D1::RectF(L + 24.0f, fld.top, fld.left - 12.0f, fld.bottom),
+             g->theme.textPrimary);
+
+    D2D1_COLOR_F fill = capturing
                             ? g->theme.accentSubtle
-                            : (!g->hotkeyEnabled ? g->theme.ctrlDisabled
-                                                 : (hot ? g->theme.ctrlHover : g->theme.ctrlFill));
+                            : (sc.empty() ? (fieldHot ? g->theme.ctrlHover : g->theme.ctrlDisabled)
+                                          : ((fieldHot || clearHot) ? g->theme.ctrlHover
+                                                                    : g->theme.ctrlFill));
+    D2D1_COLOR_F stroke = capturing ? g->theme.accent
+                                    : (globalConflict ? g->theme.warnAccent : g->theme.ctrlStroke);
     fillRound(fld, kRadiusCtrl, fill);
-    strokeRound(fld, kRadiusCtrl, g->capturingHotkey ? 1.6f : 1.0f,
-                g->capturingHotkey ? g->theme.accent : g->theme.ctrlStroke);
-    if (!g->capturingHotkey && g->hotkeyEnabled) {
+    strokeRound(fld, kRadiusCtrl, capturing ? 1.6f : 1.0f, stroke);
+    if (!capturing && !sc.empty()) {
       setBrush(g->theme.ctrlStrokeBottom);
       g->dc->DrawLine(D2D1::Point2F(fld.left + 5.0f, fld.bottom - 0.5f),
                       D2D1::Point2F(fld.right - 5.0f, fld.bottom - 0.5f), g->brush, 1.0f);
     }
 
     const float fldMidY = (fld.top + fld.bottom) * 0.5f;
-    if (g->capturingHotkey) {
+    if (capturing) {
       std::vector<std::wstring> held = hotkeyTokens(g->capturingMods, 0);
       if (!held.empty()) {
-        float endX = paintKeycapRow(held, fld.left + 10.0f, fldMidY, fld.right - 84.0f, true, false);
+        float endX =
+            paintKeycapRow(held, fld.left + 10.0f, fldMidY, fld.right - 84.0f, true, false);
         drawText(L"+ 按主键…", g->fmtCaption,
                  D2D1::RectF(endX + 6.0f, fld.top, fld.right - 10.0f, fld.bottom),
                  g->theme.accent);
       } else {
-        drawText(L"请按下组合键（如 Ctrl + Alt + V）…", g->fmtBody,
+        drawText(kShortcutMeta[idx].isGlobal ? L"请按下组合键（如 Ctrl + Shift + V）…"
+                                             : L"请按下快捷键（Backspace 清空）…",
+                 g->fmtCaption,
                  D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 12.0f, fld.bottom),
                  g->theme.accent);
       }
-    } else {
-      std::vector<std::wstring> tokens = hotkeyTokens(g->hotkeyMods, g->hotkeyVk);
-      float endX = paintKeycapRow(tokens, fld.left + 10.0f, fldMidY, fld.right - 68.0f, false,
-                                  !g->hotkeyEnabled);
-      if (g->settingsHot == 1 && fld.right - endX > 66.0f) {
+    } else if (sc.empty()) {
+      drawText(L"未设置（已关闭）", g->fmtCaption,
+               D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 72.0f, fld.bottom),
+               g->theme.textTertiary);
+      if (fieldHot) {
         drawText(L"点击录制", g->fmtCaption,
                  D2D1::RectF(fld.right - 64.0f, fld.top, fld.right - 10.0f, fld.bottom),
                  g->theme.accent);
       }
+    } else {
+      std::vector<std::wstring> tokens = hotkeyTokens(sc.mods, sc.vk);
+      float endX = paintKeycapRow(tokens, fld.left + 10.0f, fldMidY, clr.left - 8.0f, false,
+                                  globalConflict);
+      if (fieldHot && clr.left - endX > 64.0f) {
+        drawText(L"点击修改", g->fmtCaption,
+                 D2D1::RectF(clr.left - 62.0f, fld.top, clr.left - 6.0f, fld.bottom),
+                 g->theme.accent);
+      }
+      // Inline clear (×) button to leave the shortcut empty (disabled).
+      if (clearHot) {
+        fillRound(clr, 4.0f, clearDown ? g->theme.ctrlPressed : g->theme.ctrlFill);
+      }
+      float cx = (clr.left + clr.right) * 0.5f;
+      float cy = (clr.top + clr.bottom) * 0.5f;
+      float s = 4.0f;
+      setBrush(clearHot ? g->theme.textPrimary : g->theme.textTertiary);
+      g->dc->DrawLine(D2D1::Point2F(cx - s, cy - s), D2D1::Point2F(cx + s, cy + s), g->brush,
+                      1.3f, g->roundStroke);
+      g->dc->DrawLine(D2D1::Point2F(cx + s, cy - s), D2D1::Point2F(cx - s, cy + s), g->brush,
+                      1.3f, g->roundStroke);
     }
-  }
+  };
 
-  paintModalButton(g->settingsResetBtn, L"恢复默认", false, g->settingsHot == 2,
-                   g->settingsDown == 2 && g->settingsHot == 2);
+  // --- Global hotkey section ---
+  drawText(L"全局快捷键", g->fmtSection, D2D1::RectF(L + 24.0f, T + 70.0f, L + 140.0f, T + 90.0f),
+           g->theme.textPrimary);
+  drawText(L"在任意窗口可用，支持后台托盘", g->fmtCaption,
+           D2D1::RectF(L + 114.0f, T + 71.0f, R - 24.0f, T + 90.0f), g->theme.textTertiary);
+  paintShortcutRow(kScGlobalClipboard);
 
-  // Enable toggle (label + Fluent switch with hover polish).
-  const D2D1_RECT_F& trk = g->settingsToggleTrack;
-  drawText(L"启用", g->fmtBody,
-           D2D1::RectF(g->settingsToggleRow.left + 4.0f, g->settingsToggleRow.top, trk.left - 8.0f,
-                       g->settingsToggleRow.bottom),
-           g->settingsHot == 3 ? g->theme.textPrimary : g->theme.textSecondary);
-  {
-    D2D1_COLOR_F on = (g->settingsHot == 3) ? g->theme.accentHover : g->theme.accent;
-    D2D1_COLOR_F off = dark ? rgba(255, 255, 255, g->settingsHot == 3 ? 0.28f : 0.20f)
-                            : rgba(0, 0, 0, g->settingsHot == 3 ? 0.28f : 0.20f);
-    fillRound(trk, 10.0f, g->hotkeyEnabled ? on : off);
-    float cy = (trk.top + trk.bottom) * 0.5f;
-    float kx = g->hotkeyEnabled ? trk.right - 10.0f : trk.left + 10.0f;
-    float kr = (g->settingsHot == 3) ? 7.6f : 7.0f;
-    setBrush(rgba(255, 255, 255));
-    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), kr, kr), g->brush);
-  }
-
-  // Status indicator line below the hotkey field
+  // Status / validation line below the global hotkey row
   {
     D2D1_COLOR_F dotCol = g->theme.textTertiary;
     D2D1_COLOR_F txtCol = g->theme.textTertiary;
@@ -3369,21 +3458,21 @@ void paintSettings() {
     if (!g->hotkeyError.empty()) {
       dotCol = txtCol = g->theme.errorAccent;
       statusMsg = g->hotkeyError;
-    } else if (g->capturingHotkey) {
+    } else if (g->capturingSlot >= 0) {
       dotCol = txtCol = g->theme.accent;
-      statusMsg = L"正在录制：支持 Ctrl / Alt / Shift / Win 组合，Esc 取消，Backspace 禁用";
-    } else if (!g->hotkeyEnabled) {
+      statusMsg = L"正在录制：按下新快捷键，Esc 取消，Backspace / Delete 清空（关闭）";
+    } else if (g->shortcuts[kScGlobalClipboard].empty()) {
       dotCol = txtCol = g->theme.textTertiary;
-      statusMsg = L"全局快捷键已禁用";
+      statusMsg = L"全局快捷键已留空（已关闭）";
     } else if (g->hotkeyRegistered) {
       dotCol = g->theme.successAccent;
       txtCol = g->theme.textSecondary;
-      statusMsg = L"已生效 — 后台运行时也可一键识别剪贴板表格";
+      statusMsg = L"全局快捷键已生效 — 后台运行时也可一键识别剪贴板表格";
     } else {
       dotCol = txtCol = g->theme.warnAccent;
-      statusMsg = L"未注册（可能与其他程序冲突），请点击输入框更换";
+      statusMsg = L"全局快捷键冲突（已被其他程序占用），未生效 — 请更换或清空";
     }
-    const float sy = T + 162.0f;
+    const float sy = T + 148.0f;
     setBrush(dotCol);
     g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(L + 29.0f, sy), 3.5f, 3.5f), g->brush);
     drawText(statusMsg, g->fmtCaption, D2D1::RectF(L + 40.0f, sy - 10.0f, R - 24.0f, sy + 10.0f),
@@ -3391,45 +3480,26 @@ void paintSettings() {
   }
 
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 184.0f), D2D1::Point2F(R - 24.0f, T + 184.0f),
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 166.0f), D2D1::Point2F(R - 24.0f, T + 166.0f),
                   g->brush, 1.0f);
 
-  // --- Built-in in-app shortcuts (with matching keycap badges) ---
+  // --- In-app shortcuts section (all customizable) ---
   drawText(L"应用内快捷键", g->fmtSection,
-           D2D1::RectF(L + 24.0f, T + 194.0f, R - 24.0f, T + 216.0f), g->theme.textPrimary);
-  struct RefRow {
-    std::vector<std::wstring> keys;
-    const wchar_t* action;
-  };
-  static const RefRow refs[] = {
-      {{L"Ctrl", L"O"}, L"打开图片"},
-      {{L"Ctrl", L"V"}, L"粘贴剪贴板截图"},
-      {{L"F5"}, L"开始识别（或 Ctrl + Enter）"},
-      {{L"Esc"}, L"取消识别 / 关闭弹层"},
-      {{L"Ctrl", L"S"}, L"导出 XLSX（或 Ctrl + E）"},
-      {{L"Ctrl", L"C"}, L"复制选中单元格 / 整张表格"},
-      {{L"Ctrl", L"T"}, L"聚焦云端 Token 输入框"},
-  };
-  const float rowH = 29.0f;
-  float y = g->settingsListTop.top;
-  const float listMaxY = g->settingsListTop.bottom;
-  for (const RefRow& rr : refs) {
-    if (y + rowH > listMaxY + 2.0f) break;
-    paintKeycapRow(rr.keys, L + 24.0f, y + rowH * 0.5f, L + 210.0f, false, false);
-    drawText(rr.action, g->fmtBody, D2D1::RectF(L + 214.0f, y, R - 24.0f, y + rowH),
-             g->theme.textSecondary);
-    setBrush(g->theme.divider);
-    g->dc->DrawLine(D2D1::Point2F(L + 24.0f, y + rowH - 0.5f),
-                    D2D1::Point2F(R - 24.0f, y + rowH - 0.5f), g->brush, 1.0f);
-    y += rowH;
+           D2D1::RectF(L + 24.0f, T + 174.0f, R - 24.0f, T + 194.0f), g->theme.textPrimary);
+  for (int i = 1; i < kShortcutCount; ++i) {
+    if (g->settingsFieldRects[i].bottom > d.bottom - 64.0f) break;
+    paintShortcutRow(i);
   }
 
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, d.bottom - 64.0f),
-                  D2D1::Point2F(R - 24.0f, d.bottom - 64.0f), g->brush, 1.0f);
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, d.bottom - 62.0f),
+                  D2D1::Point2F(R - 24.0f, d.bottom - 62.0f), g->brush, 1.0f);
 
-  paintModalButton(g->settingsDoneBtn, L"完成", true, g->settingsHot == 4,
-                   g->settingsDown == 4 && g->settingsHot == 4);
+  paintModalButton(g->settingsResetBtn, L"全部恢复默认", false,
+                   g->settingsHot == kSetHitResetAll,
+                   g->settingsDown == kSetHitResetAll && g->settingsHot == kSetHitResetAll);
+  paintModalButton(g->settingsDoneBtn, L"完成", true, g->settingsHot == kSetHitDone,
+                   g->settingsDown == kSetHitDone && g->settingsHot == kSetHitDone);
 }
 
 void paintTooltip() {
@@ -3545,13 +3615,20 @@ int hitCloseDialogButton(float x, float y) {
 }
 
 int hitSettingsElement(float x, float y) {
-  if (!g->settingsOpen) return 0;
-  if (ptInRect(g->settingsCloseBtn, x, y)) return 5;
-  if (ptInRect(g->settingsHotkeyField, x, y)) return 1;
-  if (ptInRect(g->settingsResetBtn, x, y)) return 2;
-  if (ptInRect(g->settingsToggleRow, x, y)) return 3;
-  if (ptInRect(g->settingsDoneBtn, x, y)) return 4;
-  return 0;
+  if (!g->settingsOpen) return kSetHitNone;
+  if (ptInRect(g->settingsCloseBtn, x, y)) return kSetHitClose;
+  if (ptInRect(g->settingsResetBtn, x, y)) return kSetHitResetAll;
+  if (ptInRect(g->settingsDoneBtn, x, y)) return kSetHitDone;
+  for (int i = 0; i < kShortcutCount; ++i) {
+    if (!g->shortcuts[i].empty() && g->capturingSlot != i &&
+        ptInRect(g->settingsClearRects[i], x, y)) {
+      return kSetHitClearBase + i;
+    }
+    if (ptInRect(g->settingsFieldRects[i], x, y)) {
+      return kSetHitFieldBase + i;
+    }
+  }
+  return kSetHitNone;
 }
 
 bool hitTableCell(float x, float y, int& outRow, int& outCol) {
@@ -3632,11 +3709,53 @@ void updateDpi(HWND hwnd) {
 // ---------------------------------------------------------------------------
 // System Tray, Global Hotkey & Close Confirmation
 // ---------------------------------------------------------------------------
+UINT currentModifiers() {
+  UINT mods = 0;
+  if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+  if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+  if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+  if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+  return mods;
+}
+
+// Recover the real virtual key when Windows IME intercepts WM_KEYDOWN (e.g. Ctrl+Shift+V under
+// a Chinese IME arrives with wParam == VK_PROCESSKEY, which would otherwise map to "?").
+UINT resolveVirtualKey(WPARAM wParam, LPARAM lParam) {
+  UINT vk = (UINT)wParam;
+  if (vk == VK_PROCESSKEY) {
+    UINT sc = (UINT)((lParam >> 16) & 0xFF);
+    if (sc != 0) {
+      bool extended = (lParam & (1LL << 24)) != 0;
+      UINT mapped = MapVirtualKeyW(extended ? (0xE000u | sc) : sc, MAPVK_VSC_TO_VK_EX);
+      if (mapped == 0) mapped = MapVirtualKeyW(sc, MAPVK_VSC_TO_VK);
+      if (mapped != 0) vk = mapped;
+    }
+  }
+  if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
+  if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
+  if (vk == VK_LMENU || vk == VK_RMENU) vk = VK_MENU;
+  return vk;
+}
+
+bool isModifierVk(UINT vk) {
+  return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_MENU ||
+         vk == VK_LMENU || vk == VK_RMENU || vk == VK_SHIFT || vk == VK_LSHIFT ||
+         vk == VK_RSHIFT || vk == VK_LWIN || vk == VK_RWIN;
+}
+
+bool isValidShortcutVk(UINT vk) {
+  return vk != 0 && vk != VK_PROCESSKEY && vk != VK_PACKET && vk != 0xFF && !isModifierVk(vk);
+}
+
 std::wstring vkToName(UINT vk) {
+  if (vk == 0) return L"";
   if (vk >= 'A' && vk <= 'Z') return std::wstring(1, (wchar_t)vk);
   if (vk >= '0' && vk <= '9') return std::wstring(1, (wchar_t)vk);
   if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+  if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+    return L"Num" + std::to_wstring(vk - VK_NUMPAD0);
   switch (vk) {
+    case VK_ESCAPE: return L"Esc";
     case VK_SPACE: return L"Space";
     case VK_TAB: return L"Tab";
     case VK_RETURN: return L"Enter";
@@ -3651,6 +3770,13 @@ std::wstring vkToName(UINT vk) {
     case VK_NEXT: return L"PgDn";
     case VK_INSERT: return L"Insert";
     case VK_DELETE: return L"Delete";
+    case VK_SNAPSHOT: return L"PrtSc";
+    case VK_PAUSE: return L"Pause";
+    case VK_MULTIPLY: return L"Num*";
+    case VK_ADD: return L"Num+";
+    case VK_SUBTRACT: return L"Num-";
+    case VK_DECIMAL: return L"Num.";
+    case VK_DIVIDE: return L"Num/";
     case VK_OEM_1: return L";";
     case VK_OEM_PLUS: return L"=";
     case VK_OEM_COMMA: return L",";
@@ -3685,9 +3811,16 @@ std::wstring hotkeyToString(UINT mods, UINT vk) {
   return s;
 }
 
-// The global-hotkey configuration is stored per user under kSettingsKey (same key as the
-// cloud token). Missing values fall back to the defaults set on AppState.
+bool isGlobalHotkeyActive() {
+  return !g->shortcuts[kScGlobalClipboard].empty() && g->hotkeyRegistered;
+}
+
+// All shortcuts are stored per user under kSettingsKey (same key as the cloud token).
+// Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
+  for (int i = 0; i < kShortcutCount; ++i) {
+    g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
+  }
   HKEY key = nullptr;
   if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return;
   auto readDword = [&](const wchar_t* name, DWORD& out) -> bool {
@@ -3697,10 +3830,24 @@ void loadHotkeySettings() {
       return true;
     return false;
   };
-  DWORD mods = 0, vk = 0, en = 0;
-  if (readDword(kHotkeyModsValue, mods)) g->hotkeyMods = mods;
-  if (readDword(kHotkeyVkValue, vk)) g->hotkeyVk = vk;
-  if (readDword(kHotkeyEnabledValue, en)) g->hotkeyEnabled = (en != 0);
+  for (int i = 0; i < kShortcutCount; ++i) {
+    DWORD mods = 0, vk = 0;
+    bool hasMods = readDword(kShortcutMeta[i].regModsName, mods);
+    bool hasVk = readDword(kShortcutMeta[i].regVkName, vk);
+    if (hasMods || hasVk) {
+      if (vk == 0) {
+        g->shortcuts[i] = {0, 0};  // explicitly cleared (disabled)
+      } else if (isValidShortcutVk(vk)) {
+        g->shortcuts[i] = {mods, vk};
+      }
+      // Invalid persisted values (e.g. VK_PROCESSKEY from older builds) fall back to default.
+    }
+  }
+  // Migrate legacy HotkeyEnabled == 0 into an empty global shortcut.
+  DWORD legacyEn = 1;
+  if (readDword(kLegacyHotkeyEnabledValue, legacyEn) && legacyEn == 0) {
+    g->shortcuts[kScGlobalClipboard] = {0, 0};
+  }
   RegCloseKey(key);
 }
 
@@ -3709,34 +3856,51 @@ void saveHotkeySettings() {
   if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
                       nullptr) != ERROR_SUCCESS)
     return;
-  DWORD mods = g->hotkeyMods, vk = g->hotkeyVk, en = g->hotkeyEnabled ? 1 : 0;
-  RegSetValueExW(key, kHotkeyModsValue, 0, REG_DWORD, (const BYTE*)&mods, sizeof(mods));
-  RegSetValueExW(key, kHotkeyVkValue, 0, REG_DWORD, (const BYTE*)&vk, sizeof(vk));
-  RegSetValueExW(key, kHotkeyEnabledValue, 0, REG_DWORD, (const BYTE*)&en, sizeof(en));
+  for (int i = 0; i < kShortcutCount; ++i) {
+    DWORD mods = g->shortcuts[i].mods;
+    DWORD vk = g->shortcuts[i].vk;
+    RegSetValueExW(key, kShortcutMeta[i].regModsName, 0, REG_DWORD, (const BYTE*)&mods,
+                   sizeof(mods));
+    RegSetValueExW(key, kShortcutMeta[i].regVkName, 0, REG_DWORD, (const BYTE*)&vk, sizeof(vk));
+  }
+  // Remove legacy toggle value so empty/non-empty is the sole source of truth.
+  RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegCloseKey(key);
 }
 
-// (Re)registers the configured hotkey. Returns false only when enabled but rejected by the OS
-// (typically because another app already owns that combination).
+// (Re)registers the configured global hotkey. Returns false only when non-empty and rejected by
+// the OS (typically because another app already owns that combination).
 bool applyGlobalHotkey() {
   if (g->hotkeyRegistered) {
     UnregisterHotKey(g->hwnd, kHotkeyId);
     g->hotkeyRegistered = false;
   }
-  if (!g->hotkeyEnabled || g->hotkeyMods == 0 || g->hotkeyVk == 0) return true;
+  const ShortcutBinding& gh = g->shortcuts[kScGlobalClipboard];
+  if (gh.empty() || gh.mods == 0) return true;
   g->hotkeyRegistered =
-      RegisterHotKey(g->hwnd, kHotkeyId, g->hotkeyMods | MOD_NOREPEAT, g->hotkeyVk) != FALSE;
+      RegisterHotKey(g->hwnd, kHotkeyId, gh.mods | MOD_NOREPEAT, gh.vk) != FALSE;
   return g->hotkeyRegistered;
+}
+
+void cancelShortcutCapture() {
+  if (g->capturingSlot < 0) return;
+  bool wasGlobal = (g->capturingSlot == kScGlobalClipboard);
+  g->capturingSlot = -1;
+  g->capturingMods = 0;
+  g->hotkeyError.clear();
+  if (wasGlobal && !g->shortcuts[kScGlobalClipboard].empty() && !g->hotkeyRegistered) {
+    applyGlobalHotkey();
+  }
 }
 
 void openSettings() {
   if (g->settingsOpen) return;
   g->settingsOpen = true;
-  g->capturingHotkey = false;
+  g->capturingSlot = -1;
   g->capturingMods = 0;
   g->hotkeyError.clear();
-  g->settingsHot = 0;
-  g->settingsDown = 0;
+  g->settingsHot = kSetHitNone;
+  g->settingsDown = kSetHitNone;
   g->openCombo = -1;
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
@@ -3751,68 +3915,82 @@ void openSettings() {
 
 void closeSettings() {
   g->settingsOpen = false;
-  g->capturingHotkey = false;
-  g->capturingMods = 0;
-  g->settingsHot = 0;
-  g->settingsDown = 0;
-  // If we were mid-capture the hotkey is unregistered; restore the current configuration.
-  if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+  cancelShortcutCapture();
+  g->settingsHot = kSetHitNone;
+  g->settingsDown = kSetHitNone;
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-void resetHotkeyToDefault() {
-  UINT oldM = g->hotkeyMods, oldV = g->hotkeyVk;
-  bool oldE = g->hotkeyEnabled;
-  g->hotkeyMods = kDefaultHotkeyMods;
-  g->hotkeyVk = kDefaultHotkeyVk;
-  g->hotkeyEnabled = true;
+void clearShortcut(int slot) {
+  if (slot < 0 || slot >= kShortcutCount) return;
+  if (g->capturingSlot == kScGlobalClipboard && slot != kScGlobalClipboard) {
+    cancelShortcutCapture();
+  }
+  g->capturingSlot = -1;
+  g->capturingMods = 0;
   g->hotkeyError.clear();
-  g->capturingHotkey = false;
-  if (!applyGlobalHotkey()) {
-    g->hotkeyMods = oldM;
-    g->hotkeyVk = oldV;
-    g->hotkeyEnabled = oldE;
+  g->shortcuts[slot] = {0, 0};
+  if (slot == kScGlobalClipboard) {
     applyGlobalHotkey();
-    g->hotkeyError = L"默认快捷键 Ctrl + Win + V 已被其他程序占用。";
-  } else {
-    saveHotkeySettings();
     updateTrayTooltip();
+  }
+  saveHotkeySettings();
+}
+
+void resetAllShortcutsToDefault() {
+  g->capturingSlot = -1;
+  g->capturingMods = 0;
+  g->hotkeyError.clear();
+  for (int i = 0; i < kShortcutCount; ++i) {
+    g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
+  }
+  bool ok = applyGlobalHotkey();
+  saveHotkeySettings();
+  updateTrayTooltip();
+  if (!ok) {
+    g->hotkeyError = L"已恢复默认；但全局快捷键 Ctrl + Win + V 已被其他程序占用，请更换或清空。";
   }
 }
 
-void toggleHotkeyEnabled() {
-  bool target = !g->hotkeyEnabled;
-  bool old = g->hotkeyEnabled;
-  g->hotkeyEnabled = target;
-  g->hotkeyError.clear();
-  if (target && !applyGlobalHotkey()) {
-    g->hotkeyEnabled = old;
-    applyGlobalHotkey();
-    g->hotkeyError = L"无法启用：该快捷键已被其他程序占用。";
-  } else {
-    saveHotkeySettings();
-    updateTrayTooltip();
-  }
-}
+void commitCapturedShortcut(int slot, UINT mods, UINT vk) {
+  if (slot < 0 || slot >= kShortcutCount) return;
+  if (!isValidShortcutVk(vk)) return;
 
-void commitCapturedHotkey(UINT mods, UINT vk) {
-  UINT oldM = g->hotkeyMods, oldV = g->hotkeyVk;
-  bool oldE = g->hotkeyEnabled;
-  g->hotkeyMods = mods;
-  g->hotkeyVk = vk;
-  g->hotkeyEnabled = true;
-  if (applyGlobalHotkey()) {
+  if (kShortcutMeta[slot].isGlobal && mods == 0) {
+    g->hotkeyError = L"全局快捷键请至少包含一个修饰键（Ctrl / Alt / Shift / Win）。";
+    return;
+  }
+
+  // Reject conflicts with any other configured shortcut (both global and in-app).
+  for (int j = 0; j < kShortcutCount; ++j) {
+    if (j == slot) continue;
+    if (g->shortcuts[j].matches(mods, vk)) {
+      g->hotkeyError = std::wstring(L"与「") + kShortcutMeta[j].label + L"」冲突，请换一个组合。";
+      return;
+    }
+  }
+
+  if (kShortcutMeta[slot].isGlobal) {
+    ShortcutBinding old = g->shortcuts[slot];
+    g->shortcuts[slot] = {mods, vk};
+    if (applyGlobalHotkey()) {
+      g->hotkeyError.clear();
+      g->capturingSlot = -1;
+      g->capturingMods = 0;
+      saveHotkeySettings();
+      updateTrayTooltip();
+    } else {
+      // Restore previous binding in state, keep unregistered while still capturing so the user
+      // can immediately try another combo without accidentally firing the old hotkey.
+      g->shortcuts[slot] = old;
+      g->hotkeyError = L"该快捷键已被其他程序占用，请换一个组合。";
+    }
+  } else {
+    g->shortcuts[slot] = {mods, vk};
     g->hotkeyError.clear();
-    g->capturingHotkey = false;
+    g->capturingSlot = -1;
     g->capturingMods = 0;
     saveHotkeySettings();
-    updateTrayTooltip();
-  } else {
-    g->hotkeyMods = oldM;
-    g->hotkeyVk = oldV;
-    g->hotkeyEnabled = oldE;
-    applyGlobalHotkey();
-    g->hotkeyError = L"该快捷键已被其他程序占用，请换一个组合。";
   }
 }
 
@@ -3835,8 +4013,11 @@ void addTrayIcon() {
                                 GetSystemMetrics(SM_CYSMICON), 0);
   if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
   std::wstring tip =
-      g->hotkeyEnabled
-          ? (L"表格识别工具 — " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) + L" 识别剪贴板图片")
+      isGlobalHotkeyActive()
+          ? (L"表格识别工具 — " +
+             hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
+                            g->shortcuts[kScGlobalClipboard].vk) +
+             L" 识别剪贴板图片")
           : L"表格识别工具";
   lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
   g->trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
@@ -3847,8 +4028,11 @@ void updateTrayTooltip() {
   NOTIFYICONDATAW& nid = g->trayIcon;
   nid.uFlags = NIF_TIP | NIF_SHOWTIP;
   std::wstring tip =
-      g->hotkeyEnabled
-          ? (L"表格识别工具 — " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) + L" 识别剪贴板图片")
+      isGlobalHotkeyActive()
+          ? (L"表格识别工具 — " +
+             hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
+                            g->shortcuts[kScGlobalClipboard].vk) +
+             L" 识别剪贴板图片")
           : L"表格识别工具";
   lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
   Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -3955,8 +4139,10 @@ void minimizeToTray() {
   if (!g->firstTrayTipShown) {
     g->firstTrayTipShown = true;
     std::wstring balloon =
-        g->hotkeyEnabled
-            ? (L"已最小化到托盘。按 " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) +
+        isGlobalHotkeyActive()
+            ? (L"已最小化到托盘。按 " +
+               hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
+                              g->shortcuts[kScGlobalClipboard].vk) +
                L" 可识别剪贴板图片。")
             : L"已最小化到托盘，右键托盘图标可随时唤起。";
     showTrayBalloon(L"表格识别工具", balloon);
@@ -4163,14 +4349,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->clientDip = D2D1::SizeF((rc.right - rc.left) / scale, (rc.bottom - rc.top) / scale);
       layoutUI();
 
-      // System tray + global hotkey (Ctrl+Win+V). Both stay live while the window is
+      // System tray + global hotkey (Ctrl+Win+V by default). Both stay live while the window is
       // hidden in the tray; the hotkey converts the newest clipboard image to a table.
-      addTrayIcon();
       applyGlobalHotkey();
-      if (g->hotkeyEnabled && !g->hotkeyRegistered) {
+      addTrayIcon();
+      if (!g->shortcuts[kScGlobalClipboard].empty() && !g->hotkeyRegistered) {
         setInfoBar(InfoSeverity::Warning,
-                   L"全局快捷键 " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) +
-                       L" 注册失败（可能已被其他程序占用），可在「快捷键设置」中更换。");
+                   L"全局快捷键 " +
+                       hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
+                                      g->shortcuts[kScGlobalClipboard].vk) +
+                       L" 注册失败（可能已被其他程序占用），可在「快捷键设置」中更换或清空。");
       }
       return 0;
     }
@@ -4566,21 +4754,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         }
         int b = hitSettingsElement(dp.x, dp.y);
-        if (b == 1) {
-          g->capturingHotkey = true;
+        if (b >= kSetHitFieldBase && b < kSetHitFieldBase + kShortcutCount) {
+          int slot = b - kSetHitFieldBase;
+          if (g->capturingSlot >= 0 && g->capturingSlot != slot) {
+            cancelShortcutCapture();
+          }
+          g->capturingSlot = slot;
           g->capturingMods = 0;
           g->hotkeyError.clear();
-          // Release the current hotkey so the combo we are about to press arrives as a
-          // normal key event instead of firing the registered hotkey.
-          if (g->hotkeyRegistered) {
+          // Release the global hotkey while recording it so pressing the current combo arrives
+          // as a normal key event instead of firing WM_HOTKEY.
+          if (slot == kScGlobalClipboard && g->hotkeyRegistered) {
             UnregisterHotKey(hwnd, kHotkeyId);
             g->hotkeyRegistered = false;
           }
           SetFocus(hwnd);
-        } else if (g->capturingHotkey) {
-          g->capturingHotkey = false;
-          g->capturingMods = 0;
-          if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+        } else if (g->capturingSlot >= 0) {
+          cancelShortcutCapture();
         }
         g->settingsDown = b;
         g->settingsHot = b;
@@ -4739,14 +4929,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         D2D1_POINT_2F dp = clientPxToDip(pt);
         int b = hitSettingsElement(dp.x, dp.y);
         int down = g->settingsDown;
-        g->settingsDown = 0;
+        g->settingsDown = kSetHitNone;
         ReleaseCapture();
-        if (b && b == down) {
-          if (b == 2) {
-            resetHotkeyToDefault();
-          } else if (b == 3) {
-            toggleHotkeyEnabled();
-          } else if (b == 4 || b == 5) {
+        if (b != kSetHitNone && b == down) {
+          if (b == kSetHitResetAll) {
+            resetAllShortcutsToDefault();
+          } else if (b >= kSetHitClearBase && b < kSetHitClearBase + kShortcutCount) {
+            clearShortcut(b - kSetHitClearBase);
+          } else if (b == kSetHitDone || b == kSetHitClose) {
             closeSettings();
             return 0;
           }
@@ -4843,16 +5033,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(hwnd, kCaretTimerId);
         InvalidateRect(hwnd, nullptr, FALSE);
       }
+      if (g->settingsOpen && g->capturingSlot >= 0) {
+        cancelShortcutCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
       return 0;
 
     case WM_KEYUP:
     case WM_SYSKEYUP: {
-      if (g->settingsOpen && g->capturingHotkey) {
-        UINT mods = 0;
-        if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
-        if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
-        if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
-        if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+      if (g->settingsOpen && g->capturingSlot >= 0) {
+        UINT mods = currentModifiers();
         if (mods != g->capturingMods) {
           g->capturingMods = mods;
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -4874,49 +5064,31 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       if (g->settingsOpen) {
-        if (g->capturingHotkey) {
-          UINT vk = (UINT)wParam;
-          bool isMod = vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
-                       vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_SHIFT ||
-                       vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LWIN || vk == VK_RWIN;
-          UINT mods = 0;
-          if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
-          if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
-          if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
-          if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+        if (g->capturingSlot >= 0) {
+          UINT vk = resolveVirtualKey(wParam, lParam);
+          UINT mods = currentModifiers();
           if (vk == VK_ESCAPE && mods == 0) {
-            g->capturingHotkey = false;
-            g->capturingMods = 0;
-            g->hotkeyError.clear();
-            if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+            cancelShortcutCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
           }
           if ((vk == VK_BACK || vk == VK_DELETE) && mods == 0) {
-            // Backspace/Delete disables the global hotkey cleanly while recording.
-            g->capturingHotkey = false;
-            g->capturingMods = 0;
-            g->hotkeyError.clear();
-            g->hotkeyEnabled = false;
-            applyGlobalHotkey();
-            saveHotkeySettings();
-            updateTrayTooltip();
+            // Backspace/Delete leaves the shortcut empty (disabled).
+            clearShortcut(g->capturingSlot);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
           }
-          if (isMod) {
+          if (isModifierVk(vk)) {
             if (mods != g->capturingMods) {
               g->capturingMods = mods;
               InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;  // live modifier preview while waiting for the primary key
           }
-          if (mods == 0) {
-            g->hotkeyError = L"请使用至少一个修饰键（Ctrl / Alt / Shift / Win）。";
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
+          if (!isValidShortcutVk(vk)) {
+            return 0;  // ignore unresolved IME/packet events
           }
-          commitCapturedHotkey(mods, vk);
+          commitCapturedShortcut(g->capturingSlot, mods, vk);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
@@ -4926,9 +5098,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
-      if (msg == WM_SYSKEYDOWN) break;
       bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-      if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
+      if (msg != WM_SYSKEYDOWN && g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
           g->controls[g->focusEdit].enabled) {
         Ctrl& e = g->controls[g->focusEdit];
         bool handled = true;
@@ -4988,7 +5159,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         }
       }
-      if (wParam == VK_ESCAPE) {
+      UINT vk = resolveVirtualKey(wParam, lParam);
+      UINT mods = currentModifiers();
+      if (g->shortcuts[kScCancelOrClose].matches(mods, vk)) {
         if (g->openCombo >= 0) {
           g->openCombo = -1;
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -5000,49 +5173,54 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
-      if (wParam == VK_F5 || (ctrlDown && wParam == VK_RETURN)) {
+      if (g->shortcuts[kScStartRec].matches(mods, vk)) {
         if (!g->busy && !g->imagePath.empty()) startRecognition();
         return 0;
       }
-      if (ctrlDown && wParam == 'O' && !g->busy) {
-        openImageDialog();
+      if (g->shortcuts[kScOpenImage].matches(mods, vk)) {
+        if (!g->busy) openImageDialog();
         return 0;
       }
-      if (ctrlDown && wParam == 'T' && !g->busy) {
-        for (int i = 0; i < (int)g->controls.size(); ++i) {
-          Ctrl& c = g->controls[i];
-          if (c.id == kCtrlCloudTokenEdit && c.visible && c.enabled) {
-            g->focusEdit = i;
-            c.focused = true;
-            c.caret = (int)c.text.size();
-            g->caretPhase = true;
-            SetTimer(hwnd, kCaretTimerId, 500, nullptr);
-            SetFocus(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            break;
+      if (g->shortcuts[kScFocusToken].matches(mods, vk)) {
+        if (!g->busy) {
+          for (int i = 0; i < (int)g->controls.size(); ++i) {
+            Ctrl& c = g->controls[i];
+            if (c.id == kCtrlCloudTokenEdit && c.visible && c.enabled) {
+              g->focusEdit = i;
+              c.focused = true;
+              c.caret = (int)c.text.size();
+              g->caretPhase = true;
+              SetTimer(hwnd, kCaretTimerId, 500, nullptr);
+              SetFocus(hwnd);
+              InvalidateRect(hwnd, nullptr, FALSE);
+              break;
+            }
           }
         }
         return 0;
       }
-      if (ctrlDown && wParam == 'V' && !g->busy) {
-        pasteImageFromClipboard();
+      if (g->shortcuts[kScPasteImage].matches(mods, vk)) {
+        if (!g->busy) pasteImageFromClipboard();
         return 0;
       }
-      if (ctrlDown && (wParam == 'S' || wParam == 'E') && !g->busy && !g->grid.empty()) {
-        exportXlsxDialog();
+      if (g->shortcuts[kScExportXlsx].matches(mods, vk)) {
+        if (!g->busy && !g->grid.empty()) exportXlsxDialog();
         return 0;
       }
-      if (ctrlDown && wParam == 'C' && !g->grid.empty()) {
-        if (g->selRow >= 0 && g->selRow < (int)g->grid.size() && g->selCol >= 0 &&
-            g->selCol < (int)g->grid[g->selRow].size()) {
-          std::wstring text = utf8ToWide(g->grid[g->selRow][g->selCol]);
-          copyTextToClipboard(text);
-          setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
-        } else {
-          copyTableAsTsv();
+      if (g->shortcuts[kScCopyResult].matches(mods, vk)) {
+        if (!g->grid.empty()) {
+          if (g->selRow >= 0 && g->selRow < (int)g->grid.size() && g->selCol >= 0 &&
+              g->selCol < (int)g->grid[g->selRow].size()) {
+            std::wstring text = utf8ToWide(g->grid[g->selRow][g->selCol]);
+            copyTextToClipboard(text);
+            setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
+          } else {
+            copyTableAsTsv();
+          }
         }
         return 0;
       }
+      if (msg == WM_SYSKEYDOWN) break;  // let DefWindowProcW handle Alt+F4 / Alt+Space
       return 0;
     }
 
