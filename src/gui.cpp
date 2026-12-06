@@ -112,6 +112,7 @@ constexpr int kCtrlInfoClose = 114;
 constexpr int kCtrlInfoCopy = 115;
 constexpr int kCtrlSendToWps = 116;
 constexpr int kCtrlPinToggle = 117;
+constexpr int kCtrlAbout = 122;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -1178,6 +1179,7 @@ void initControls() {
 
   addBtn(kCtrlPinToggle, L"", BtnVariant::Subtle, IconKind::Pin);
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
+  addBtn(kCtrlAbout, L"关于", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
@@ -1281,6 +1283,10 @@ void layoutUI() {
   if (Ctrl* c = findCtrl(kCtrlThemeToggle)) {
     c->rect = D2D1::RectF(g->layout.capMin.left - 42.0f, 6.0f, g->layout.capMin.left - 8.0f,
                           titleH - 6.0f);
+  }
+  if (Ctrl* c = findCtrl(kCtrlAbout)) {
+    c->rect = D2D1::RectF(g->layout.capMin.left - 134.0f, 8.0f, g->layout.capMin.left - 82.0f,
+                          titleH - 8.0f);
   }
 
   // Column 1 (Left): Controls & Model Configuration (unchanged)
@@ -2117,7 +2123,7 @@ void paintTitleBar() {
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float pillMaxRight = g->layout.capMin.left - 90.0f;
+    float pillMaxRight = g->layout.capMin.left - 142.0f;  // leave room for the 关于 button
     if (pillMaxRight > 200.0f) {
       float pillW = std::min(pillMaxRight - 166.0f, 24.0f + (float)fname.size() * 7.8f);
       D2D1_RECT_F pill = D2D1::RectF(166.0f, midY - 11.0f, 166.0f + pillW, midY + 11.0f);
@@ -2988,6 +2994,13 @@ void onCommand(int id) {
       g->manualThemeOverride = true;
       g->dark = !g->dark;
       applyTheme(false);
+      break;
+    case kCtrlAbout:
+      if (!g_config.githubOwner.empty() && !g_config.githubRepo.empty()) {
+        const std::wstring url = L"https://github.com/" + utf8ToWide(g_config.githubOwner) +
+                                 L"/" + utf8ToWide(g_config.githubRepo);
+        ShellExecuteW(g->hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      }
       break;
     case kCtrlPinToggle:
       g->alwaysOnTop = !g->alwaysOnTop;
