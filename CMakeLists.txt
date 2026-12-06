@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Snap2Excel-PP CXX)
+project(Snap2Excel-PP C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,9 +56,21 @@ target_link_libraries(table_rec PRIVATE table_rec_core)
 
 # Win32 + Direct2D GUI. app.rc embeds resources/app.ico (icon) and resources/models.json
 # (the on-demand model downloader manifest).
-add_executable(table_rec_gui WIN32 src/gui.cpp src/model_fetch.cpp resources/app.rc)
+add_executable(table_rec_gui WIN32
+  src/gui.cpp src/model_fetch.cpp
+  third_party/miniz/miniz.c third_party/microtar/microtar.c
+  resources/app.rc)
 set_target_properties(table_rec_gui PROPERTIES OUTPUT_NAME "Snap2Excel-PP")
 target_compile_definitions(table_rec_gui PRIVATE UNICODE _UNICODE NOMINMAX)
+# miniz.c and microtar.c use the CRT's fopen; silence MSVC's deprecation warning.
+# MINIZ_NO_ZLIB_APIS keeps miniz from exporting zlib-compatible names (crc32, inflate, ...)
+# that would collide with the zlib.lib OpenCV already links.
+if (MSVC)
+  set_source_files_properties(third_party/miniz/miniz.c third_party/microtar/microtar.c
+    PROPERTIES COMPILE_OPTIONS "/D_CRT_SECURE_NO_WARNINGS")
+endif()
+set_source_files_properties(third_party/miniz/miniz.c
+  PROPERTIES COMPILE_DEFINITIONS "MINIZ_NO_ZLIB_APIS")
 target_compile_options(table_rec_gui PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(table_rec_gui PRIVATE
   table_rec_core

@@ -13,6 +13,18 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+// Archive extraction is done in-process: model packages are uncompressed ustar tars and
+// release packages are deflated zips. Windows only ships tar.exe from 1709 onward (and
+// slimmed-down images often remove it), so relying on it failed on older/trimmed systems.
+// The zlib-compatible name macros are disabled so miniz's `crc32`/`z_stream` renames never
+// leak into this translation unit.
+#define MINIZ_NO_ZLIB_APIS
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include "miniz/miniz.h"
+#include "microtar/microtar.h"
 
 #include "nlohmann/json.hpp"
 #include "../resources/resource.h"
@@ -26,6 +38,14 @@ std::wstring widen(const std::string& s) {
   std::wstring w(n, L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
   return w;
+}
+
+std::string narrow(const std::wstring& w) {
+  if (w.empty()) return "";
+  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+  std::string s(n, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+  return s;
 }
 
 // nlohmann::json rejects a leading UTF-8 BOM; tolerate files saved with one.
@@ -242,38 +262,157 @@ bool flattenMove(const std::wstring& srcDir, const std::wstring& dstDir) {
   return ok;
 }
 
-// Run `tar.exe -xf <archive> -C <dest>` and wait for it.
-bool runTarExtract(const std::wstring& archive, const std::wstring& dest, std::wstring& error) {
-  CreateDirectoryW(dest.c_str(), nullptr);
-  std::wstring cmd = L"tar.exe -xf \"" + archive + L"\" -C \"" + dest + L"\"";
-  std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
-  cmdline.push_back(0);
+// Create every parent directory of `path` (which itself is not created).
+void createParents(const std::wstring& path) {
+  for (size_t i = path.find_first_of(L"\\/"); i != std::wstring::npos;
+       i = path.find_first_of(L"\\/", i + 1))
+    CreateDirectoryW(path.substr(0, i).c_str(), nullptr);
+}
 
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                      nullptr, &si, &pi)) {
-    error = L"无法启动解包程序 tar.exe";
-    return false;
+// Turn an archive entry name into a path relative to the destination. Absolute paths,
+// drive letters and ".." components are rejected so an archive can never write outside
+// the directory it is being extracted into.
+bool safeEntryName(std::string name, std::wstring& out) {
+  for (char& c : name)
+    if (c == '/') c = '\\';
+  while (!name.empty() && (name[0] == '.' && name.size() > 1 && name[1] == '\\'))
+    name.erase(0, 2);  // drop a leading "./"
+  if (name.empty() || name[0] == '\\' || name.find(':') != std::string::npos) return false;
+  size_t start = 0;
+  while (start <= name.size()) {
+    size_t sep = name.find('\\', start);
+    if (sep == std::string::npos) sep = name.size();
+    if (sep - start == 2 && name.compare(start, 2, "..") == 0) return false;
+    start = sep + 1;
   }
-  WaitForSingleObject(pi.hProcess, INFINITE);
-  DWORD code = 0;
-  GetExitCodeProcess(pi.hProcess, &code);
-  CloseHandle(pi.hThread);
-  CloseHandle(pi.hProcess);
-  if (code != 0) {
-    error = L"解包失败（tar 退出码 " + std::to_wstring(code) + L"）";
-    return false;
-  }
+  out = widen(name);
   return true;
+}
+
+int tarRead(mtar_t* tar, void* data, unsigned size) {
+  return fread(data, 1, size, (FILE*)tar->stream) == size ? MTAR_ESUCCESS : MTAR_EREADFAIL;
+}
+int tarSeek(mtar_t* tar, unsigned pos) {
+  return fseek((FILE*)tar->stream, (long)pos, SEEK_SET) == 0 ? MTAR_ESUCCESS : MTAR_ESEEKFAIL;
+}
+int tarClose(mtar_t* tar) {
+  fclose((FILE*)tar->stream);
+  return MTAR_ESUCCESS;
+}
+
+// Extract an uncompressed ustar archive (the model packages) into dest.
+bool extractTarArchive(const std::wstring& archive, const std::wstring& dest,
+                       std::wstring& error) {
+  FILE* file = _wfopen(archive.c_str(), L"rb");
+  if (!file) {
+    error = L"无法打开模型压缩包";
+    return false;
+  }
+  mtar_t tar{};
+  tar.read = tarRead;
+  tar.seek = tarSeek;
+  tar.close = tarClose;
+  tar.stream = file;
+
+  bool ok = true;
+  for (;;) {
+    mtar_header_t h{};
+    const int err = mtar_read_header(&tar, &h);
+    if (err == MTAR_ENULLRECORD) break;  // end-of-archive marker
+    if (err != MTAR_ESUCCESS) {
+      error = L"模型压缩包已损坏（" + widen(mtar_strerror(err)) + L"）";
+      ok = false;
+      break;
+    }
+    std::wstring rel;
+    if (!safeEntryName(h.name, rel)) {
+      error = L"模型压缩包包含非法路径";
+      ok = false;
+      break;
+    }
+    const std::wstring full = dest + L"\\" + rel;
+    if (h.type == MTAR_TDIR) {
+      CreateDirectoryW(full.c_str(), nullptr);
+      mtar_next(&tar);
+      continue;
+    }
+    if (h.type != MTAR_TREG && h.type != '\0') {
+      mtar_next(&tar);  // links/devices never appear in model packages; skip them
+      continue;
+    }
+    createParents(full);
+    HANDLE out = CreateFileW(full.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) {
+      error = L"写入模型文件失败（磁盘/权限？）";
+      ok = false;
+      break;
+    }
+    unsigned remaining = h.size;
+    while (remaining > 0) {
+      char buf[64 * 1024];
+      const unsigned chunk = remaining < sizeof(buf) ? remaining : (unsigned)sizeof(buf);
+      DWORD written = 0;
+      if (mtar_read_data(&tar, buf, chunk) != MTAR_ESUCCESS ||
+          !WriteFile(out, buf, chunk, &written, nullptr) || written != chunk) {
+        ok = false;
+        break;
+      }
+      remaining -= chunk;
+    }
+    CloseHandle(out);
+    if (!ok) {
+      error = L"解包模型文件失败";
+      break;
+    }
+    mtar_next(&tar);
+  }
+  mtar_close(&tar);
+  return ok;
+}
+
+// Extract a deflated zip (the release package) into dest.
+bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
+                       std::wstring& error) {
+  mz_zip_archive zip{};
+  const std::string archive8 = narrow(archive);
+  if (!mz_zip_reader_init_file(&zip, archive8.c_str(), 0)) {
+    error = L"无法打开更新包";
+    return false;
+  }
+  bool ok = true;
+  const mz_uint count = mz_zip_reader_get_num_files(&zip);
+  for (mz_uint i = 0; i < count; ++i) {
+    mz_zip_archive_file_stat st{};
+    std::wstring rel;
+    if (!mz_zip_reader_file_stat(&zip, i, &st) || !safeEntryName(st.m_filename, rel)) {
+      error = L"更新包已损坏或包含非法路径";
+      ok = false;
+      break;
+    }
+    const std::wstring full = dest + L"\\" + rel;
+    if (st.m_is_directory) {
+      CreateDirectoryW(full.c_str(), nullptr);
+      continue;
+    }
+    createParents(full);
+    const std::string full8 = narrow(full);
+    if (!mz_zip_reader_extract_to_file(&zip, i, full8.c_str(), 0)) {
+      error = L"解包更新文件失败（磁盘/权限？）";
+      ok = false;
+      break;
+    }
+  }
+  mz_zip_reader_end(&zip);
+  return ok;
 }
 
 // Extract a model tar into targetDir, flattening away any leading directory.
 bool extractTar(const std::wstring& tarPath, const std::wstring& targetDir, std::wstring& error) {
   const std::wstring stage = targetDir + L".extract";
   removeTree(stage);
-  if (!runTarExtract(tarPath, stage, error)) {
+  CreateDirectoryW(stage.c_str(), nullptr);
+  if (!extractTarArchive(tarPath, stage, error)) {
     removeTree(stage);
     return false;
   }
@@ -626,7 +765,8 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   const std::wstring staging = updateDir + L"\\staging";
   removeTree(extractDir);
   removeTree(staging);
-  const bool extracted = runTarExtract(zipTmp, extractDir, error);
+  CreateDirectoryW(extractDir.c_str(), nullptr);
+  const bool extracted = extractZipArchive(zipTmp, extractDir, error);
   bool staged = false;
   if (extracted) {
     staged = flattenMove(extractDir, staging);

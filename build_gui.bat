@@ -33,6 +33,13 @@ rem Clipper object is produced by build.bat; compile it here too if missing.
 if not exist build\clipper.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /I"src" /I"third_party" ^
   /Fo:build\clipper.obj /c third_party\clipper.cpp
+rem Archive extraction (model tars + release zips) is done in-process with miniz/microtar,
+rem so the GUI never needs the system tar.exe.
+rem MINIZ_NO_ZLIB_APIS keeps miniz from exporting zlib-compatible names (crc32, inflate, ...)
+rem that would collide with the zlib.lib OpenCV already links.
+cl /nologo /MT /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ZLIB_APIS ^
+  /I"third_party\miniz" /I"third_party\microtar" ^
+  /Fo:build\ /c third_party\miniz\miniz.c third_party\microtar\microtar.c
 rem GUI entry point is wWinMain, so the linker uses the WINDOWS subsystem.
 cl /nologo /std:c++17 /EHsc /MT /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE ^
   /I"src" /I"third_party" ^
@@ -42,6 +49,7 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /ut
   /c src\gui.cpp src\model_fetch.cpp src\recognizer.cpp src\cloud_ocr.cpp
 cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
   build\gui.obj build\model_fetch.obj build\recognizer.obj build\cloud_ocr.obj build\clipper.obj ^
+  build\miniz.obj build\microtar.obj ^
   build\app.res ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^

@@ -158,6 +158,8 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 | OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
 | Clipper 6.4.2 | 来自 `pyclipper 1.3.0.post6` sdist 的 `clipper.cpp` / `clipper.hpp` |
 | nlohmann/json 3.11.3 | 单头文件 |
+| miniz 3.0.2 | 读取 Release 更新包（deflate zip），MIT |
+| microtar 0.1.0 | 读取模型包（未压缩 ustar tar），MIT |
 
 ### 编译命令
 
@@ -213,7 +215,7 @@ Snap2Excel-PP/
 │   ├── py_dump.py         # 导出 Python 参考实现的中间结果用于排查对齐
 │   └── make_icon.py       # 生成 resources/app.ico
 ├── assets/                # README 展示截图
-├── third_party/           # Paddle Inference / OpenCV / Clipper / nlohmann_json
+├── third_party/           # Paddle Inference / OpenCV / Clipper / nlohmann_json / miniz / microtar
 └── models/                # 已解包的模型目录（由 fetch_models.py 生成）
 ```
 
