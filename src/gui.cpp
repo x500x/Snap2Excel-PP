@@ -612,6 +612,14 @@ struct InfoBarState {
   bool visible() const { return severity != InfoSeverity::None && !message.empty(); }
 };
 
+enum class ProgressPhase { None, ModelDownload, Recognition };
+
+struct ProgressUpdate {
+  int pct = -1;
+  ProgressPhase phase = ProgressPhase::Recognition;
+  std::wstring stage;
+};
+
 struct Layout {
   D2D1_RECT_F titleBar{};
   D2D1_RECT_F capMin{}, capMax{}, capClose{};
@@ -798,6 +806,7 @@ struct AppState {
 
   // Recognition progress & animations
   bool busy = false;
+  ProgressPhase progressPhase = ProgressPhase::None;
   int progressPct = 0;
   float animProgressPct = 0.0f;
   std::wstring progressStage;
@@ -1683,10 +1692,11 @@ void syncControlStates() {
   }
   if (Ctrl* runBtn = findCtrl(kCtrlRunOrCancel)) {
     if (g->busy) {
-      runBtn->enabled = true;
+      const bool cancelling = g->cancel.load();
+      runBtn->enabled = !cancelling;
       runBtn->variant = BtnVariant::Danger;
       runBtn->icon = IconKind::Stop;
-      runBtn->label = L"取消识别";
+      runBtn->label = cancelling ? L"正在取消…" : L"取消识别";
     } else {
       runBtn->enabled = hasImg;
       runBtn->variant = BtnVariant::Accent;
@@ -1988,7 +1998,7 @@ void tickAnimations() {
     g->previewClickAnim = dzTarget;
   }
 
-  if (g->busy) {
+  if (g->busy && (g->indeterminate || g->cancel.load())) {
     g->ringPhase = std::fmod(g->ringPhase + 5.5f, 360.0f);
     keepRunning = true;
   }
@@ -2434,6 +2444,7 @@ void loadImageFromPath(const std::wstring& path) {
   g->colWidths.clear();
   g->scrollX = g->scrollY = 0.0f;
   g->selRow = g->selCol = -1;
+  g->progressPhase = ProgressPhase::None;
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
   g->progressStage.clear();
@@ -2698,26 +2709,35 @@ void startRecognition() {
     g->focusEdit = -1;
     KillTimer(g->hwnd, kCaretTimerId);
   }
+  g->progressPhase =
+      missingModels.empty() ? ProgressPhase::Recognition : ProgressPhase::ModelDownload;
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
   g->indeterminate = true;
   g->ringPhase = 0.0f;
-  g->progressStage = L"正在加载模型…";
+  g->progressStage = missingModels.empty() ? L"正在准备识别…" : L"正在检查缺失模型…";
   g->openCombo = -1;
+  clearInfoBar();
   syncControlStates();
   ensureAnimTimer();
   InvalidateRect(g->hwnd, nullptr, FALSE);
   // Remind the user immediately that recognition has started (also when the window is hidden
-  // in the tray, where the in-window progress ring is invisible).
+  // in the tray, where the in-window progress indicator is invisible).
   showTrayBalloon(L"开始识别", L"正在识别表格，完成后会弹出导出选项。");
 
   if (g->worker.joinable()) g->worker.join();
   const std::wstring modelsDir = g->modelsDir;
   g->worker = std::thread([dirs, image8, missingModels, modelsDir]() {
     try {
-      auto postProgress = [](int pct, const std::wstring& stage) {
-        auto* copy = new std::wstring(stage);
-        if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, (WPARAM)pct, (LPARAM)copy)) delete copy;
+      auto postProgress = [](ProgressPhase phase, int pct, const std::wstring& stage) {
+        auto* upd = new ProgressUpdate{pct, phase, stage};
+        if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, 0, (LPARAM)upd)) delete upd;
+      };
+      auto downloadProgress = [postProgress](int pct, const std::wstring& stage) {
+        postProgress(ProgressPhase::ModelDownload, pct, stage);
+      };
+      auto recProgress = [postProgress](int pct, const std::wstring& stage) {
+        postProgress(ProgressPhase::Recognition, pct, stage);
       };
 
       tr::ModelCatalog catalog;
@@ -2727,7 +2747,8 @@ void startRecognition() {
       if (!missingModels.empty()) {
         if (!haveCatalog) throw std::runtime_error("内置模型清单读取失败");
         std::wstring err;
-        if (!tr::ensureModels(catalog, modelsDir, missingModels, postProgress, &g->cancel, err)) {
+        if (!tr::ensureModels(catalog, modelsDir, missingModels, downloadProgress, &g->cancel,
+                              err)) {
           if (g->cancel) throw tr::Cancelled();
           throw std::runtime_error(wideToUtf8(err));
         }
@@ -2735,7 +2756,7 @@ void startRecognition() {
 
       // The cell detector is fetched on demand, after classification, for the table type
       // this image actually uses (wired or wireless) — never both.
-      auto provision = [catalog, haveCatalog, modelsDir, postProgress](
+      auto provision = [catalog, haveCatalog, modelsDir, downloadProgress](
                            const std::string& cellDir, std::string& error) -> bool {
         const size_t slash = cellDir.find_last_of("/\\");
         const std::string id = slash == std::string::npos ? cellDir : cellDir.substr(slash + 1);
@@ -2745,7 +2766,7 @@ void startRecognition() {
           return false;
         }
         std::wstring werr;
-        if (!tr::ensureModels(catalog, modelsDir, {id}, postProgress, &g->cancel, werr)) {
+        if (!tr::ensureModels(catalog, modelsDir, {id}, downloadProgress, &g->cancel, werr)) {
           error = wideToUtf8(werr);
           return false;
         }
@@ -2753,7 +2774,7 @@ void startRecognition() {
       };
 
       tr::Recognizer rec(dirs, provision);
-      tr::TableResult result = rec.run(image8, postProgress, &g->cancel);
+      tr::TableResult result = rec.run(image8, recProgress, &g->cancel);
       auto* payload = new tr::TableResult(std::move(result));
       if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
     } catch (const tr::Cancelled&) {
@@ -2770,9 +2791,12 @@ void startRecognition() {
 }
 
 void cancelRecognition() {
-  if (!g->busy) return;
+  if (!g->busy || g->cancel.load()) return;
   g->cancel = true;
-  g->progressStage = L"正在取消…";
+  g->indeterminate = true;
+  g->progressStage = L"正在停止当前任务，请稍候…";
+  syncControlStates();
+  ensureAnimTimer();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -3024,39 +3048,145 @@ void paintSplitter() {
   fillRound(D2D1::RectF(cx - 2.0f, cy - pillH * 0.5f, cx + 2.0f, cy + pillH * 0.5f), 2.0f, col);
 }
 
-void paintProgressRing(float cx, float cy, float radius) {
-  setBrush(g->theme.gridLine);
-  g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), g->brush, 2.5f);
+void paintRecognitionProgress(const D2D1_RECT_F& body, bool overlay) {
+  g->dc->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-  float startDeg = g->indeterminate ? g->ringPhase : -90.0f;
-  float sweepDeg = g->indeterminate ? 105.0f : (360.0f * g->animProgressPct / 100.0f);
-  if (sweepDeg <= 0.5f) return;
-  if (sweepDeg >= 359.5f) {
-    setBrush(g->theme.accent);
-    g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), g->brush, 2.5f);
+  if (overlay) {
+    setBrush(g->dark ? rgba(24, 24, 24, 0.78f) : rgba(255, 255, 255, 0.80f));
+    g->dc->FillRectangle(body, g->brush);
+  }
+
+  const float bodyW = body.right - body.left;
+  const float bodyH = body.bottom - body.top;
+  if (bodyW < 80.0f || bodyH < 60.0f) {
+    g->dc->PopAxisAlignedClip();
     return;
   }
 
-  float a1 = startDeg * kPi / 180.0f;
-  float a2 = (startDeg + sweepDeg) * kPi / 180.0f;
-  ID2D1PathGeometry* geo = nullptr;
-  if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
-    ID2D1GeometrySink* sink = nullptr;
-    if (SUCCEEDED(geo->Open(&sink))) {
-      sink->BeginFigure(D2D1::Point2F(cx + radius * std::cos(a1), cy + radius * std::sin(a1)),
-                        D2D1_FIGURE_BEGIN_HOLLOW);
-      sink->AddArc(D2D1::ArcSegment(
-          D2D1::Point2F(cx + radius * std::cos(a2), cy + radius * std::sin(a2)),
-          D2D1::SizeF(radius, radius), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-          sweepDeg > 180.0f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
-      sink->EndFigure(D2D1_FIGURE_END_OPEN);
-      sink->Close();
-      setBrush(g->theme.accent);
-      g->dc->DrawGeometry(geo, g->brush, 2.5f, g->roundStroke);
-      release(sink);
+  const bool cancelling = g->cancel.load();
+  const bool showSteps = !cancelling && g->progressPhase == ProgressPhase::Recognition &&
+                         bodyW >= 290.0f && bodyH >= 156.0f;
+  const float cardW = std::min(380.0f, std::max(140.0f, bodyW - 32.0f));
+  const float cardH = showSteps ? 136.0f : 96.0f;
+  const float padX = 22.0f;
+  const float padY = 18.0f;
+
+  const float cx = (body.left + body.right) * 0.5f;
+  const float cy = (body.top + body.bottom) * 0.5f;
+  D2D1_RECT_F box =
+      D2D1::RectF(cx - cardW * 0.5f, cy - cardH * 0.5f, cx + cardW * 0.5f, cy + cardH * 0.5f);
+  fillRound(box, kRadiusCard, overlay ? g->theme.flyoutFill : g->theme.cardFillSecondary);
+  strokeRound(box, kRadiusCard, 1.0f, g->theme.cardStroke);
+
+  const float innerL = box.left + padX;
+  const float innerR = box.right - padX;
+  const float barW = std::max(1.0f, innerR - innerL);
+
+  const std::wstring title =
+      cancelling
+          ? L"正在取消识别"
+          : (g->progressPhase == ProgressPhase::ModelDownload ? L"正在准备模型" : L"正在识别表格");
+  const bool isIndet = cancelling || g->indeterminate;
+  const std::wstring pctText =
+      cancelling ? L"请稍候…" : (isIndet ? L"处理中…" : (std::to_wstring(g->progressPct) + L"%"));
+  const float pctW = textWidth(pctText, g->fmtBodyStrong) + 4.0f;
+
+  const float titleTop = box.top + padY;
+  drawText(title, g->fmtBodyStrong,
+           D2D1::RectF(innerL, titleTop, std::max(innerL, innerR - pctW - 8.0f), titleTop + 20.0f),
+           g->theme.textPrimary);
+  drawText(pctText, g->fmtBodyStrong,
+           D2D1::RectF(innerR - pctW, titleTop, innerR, titleTop + 20.0f),
+           cancelling ? g->theme.warnAccent
+                      : (isIndet ? g->theme.textSecondary : g->theme.accent));
+
+  // Single unified Fluent ProgressBar
+  const float barTop = titleTop + 28.0f;
+  const float barH = 6.0f;
+  const float barBot = barTop + barH;
+  fillRound(D2D1::RectF(innerL, barTop, innerR, barBot), 3.0f,
+            g->dark ? rgba(255, 255, 255, 0.10f) : rgba(0, 0, 0, 0.08f));
+
+  const D2D1_COLOR_F fillCol = cancelling ? g->theme.warnAccent : g->theme.accent;
+  if (isIndet) {
+    const float segW = barW * 0.30f;
+    const float t = std::fmod(g->ringPhase / 360.0f, 1.0f);
+    const float x1 = innerL + (barW + segW) * t - segW;
+    const float x2 = x1 + segW;
+    const float cx1 = std::max(innerL, x1);
+    const float cx2 = std::min(innerR, x2);
+    if (cx2 > cx1 + 1.0f) {
+      fillRound(D2D1::RectF(cx1, barTop, cx2, barBot), 3.0f, fillCol);
     }
-    release(geo);
+  } else {
+    const float fillW = barW * std::clamp(g->animProgressPct / 100.0f, 0.0f, 1.0f);
+    if (fillW > 0.5f) {
+      const float clampedW = std::min(barW, std::max(fillW, barH));
+      fillRound(D2D1::RectF(innerL, barTop, innerL + clampedW, barBot), 3.0f, fillCol);
+    }
   }
+
+  // Current stage detail
+  const float stageTop = barBot + 10.0f;
+  const std::wstring detail = g->progressStage.empty() ? L"正在处理…" : g->progressStage;
+  drawText(detail, g->fmtCaption, D2D1::RectF(innerL, stageTop, innerR, stageTop + 18.0f),
+           g->theme.textSecondary);
+
+  // 5-step pipeline indicator during recognition
+  if (showSteps) {
+    static const wchar_t* const kSteps[5] = {L"读取", L"文字", L"分类", L"结构", L"表格"};
+    int activeStep = 0;
+    if (g->progressPct >= 92) {
+      activeStep = 4;
+    } else if (g->progressPct >= 66) {
+      activeStep = 3;
+    } else if (g->progressPct >= 56) {
+      activeStep = 2;
+    } else if (g->progressPct >= 8) {
+      activeStep = 1;
+    }
+
+    const float railL = innerL + 16.0f;
+    const float railR = innerR - 16.0f;
+    const float stepGap = (railR - railL) / 4.0f;
+    const float dotY = stageTop + 30.0f;
+    const D2D1_COLOR_F pendingDot =
+        g->dark ? rgba(255, 255, 255, 0.22f) : rgba(0, 0, 0, 0.18f);
+
+    for (int i = 0; i < 4; ++i) {
+      const float x1 = railL + stepGap * (float)i + 6.0f;
+      const float x2 = railL + stepGap * (float)(i + 1) - 6.0f;
+      if (x2 > x1) {
+        setBrush(i < activeStep ? g->theme.accent : g->theme.divider);
+        g->dc->DrawLine(D2D1::Point2F(x1, dotY), D2D1::Point2F(x2, dotY), g->brush, 1.5f);
+      }
+    }
+
+    for (int i = 0; i < 5; ++i) {
+      const float nx = railL + stepGap * (float)i;
+      if (i == activeStep) {
+        setBrush(g->theme.accentSubtle);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nx, dotY), 7.0f, 7.0f), g->brush);
+        setBrush(g->theme.accent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nx, dotY), 3.8f, 3.8f), g->brush);
+      } else if (i < activeStep) {
+        setBrush(g->theme.accent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nx, dotY), 3.8f, 3.8f), g->brush);
+      } else {
+        setBrush(pendingDot);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nx, dotY), 3.2f, 3.2f), g->brush);
+      }
+
+      const D2D1_COLOR_F lblCol = (i == activeStep)
+                                      ? g->theme.accent
+                                      : (i < activeStep ? g->theme.textSecondary
+                                                        : g->theme.textTertiary);
+      drawText(kSteps[i], g->fmtMicro,
+               D2D1::RectF(nx - 24.0f, dotY + 8.0f, nx + 24.0f, dotY + 24.0f), lblCol);
+    }
+  }
+
+  g->dc->PopAxisAlignedClip();
 }
 
 void paintTableCard() {
@@ -3074,11 +3204,21 @@ void paintTableCard() {
   float statusX = hdr.left + 84.0f;
   float midY = (hdr.top + hdr.bottom) * 0.5f;
   if (g->busy) {
-    paintProgressRing(statusX + 10.0f, midY, 8.0f);
-    std::wstring st = g->progressStage.empty() ? L"正在识别…" : g->progressStage;
-    if (!g->indeterminate) st += L"  " + std::to_wstring(g->progressPct) + L"%";
-    drawText(st, g->fmtCaption, D2D1::RectF(statusX + 26.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
-             g->theme.accent);
+    const bool cancelling = g->cancel.load();
+    std::wstring badgeText =
+        cancelling
+            ? L"正在取消"
+            : (g->progressPhase == ProgressPhase::ModelDownload ? L"准备模型" : L"识别中");
+    float bw = textWidth(badgeText, g->fmtMicro) + 18.0f;
+    D2D1_RECT_F badge = D2D1::RectF(statusX, midY - 10.0f, statusX + bw, midY + 10.0f);
+    fillRound(badge, 10.0f, cancelling ? g->theme.warnBg : g->theme.accentSubtle);
+    drawText(badgeText, g->fmtMicro, badge, cancelling ? g->theme.warnAccent : g->theme.accent);
+
+    if (!cancelling && hdr.right - (badge.right + 12.0f) > 120.0f) {
+      drawText(L"点击左侧「取消识别」可中止", g->fmtCaption,
+               D2D1::RectF(badge.right + 10.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
+               g->theme.textTertiary);
+    }
   } else if (!g->grid.empty()) {
     size_t rows = g->grid.size();
     size_t cols = g->colWidths.size();
@@ -3098,37 +3238,17 @@ void paintTableCard() {
              D2D1::RectF(statusX, hdr.top, hdr.right - 14.0f, hdr.bottom), g->theme.textTertiary);
   }
 
-  // Header divider (or animated Fluent ProgressBar when busy)
-  if (g->busy) {
-    setBrush(g->theme.divider);
-    g->dc->FillRectangle(D2D1::RectF(card.left + 1.0f, hdr.bottom - 2.0f, card.right - 1.0f,
-                                     hdr.bottom),
-                         g->brush);
-    float barW = (card.right - card.left) - 2.0f;
-    setBrush(g->theme.accent);
-    if (g->indeterminate) {
-      float segW = barW * 0.28f;
-      float t = std::fmod(g->ringPhase / 360.0f, 1.0f);
-      float x1 = card.left + 1.0f + (barW + segW) * t - segW;
-      float x2 = x1 + segW;
-      g->dc->FillRectangle(D2D1::RectF(std::max(card.left + 1.0f, x1), hdr.bottom - 2.5f,
-                                       std::min(card.right - 1.0f, x2), hdr.bottom),
-                           g->brush);
-    } else {
-      float fillW = barW * std::clamp(g->animProgressPct / 100.0f, 0.0f, 1.0f);
-      g->dc->FillRectangle(D2D1::RectF(card.left + 1.0f, hdr.bottom - 2.5f,
-                                       card.left + 1.0f + fillW, hdr.bottom),
-                           g->brush);
-    }
-  } else {
-    setBrush(g->theme.divider);
-    g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
-                    D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
-  }
+  // Header divider
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
+                  D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
 
   if (g->grid.empty()) {
-    drawText(g->busy ? L"正在解析表格结构与文字内容…" : L"识别结果将显示在这里",
-             g->fmtBodyCenter, body, g->theme.textTertiary);
+    if (g->busy) {
+      paintRecognitionProgress(body, false);
+    } else {
+      drawText(L"识别结果将显示在这里", g->fmtBodyCenter, body, g->theme.textTertiary);
+    }
     return;
   }
 
@@ -3335,6 +3455,10 @@ void paintTableCard() {
     g->hThumbRect = D2D1::RectF(thumbX, cy - h * 0.5f, thumbX + thumbW, cy + h * 0.5f);
     fillRound(g->hThumbRect, h * 0.5f,
               (g->hThumbHot || g->hThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
+  }
+
+  if (g->busy) {
+    paintRecognitionProgress(body, true);
   }
 }
 
@@ -4153,7 +4277,7 @@ int hitSettingsElement(float x, float y) {
 }
 
 bool hitTableCell(float x, float y, int& outRow, int& outCol) {
-  if (g->grid.empty() || g->colWidths.empty()) return false;
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
   const D2D1_RECT_F& body = g->layout.tableBody;
   const float gutterW = 42.0f, headerRowH = 34.0f, rowH = 32.0f, sbSize = 10.0f;
   if (x < body.left + gutterW || x >= body.right - sbSize || y < body.top ||
@@ -6316,13 +6440,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_APP_PROGRESS: {
-      auto* stage = reinterpret_cast<std::wstring*>(lParam);
-      g->progressPct = std::clamp((int)wParam, 0, 100);
-      if (stage) {
-        g->progressStage = std::move(*stage);
-        delete stage;
+      std::unique_ptr<ProgressUpdate> upd(reinterpret_cast<ProgressUpdate*>(lParam));
+      if (!upd || !g->busy || g->cancel.load()) return 0;
+      const bool phaseChanged = (upd->phase != g->progressPhase);
+      g->progressPhase = upd->phase;
+      if (upd->pct < 0) {
+        g->indeterminate = true;
+      } else {
+        const int nextPct = std::clamp(upd->pct, 0, 100);
+        g->indeterminate = false;
+        if (phaseChanged || (nextPct == 0 && g->animProgressPct > 50.0f)) {
+          g->animProgressPct = (float)nextPct;
+        }
+        g->progressPct = nextPct;
       }
-      if (g->progressPct > 0) g->indeterminate = false;
+      if (!upd->stage.empty()) {
+        g->progressStage = std::move(upd->stage);
+      }
       ensureAnimTimer();
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
@@ -6337,6 +6471,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       recomputeColumnWidths();
       g->scrollX = g->scrollY = 0.0f;
       g->selRow = g->selCol = -1;
+      g->progressPhase = ProgressPhase::None;
       g->progressPct = 100;
       g->animProgressPct = 100.0f;
       g->indeterminate = false;
@@ -6380,6 +6515,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
+      g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
       g->indeterminate = false;
@@ -6439,6 +6575,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
+      g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
       g->indeterminate = false;

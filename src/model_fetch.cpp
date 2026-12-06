@@ -939,15 +939,27 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
                   const std::atomic<bool>* cancel, std::wstring& error) {
   CreateDirectoryW(modelsDir.c_str(), nullptr);
 
+  int totalToFetch = 0;
+  for (const auto& id : ids) {
+    if (!modelDirReady(modelsDir, id)) ++totalToFetch;
+  }
+  int fetchIdx = 0;
+
   for (const auto& id : ids) {
     if (modelDirReady(modelsDir, id)) continue;  // already installed
+    ++fetchIdx;
 
     const ModelSpec* spec = findModelSpec(cat, id);
     if (!spec) {
       error = L"未知模型：" + widen(id);
       return false;
     }
-    const std::wstring label = widen(spec->display.empty() ? spec->id : spec->display);
+    const std::wstring rawLabel = widen(spec->display.empty() ? spec->id : spec->display);
+    const std::wstring label =
+        totalToFetch > 1
+            ? (L"(" + std::to_wstring(fetchIdx) + L"/" + std::to_wstring(totalToFetch) + L") " +
+               rawLabel)
+            : rawLabel;
     const std::wstring tarPath = joinPath(modelsDir, spec->id + "_infer.tar");
     const std::wstring targetDir = joinPath(modelsDir, spec->dir);
 
@@ -981,12 +993,10 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
         int startPct = 0;
         if (resuming && spec->size > 0)
           startPct = (int)std::min(99LL, partialBytes * 100 / spec->size);
-        if (progress) progress(startPct, verb + label + L" …");
+        if (progress) progress(startPct, verb + label);
         bool ok = httpDownload(widen(url), tarPath, cancel,
                                [&](int pct) {
-                                 if (progress && pct >= 0)
-                                   progress(pct, verb + label + L"  " +
-                                                    std::to_wstring(pct) + L"%");
+                                 if (progress && pct >= 0) progress(pct, verb + label);
                                },
                                error, false, true);
         if (!ok) return false;

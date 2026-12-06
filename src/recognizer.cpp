@@ -163,7 +163,7 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
     if (progress) progress(pct, stage);
   };
 
-  report(2, L"读取图片");
+  report(2, L"正在读取图片…");
   // Read through the wide API (cv::imread takes a narrow path and would decode it with the
   // process code page, failing on non-ASCII names such as "E:\表\图.png"), then decode with
   // a WIC fallback for the formats this OpenCV build has no codec for.
@@ -178,34 +178,49 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   // Each stage constructs its model on entry and destroys it on exit, so the heavy
   // predictors never overlap: OCR (det+rec) is gone before the structure model loads,
   // and all of them are gone before the 100+ MB cell detector is loaded below.
-  report(8, L"文本检测与识别");
   std::vector<OcrBox> ocrBoxes;
   if (impl_->dirs.useCloudOcr) {
+    report(8, L"准备云端识别…");
     CloudOcr cloudOcr(impl_->dirs.cloudToken, impl_->dirs.cloudModel);
     ocrBoxes = cloudOcr.run(bgr, progress, cancel);
   } else {
+    report(8, L"正在检测文本区域…");
     if (!impl_->ocr)
       impl_->ocr = std::make_unique<OcrPipeline>(impl_->dirs.det, impl_->dirs.rec,
                                                  impl_->reuseModels);
-    ocrBoxes = impl_->ocr->run(bgr);
+    int lastReportedPct = -1;
+    auto onRecProgress = [&](int done, int total) {
+      if (!progress) return;
+      const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
+      if (done == 0 || done == total || pct != lastReportedPct) {
+        lastReportedPct = pct;
+        if (total > 0) {
+          progress(pct, L"正在识别文本 (" + std::to_wstring(done) + L"/" +
+                            std::to_wstring(total) + L")");
+        } else {
+          progress(pct, L"文本识别完成");
+        }
+      }
+    };
+    ocrBoxes = impl_->ocr->run(bgr, onRecProgress, cancel);
     if (!impl_->reuseModels) impl_->ocr.reset();
   }
   checkCancel(cancel);
 
-  report(55, L"表格分类");
+  report(56, L"正在判断表格类型…");
   if (!impl_->cls) impl_->cls = std::make_unique<ClsModel>(impl_->dirs.tableCls);
   result.tableCls = impl_->cls->classify(bgr);
   if (!impl_->reuseModels) impl_->cls.reset();
   checkCancel(cancel);
 
-  report(65, L"表格结构识别");
+  report(66, L"正在解析表格结构…");
   if (!impl_->structure)
     impl_->structure = std::make_unique<StructModel>(impl_->dirs.structure);
   StructResult structure = impl_->structure->run(bgr);
   if (!impl_->reuseModels) impl_->structure.reset();
   checkCancel(cancel);
 
-  report(80, L"单元格检测");
+  report(80, L"正在检测单元格…");
   // Only the cell detector for this table type is needed. Provision (download) it now
   // that classification has told us which one it is, then load just that model.
   const std::string& cellDir =
@@ -214,6 +229,8 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
     std::string error;
     if (!impl_->provision(cellDir, error))
       throw std::runtime_error(error.empty() ? "单元格检测模型不可用" : error);
+    // Restore the recognition stage after an on-demand model download finishes.
+    report(82, L"正在检测单元格…");
   }
   const int imgW = bgr.cols, imgH = bgr.rows;
   if (!impl_->cell || impl_->cellDir != cellDir) {
@@ -275,7 +292,7 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
       cellsDetResultsReprocessing(cellBoxes, ocrRel, (int)structure.bbox.size());
   checkCancel(cancel);
 
-  report(90, L"生成表格");
+  report(92, L"正在生成表格…");
   std::vector<CellBox> sortedCells;
   std::vector<int> detRowFlag;
   sortTableCellsBoxes(finalCells, &sortedCells, &detRowFlag);

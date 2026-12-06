@@ -4,9 +4,11 @@
 #include <opencv2/core.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -182,7 +184,9 @@ class OcrPipeline {
   OcrPipeline(const std::string& detDir, const std::string& recDir, bool reuseModels = false)
       : detDir_(detDir), recDir_(recDir), reuseModels_(reuseModels) {}
 
-  std::vector<OcrBox> run(const cv::Mat& bgr) {
+  std::vector<OcrBox> run(const cv::Mat& bgr,
+                          const std::function<void(int done, int total)>& onRecProgress = nullptr,
+                          const std::atomic<bool>* cancel = nullptr) {
     std::vector<std::vector<cv::Point>> polys;
     {
       if (!det_) det_ = std::make_unique<DetModel>(detDir_);
@@ -197,6 +201,7 @@ class OcrPipeline {
       polys = det_->run(bgr, &scores);
       if (!reuseModels_) det_.reset();
     }
+    if (cancel && cancel->load()) return {};
     polys = sortQuadBoxes(polys);
 
     // Crop every poly, sort crops by aspect ratio, recognize, then map back.
@@ -211,9 +216,22 @@ class OcrPipeline {
     std::stable_sort(order.begin(), order.end(),
                      [](const Item& a, const Item& b) { return a.ratio < b.ratio; });
 
+    const int total = (int)order.size();
+    if (onRecProgress) onRecProgress(0, total);
+    if (cancel && cancel->load()) return {};
+
     if (!rec_) rec_ = std::make_unique<RecModel>(recDir_);
     std::vector<RecModel::Result> results(polys.size());
-    for (const auto& it : order) results[it.idx] = rec_->recognize(crops[it.idx]);
+    int done = 0;
+    for (const auto& it : order) {
+      if (cancel && cancel->load()) {
+        if (!reuseModels_) rec_.reset();
+        return {};
+      }
+      results[it.idx] = rec_->recognize(crops[it.idx]);
+      ++done;
+      if (onRecProgress) onRecProgress(done, total);
+    }
     if (!reuseModels_) rec_.reset();
 
     std::vector<OcrBox> out;
