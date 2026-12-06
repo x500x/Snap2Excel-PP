@@ -3164,7 +3164,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (cap == 2) return HTMAXBUTTON;
       if (cap != 0) return HTCLIENT;
 
-      for (int id : {kCtrlPinToggle, kCtrlThemeToggle}) {
+      for (int id : {kCtrlAbout, kCtrlPinToggle, kCtrlThemeToggle}) {
         if (Ctrl* c = findCtrl(id)) {
           if (ptInRect(c->rect, dp.x, dp.y)) return HTCLIENT;
         }
