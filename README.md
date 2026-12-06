@@ -4,7 +4,9 @@
 
 **Snap2Excel-PP** 是一款基于 Paddle Inference C++ 实现的离线表格图片识别工具。输入表格图片或剪贴板截图，即可输出与 PaddleX / PaddleOCR 逐单元格完全一致的 Excel（`.xlsx`）文件，同时支持一键写入 WPS 或复制为 TSV。项目提供原生 Win32 + Direct2D 图形界面（`Snap2Excel-PP.exe`）与命令行工具（`Snap2Excel-PP-cli.exe`），零 Python 运行时依赖。
 
-![Snap2Excel-PP 图形界面](assets/screenshot.png)
+| 亮色模式 | 暗色模式 |
+| --- | --- |
+| ![Snap2Excel-PP 图形界面（亮色）](assets/screenshot-light.png) | ![Snap2Excel-PP 图形界面（暗色）](assets/screenshot-dark.png) |
 
 ## 核心特性
 
