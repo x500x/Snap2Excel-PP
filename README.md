@@ -65,6 +65,17 @@ build\Snap2Excel-PP.exe --models models --image table.png --run 1 --export resul
 build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
 
+### 4. 卸载
+
+发布包内附带 `uninstall.bat`，将其与程序放在同一目录下双击运行即可卸载。它会：
+
+- 结束正在运行的 `Snap2Excel-PP.exe` / `Snap2Excel-PP-cli.exe`；
+- 删除注册表项 `HKCU\Software\PPTableOCR`（云端 Token 等用户设置）；
+- 删除用户缓存 `%LOCALAPPDATA%\PPTableOCR`（如存在）；
+- 删除程序所在目录（含已下载的模型与更新暂存文件）。
+
+如需保留模型以便日后重装，可先备份程序目录下的 `models\`。
+
 ## 默认推荐模型组合
 
 以下组合经过逐单元格一致性验证，为程序默认配置：
