@@ -459,6 +459,7 @@ enum class IconKind {
   Moon,
   Close,
   Pin,
+  Info,
   Eye,
   EyeOff,
   Check,
@@ -1092,6 +1093,15 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       sw, st);
       break;
     }
+    case IconKind::Info: {
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.82f, h * 0.82f), g->brush, sw,
+                         st);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - h * 0.38f), h * 0.11f, h * 0.11f),
+                         g->brush);
+      g->dc->DrawLine(D2D1::Point2F(cx, cy - h * 0.1f), D2D1::Point2F(cx, cy + h * 0.52f), g->brush,
+                      sw, st);
+      break;
+    }
     case IconKind::Eye:
     case IconKind::EyeOff: {
       g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.92f, h * 0.58f), g->brush, sw,
@@ -1179,7 +1189,7 @@ void initControls() {
 
   addBtn(kCtrlPinToggle, L"", BtnVariant::Subtle, IconKind::Pin);
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
-  addBtn(kCtrlAbout, L"关于", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlAbout, L"", BtnVariant::Subtle, IconKind::Info);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
@@ -1285,8 +1295,8 @@ void layoutUI() {
                           titleH - 6.0f);
   }
   if (Ctrl* c = findCtrl(kCtrlAbout)) {
-    c->rect = D2D1::RectF(g->layout.capMin.left - 134.0f, 8.0f, g->layout.capMin.left - 82.0f,
-                          titleH - 8.0f);
+    c->rect = D2D1::RectF(g->layout.capMin.left - 114.0f, 6.0f, g->layout.capMin.left - 80.0f,
+                          titleH - 6.0f);
   }
 
   // Column 1 (Left): Controls & Model Configuration (unchanged)
@@ -2123,7 +2133,7 @@ void paintTitleBar() {
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float pillMaxRight = g->layout.capMin.left - 142.0f;  // leave room for the 关于 button
+    float pillMaxRight = g->layout.capMin.left - 122.0f;  // leave room for the About icon
     if (pillMaxRight > 200.0f) {
       float pillW = std::min(pillMaxRight - 166.0f, 24.0f + (float)fname.size() * 7.8f);
       D2D1_RECT_F pill = D2D1::RectF(166.0f, midY - 11.0f, 166.0f + pillW, midY + 11.0f);
