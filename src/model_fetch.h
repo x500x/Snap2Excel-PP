@@ -1,8 +1,10 @@
 #pragma once
-// On-demand download of the PaddleX inference models used by the GUI.
+// GUI configuration + on-demand model downloading.
 //
-// The model list (URL template, size, sha256) is the embedded resources/models.json.
-// Downloads are verified against that manifest and extracted with the system tar.exe.
+// Two embedded resources provide defaults: resources/config.json (dropdown choices,
+// OCR sources, aux model roles) and resources/models.json (per-model URL/size/sha256).
+// Either may be overridden by a newer copy placed next to the exe, which the GUI refreshes
+// at startup from the repo's latest GitHub Release.
 #include <atomic>
 #include <functional>
 #include <string>
@@ -19,14 +21,36 @@ struct ModelSpec {
 };
 
 struct ModelCatalog {
+  int version = 0;          // manifest version (for update comparison)
   std::string urlTemplate;  // contains {name}
   std::vector<ModelSpec> models;
 };
 
-// Parse the embedded models.json (RCDATA). False if the resource is missing/bad.
-bool loadEmbeddedModelCatalog(ModelCatalog& out);
+// A dropdown item: `label` is shown, `dir` is the folder / source value it maps to.
+struct Choice {
+  std::wstring label;
+  std::wstring dir;
+  bool isDefault = false;
+};
+
+struct AppConfig {
+  int version = 0;
+  std::string githubOwner;
+  std::string githubRepo;
+  std::vector<std::string> updateAssets;
+  std::vector<Choice> structure, det, rec, ocrSources;
+  std::string auxTableCls, auxCellWired, auxCellWireless;
+};
+
+// Load the effective config/manifest: a valid file next to the exe if present and at
+// least as new as the embedded one, otherwise the embedded RCDATA copy.
+bool loadAppConfig(AppConfig& out);
+bool loadModelCatalog(ModelCatalog& out);
 
 const ModelSpec* findModelSpec(const ModelCatalog& cat, const std::string& id);
+
+// Directory containing the running exe (no trailing slash).
+std::wstring exeDir();
 
 // True when modelsDir\<dir> already holds inference.json/pdiparams/yml.
 bool modelDirReady(const std::wstring& modelsDir, const std::string& dir);
@@ -40,5 +64,14 @@ using FetchProgress = std::function<void(int percent, const std::wstring& stage)
 bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
                   const std::vector<std::string>& ids, const FetchProgress& progress,
                   const std::atomic<bool>* cancel, std::wstring& error);
+
+// Check the repo's latest GitHub Release for config.json / models.json assets newer than
+// the given versions and save them next to the exe. Network/validation failures are
+// silent. Returns whether anything was written.
+bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
+                             const std::vector<std::string>& assets,
+                             int currentConfigVersion, int currentModelsVersion,
+                             const std::wstring& dir, const std::atomic<bool>* cancel,
+                             bool& updated);
 
 }  // namespace tr

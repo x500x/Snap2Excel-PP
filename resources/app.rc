@@ -6,3 +6,7 @@ IDI_APP_ICON ICON "app.ico"
 
 // Embedded model manifest used by the GUI's on-demand model downloader.
 IDR_MODELS_JSON RCDATA "models.json"
+
+// Embedded UI/model-choice config (overridden at runtime by a newer copy downloaded
+// from the GitHub latest release into the exe directory).
+IDR_CONFIG_JSON RCDATA "config.json"

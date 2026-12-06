@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "github": {
+    "owner": "x500x",
+    "repo": "Snap2Excel-PP",
+    "assets": ["config.json", "models.json"]
+  },
+  "ocr_sources": [
+    { "label": "本地模型（默认）", "value": "local", "default": true },
+    { "label": "云端 PP-OCRv6", "value": "PP-OCRv6" },
+    { "label": "云端 PP-OCRv5", "value": "PP-OCRv5" }
+  ],
+  "structure": [
+    { "label": "SLANet_plus（推荐）", "dir": "SLANet_plus", "default": true },
+    { "label": "SLANet", "dir": "SLANet" },
+    { "label": "SLANeXt_wired", "dir": "SLANeXt_wired" },
+    { "label": "SLANeXt_wireless", "dir": "SLANeXt_wireless" }
+  ],
+  "det": [
+    { "label": "PP-OCRv6_medium_det（推荐）", "dir": "PP-OCRv6_medium_det", "default": true },
+    { "label": "PP-OCRv6_small_det", "dir": "PP-OCRv6_small_det" },
+    { "label": "PP-OCRv6_tiny_det", "dir": "PP-OCRv6_tiny_det" },
+    { "label": "PP-OCRv5_server_det", "dir": "PP-OCRv5_server_det" },
+    { "label": "PP-OCRv5_mobile_det", "dir": "PP-OCRv5_mobile_det" }
+  ],
+  "rec": [
+    { "label": "PP-OCRv6_small_rec（推荐）", "dir": "PP-OCRv6_small_rec", "default": true },
+    { "label": "PP-OCRv6_medium_rec", "dir": "PP-OCRv6_medium_rec" },
+    { "label": "PP-OCRv6_tiny_rec", "dir": "PP-OCRv6_tiny_rec" },
+    { "label": "PP-OCRv5_server_rec", "dir": "PP-OCRv5_server_rec" },
+    { "label": "PP-OCRv5_mobile_rec", "dir": "PP-OCRv5_mobile_rec" }
+  ],
+  "aux": {
+    "table_cls": "PP-LCNet_x1_0_table_cls",
+    "cell_wired": "RT-DETR-L_wired_table_cell_det",
+    "cell_wireless": "RT-DETR-L_wireless_table_cell_det"
+  }
+}

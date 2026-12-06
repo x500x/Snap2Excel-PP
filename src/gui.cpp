@@ -74,6 +74,7 @@ constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_DONE = WM_APP + 2;
 constexpr UINT WM_APP_ERROR = WM_APP + 3;
 constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
+constexpr UINT WM_APP_CONFIG_UPDATED = WM_APP + 5;
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
@@ -423,41 +424,16 @@ Theme buildTheme(bool dark) {
 }
 
 // ---------------------------------------------------------------------------
-// Model Choices
+// Model Choices (loaded from resources/config.json; see g_config)
 // ---------------------------------------------------------------------------
-struct ModelChoice {
-  const wchar_t* label;
-  const wchar_t* dir;
-};
+using ModelChoice = tr::Choice;
 
-const ModelChoice kStructure[] = {
-    {L"SLANet_plus（推荐）", L"SLANet_plus"},
-    {L"SLANet", L"SLANet"},
-    {L"SLANeXt_wired", L"SLANeXt_wired"},
-    {L"SLANeXt_wireless", L"SLANeXt_wireless"},
-};
-
-const ModelChoice kDet[] = {
-    {L"PP-OCRv6_medium_det（推荐）", L"PP-OCRv6_medium_det"},
-    {L"PP-OCRv6_small_det", L"PP-OCRv6_small_det"},
-    {L"PP-OCRv6_tiny_det", L"PP-OCRv6_tiny_det"},
-    {L"PP-OCRv5_server_det", L"PP-OCRv5_server_det"},
-    {L"PP-OCRv5_mobile_det", L"PP-OCRv5_mobile_det"},
-};
-
-const ModelChoice kRec[] = {
-    {L"PP-OCRv6_small_rec（推荐）", L"PP-OCRv6_small_rec"},
-    {L"PP-OCRv6_medium_rec", L"PP-OCRv6_medium_rec"},
-    {L"PP-OCRv6_tiny_rec", L"PP-OCRv6_tiny_rec"},
-    {L"PP-OCRv5_server_rec", L"PP-OCRv5_server_rec"},
-    {L"PP-OCRv5_mobile_rec", L"PP-OCRv5_mobile_rec"},
-};
-
-const ModelChoice kSource[] = {
-    {L"本地模型（默认）", L"local"},
-    {L"云端 PP-OCRv6", L"PP-OCRv6"},
-    {L"云端 PP-OCRv5", L"PP-OCRv5"},
-};
+// Index of the item flagged `default` in config.json, else 0.
+int defaultChoiceIndex(const ModelChoice* items, int count) {
+  for (int i = 0; items && i < count; ++i)
+    if (items[i].isDefault) return i;
+  return 0;
+}
 
 // ---------------------------------------------------------------------------
 // UI Control Model & State
@@ -640,6 +616,10 @@ struct AppState {
   std::wstring modelsDir;
   std::wstring autoExportPath;
 
+  // Startup config-update worker (saves newer config.json/models.json next to the exe).
+  std::thread updater;
+  std::atomic<bool> updateCancel{false};
+
   Layout layout{};
 
   ~AppState() {
@@ -647,6 +627,8 @@ struct AppState {
       cancel = true;
       worker.join();
     }
+    updateCancel = true;
+    if (updater.joinable()) updater.join();
     if (!tempClipboardFile.empty()) {
       DeleteFileW(tempClipboardFile.c_str());
     }
@@ -681,6 +663,9 @@ struct AppState {
 };
 
 AppState* g = nullptr;
+// Effective UI/model config (embedded, or a newer downloaded copy next to the exe).
+// Its choice vectors back Ctrl::items pointers and must not be mutated after initControls.
+tr::AppConfig g_config;
 
 // Forward declarations
 void layoutUI();
@@ -1146,6 +1131,14 @@ Ctrl* findCtrl(int id) {
   return nullptr;
 }
 
+// The OCR source combo's "local" sentinel decides cloud vs local; do not assume it is
+// index 0 because config.json can reorder the list.
+bool sourceIsCloud() {
+  Ctrl* c = findCtrl(kCtrlComboSource);
+  return c && c->items && c->sel >= 0 && c->sel < c->itemCount &&
+         c->items[c->sel].dir != L"local";
+}
+
 void initControls() {
   if (!g->controls.empty()) return;
   auto addBtn = [&](int id, const wchar_t* label, BtnVariant var, IconKind icon) {
@@ -1157,14 +1150,14 @@ void initControls() {
     c.label = label;
     g->controls.push_back(std::move(c));
   };
-  auto addCombo = [&](int id, const wchar_t* caption, const ModelChoice* items, int count) {
+  auto addCombo = [&](int id, const wchar_t* caption, const std::vector<ModelChoice>& items) {
     Ctrl c{};
     c.id = id;
     c.kind = CtrlKind::Combo;
     c.captionLabel = caption;
-    c.items = items;
-    c.itemCount = count;
-    c.sel = 0;
+    c.items = items.empty() ? nullptr : items.data();
+    c.itemCount = (int)items.size();
+    c.sel = defaultChoiceIndex(c.items, c.itemCount);
     g->controls.push_back(std::move(c));
   };
   auto addEdit = [&](int id, const wchar_t* caption) {
@@ -1187,10 +1180,10 @@ void initControls() {
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Standard, IconKind::Clipboard);
-  addCombo(kCtrlComboSource, L"文本来源", kSource, ARRAYSIZE(kSource));
-  addCombo(kCtrlComboStruct, L"表格结构识别", kStructure, ARRAYSIZE(kStructure));
-  addCombo(kCtrlComboDet, L"文本检测", kDet, ARRAYSIZE(kDet));
-  addCombo(kCtrlComboRec, L"文本识别", kRec, ARRAYSIZE(kRec));
+  addCombo(kCtrlComboSource, L"文本来源", g_config.ocrSources);
+  addCombo(kCtrlComboStruct, L"表格结构识别", g_config.structure);
+  addCombo(kCtrlComboDet, L"文本检测", g_config.det);
+  addCombo(kCtrlComboRec, L"文本识别", g_config.rec);
   addEdit(kCtrlCloudTokenEdit, L"云端 Token");
   addBtn(kCtrlCloudTokenSave, L"保存 Token", BtnVariant::Subtle, IconKind::Check);
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
@@ -1214,8 +1207,7 @@ void syncControlStates() {
 
   const bool hasImg = !g->imagePath.empty();
   const bool hasGrid = !g->grid.empty();
-  bool cloud = false;
-  if (Ctrl* c = findCtrl(kCtrlComboSource)) cloud = (c->sel > 0);
+  const bool cloud = sourceIsCloud();
 
   setState(kCtrlOpenImage, !g->busy);
   setState(kCtrlPasteImage, !g->busy);
@@ -1312,8 +1304,7 @@ void layoutUI() {
     if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
     cy += 34.0f + 8.0f;
   };
-  bool cloud = false;
-  if (Ctrl* c = findCtrl(kCtrlComboSource)) cloud = (c->sel > 0);
+  const bool cloud = sourceIsCloud();
 
   placeCombo(kCtrlComboSource);
   if (cloud) {
@@ -1961,25 +1952,29 @@ void startRecognition() {
 
   std::string base8 = wideToUtf8(g->modelsDir);
   auto join = [&](const std::string& sub) { return base8 + "/" + sub; };
-  auto selDir = [&](int comboId, const ModelChoice* choices, int count) {
+  auto selDir = [&](int comboId, const std::vector<ModelChoice>& choices) {
     if (Ctrl* c = findCtrl(comboId)) {
-      if (c->sel >= 0 && c->sel < count) return choices[c->sel].dir;
+      if (c->sel >= 0 && c->sel < (int)choices.size()) return choices[c->sel].dir;
     }
-    return choices[0].dir;
+    return choices.empty() ? std::wstring() : choices[0].dir;
   };
 
-  const std::string structId = wideToUtf8(selDir(kCtrlComboStruct, kStructure, ARRAYSIZE(kStructure)));
-  const std::string detId = wideToUtf8(selDir(kCtrlComboDet, kDet, ARRAYSIZE(kDet)));
-  const std::string recId = wideToUtf8(selDir(kCtrlComboRec, kRec, ARRAYSIZE(kRec)));
+  const std::string structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
+  const std::string detId = wideToUtf8(selDir(kCtrlComboDet, g_config.det));
+  const std::string recId = wideToUtf8(selDir(kCtrlComboRec, g_config.rec));
+  if (structId.empty() || detId.empty() || recId.empty()) {
+    setInfoBar(InfoSeverity::Error, L"模型配置无效（缺少结构/检测/识别模型）。");
+    return;
+  }
   tr::ModelDirs dirs;
   dirs.structure = join(structId);
   dirs.det = join(detId);
   dirs.rec = join(recId);
-  dirs.tableCls = join("PP-LCNet_x1_0_table_cls");
-  dirs.wiredCell = join("RT-DETR-L_wired_table_cell_det");
-  dirs.wirelessCell = join("RT-DETR-L_wireless_table_cell_det");
+  dirs.tableCls = join(g_config.auxTableCls);
+  dirs.wiredCell = join(g_config.auxCellWired);
+  dirs.wirelessCell = join(g_config.auxCellWireless);
 
-  const std::wstring source = selDir(kCtrlComboSource, kSource, ARRAYSIZE(kSource));
+  const std::wstring source = selDir(kCtrlComboSource, g_config.ocrSources);
   if (source != L"local") {
     std::string token;
     if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) token = wideToUtf8(edit->text);
@@ -2003,7 +1998,7 @@ void startRecognition() {
   // once recognised, and only the wired or wireless variant that is actually used.
   std::vector<std::string> missingModels;
   {
-    std::vector<std::string> required = {structId, "PP-LCNet_x1_0_table_cls"};
+    std::vector<std::string> required = {structId, g_config.auxTableCls};
     if (!dirs.useCloudOcr) {
       required.push_back(detId);
       required.push_back(recId);
@@ -2041,7 +2036,7 @@ void startRecognition() {
       };
 
       tr::ModelCatalog catalog;
-      const bool haveCatalog = tr::loadEmbeddedModelCatalog(catalog);
+      const bool haveCatalog = tr::loadModelCatalog(catalog);
 
       // Download the selected/required base models.
       if (!missingModels.empty()) {
@@ -2951,7 +2946,7 @@ void onCommand(int id) {
     }
     case kCtrlResetModels:
       for (Ctrl& c : g->controls) {
-        if (c.kind == CtrlKind::Combo) c.sel = 0;
+        if (c.kind == CtrlKind::Combo) c.sel = defaultChoiceIndex(c.items, c.itemCount);
       }
       syncControlStates();
       layoutUI();
@@ -3015,7 +3010,7 @@ void onSelectComboItem(int comboIdx, int item) {
   if (item < 0 || item >= c.itemCount) return;
   c.sel = item;
   if (c.id == kCtrlComboSource) {
-    if (item > 0) {
+    if (c.items[item].dir != L"local") {
       if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) {
         if (edit->text.empty()) {
           edit->text = utf8ToWide(loadCloudToken());
@@ -3040,7 +3035,7 @@ void onSelectComboItem(int comboIdx, int item) {
     layoutUI();
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
-  if (c.id == kCtrlComboDet && item == 1) {
+  if (c.id == kCtrlComboDet && c.items[item].dir == L"PP-OCRv6_small_det") {
     setInfoBar(InfoSeverity::Warning, L"提示：PP-OCRv6_small_det 对小字号文本可能漏检，建议使用 medium_det。");
   }
 }
@@ -3780,6 +3775,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
 
+    case WM_APP_CONFIG_UPDATED:
+      // The background update wrote a newer config.json/models.json next to the exe.
+      setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
+      return 0;
+
     case WM_APP_ERROR: {
       auto* msgText = reinterpret_cast<std::string*>(lParam);
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
@@ -3835,9 +3835,12 @@ std::wstring findModelsDir(const wchar_t* cmdLine) {
   std::wstring dir = exe;
   size_t slash = dir.find_last_of(L"\\/");
   if (slash != std::wstring::npos) dir = dir.substr(0, slash);
-  // Next to the exe, then in the repo root when the exe lives in build\.
+  // Next to the exe, then in the repo root when the exe lives in build\. Probe with the
+  // configured table-classification model (falls back to the built-in id).
+  std::wstring probe = utf8ToWide(g_config.auxTableCls);
+  if (probe.empty()) probe = L"PP-LCNet_x1_0_table_cls";
   for (const std::wstring& candidate : {dir + L"\\models", dir + L"\\..\\models"}) {
-    if (GetFileAttributesW((candidate + L"\\PP-LCNet_x1_0_table_cls\\inference.json").c_str()) !=
+    if (GetFileAttributesW((candidate + L"\\" + probe + L"\\inference.json").c_str()) !=
         INVALID_FILE_ATTRIBUTES) {
       return candidate;
     }
@@ -3852,7 +3855,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   OleInitialize(nullptr);
 
   g = new AppState();
+
+  // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
+  // before the window is created, since creation builds the combo controls from it.
+  tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
+  tr::ModelCatalog startupCatalog;
+  const int modelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
@@ -3899,6 +3908,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
       }
     }
     if (argValue(lpCmdLine, L"--run") == L"1") startRecognition();
+  }
+
+  // Startup-only auto update: pull newer config.json/models.json from the latest GitHub
+  // Release into the exe directory (takes effect next launch). Skipped during CLI automation.
+  if (imageArg.empty() && g_config.version > 0 && !g_config.githubOwner.empty() &&
+      !g_config.githubRepo.empty()) {
+    const std::string owner = g_config.githubOwner;
+    const std::string repo = g_config.githubRepo;
+    const std::vector<std::string> assets = g_config.updateAssets;
+    const int configVersion = g_config.version;
+    const std::wstring appDir = tr::exeDir();
+    g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, appDir]() {
+      bool updated = false;
+      if (tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
+                                      &g->updateCancel, updated) &&
+          updated)
+        PostMessageW(g->hwnd, WM_APP_CONFIG_UPDATED, 0, 0);
+    });
   }
 
   MSG msg{};

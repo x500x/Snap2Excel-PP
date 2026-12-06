@@ -5,3 +5,5 @@
 // Embedded copy of resources/models.json (model URLs/sizes/sha256) for the on-demand
 // model downloader.
 #define IDR_MODELS_JSON 2
+// Embedded copy of resources/config.json (dropdown choices + OCR sources + aux roles).
+#define IDR_CONFIG_JSON 3
