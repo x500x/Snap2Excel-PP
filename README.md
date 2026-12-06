@@ -246,6 +246,7 @@ Snap2Excel-PP/
 10. **检测框多出一行导致整行丢失时的修正**：RT-DETR 有时在表格范围外多检出一行（如最后一行下方的边框带，或标题上方的碎片），检测行数比 token 行数多一行。`mapAndGetMax` 会把多出的这一行整体并入最后一个 token 行，于是该行的文字整行丢失（销售明细表中 `5 / 蓝牙耳机 / 199.00 / 30 / 5970.00` 消失，其序号 `5` 被粘进上一行）。当 token 各行等宽、且按每行中心 y 落在结构 bbox 的纵向范围内筛选后，检测行数恰好等于 token 行数时，改为与 token 一一对应（丢弃范围外的行），不再走 `mapAndGetMax` 的重排。该分支与上一条的误合并判定互斥。
 11. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
 12. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
+13. **非 ASCII（中文）路径**：所有文件读写都经 `src/win_path.h` 的宽字符 Win32 API，不依赖进程代码页；OpenCV `imread` 改为读入字节后 `imdecode`；Paddle 用 `SetProgFile` / `SetParamsFile` 并传入 `CP_ACP` 编码的路径（两参数 `SetModel` 在 ANSI 编码的路径上会 fastfail，`SetModelBuffer` 在此预编译包中对 PIR 模型会段错误）；CLI 的 `argv` 按 `CP_ACP` 转成 UTF-8。程序仍内嵌 `<activeCodePage>UTF-8</activeCodePage>` manifest（Windows 10 1803+ 生效），此时 `CP_ACP` 即 UTF-8，上述转换退化为无操作。
 
 </details>
 

@@ -8,10 +8,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "win_path.h"
 
 namespace tr {
 
@@ -311,9 +312,8 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
   put32(out, centralStart);
   put16(out, 0);
 
-  std::ofstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("cannot write xlsx: " + path);
-  f.write(out.data(), (std::streamsize)out.size());
+  if (!writeFileBytes(path, out.data(), out.size()))
+    throw std::runtime_error("cannot write xlsx: " + path);
 }
 
 }  // namespace tr

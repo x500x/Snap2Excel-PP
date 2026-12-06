@@ -18,14 +18,16 @@
   </compatibility>
 
   <!--
-    Opt this process into the UTF-8 active code page. Without it, the Windows "ANSI"
-    (narrow, char*) file APIs — used by std::ifstream/std::ofstream, OpenCV's imread and
-    Paddle Inference's Config::SetModel — decode paths with the system code page (e.g.
-    CP936 on Chinese Windows), not UTF-8. Our internal paths are UTF-8 (see wideToUtf8),
-    so on a non-ASCII path such as "D:\...\图片识别为表格...\models\..." the narrow APIs
-    resolved a wrong, non-existent path and loading failed with "未找到模型文件". This
-    setting makes those APIs interpret paths as UTF-8, fixing model loading, image loading
-    and XLSX export for non-ASCII paths in one place.
+    Opt this process into the UTF-8 active code page. Without it, narrow (char*) APIs
+    decode paths with the system code page (e.g. CP936 on Chinese Windows), so a non-ASCII
+    path such as "E:\表\...\models\..." resolved to a non-existent file.
+
+    This is no longer the only line of defence: src/win_path.h now does all file I/O
+    through the wide API, and Paddle/OpenCV get paths encoded with CP_ACP (see
+    toActiveCodePage), so non-ASCII paths work even when this setting is ignored. It is
+    still kept because it also fixes narrow APIs reached inside third-party code, and
+    because it makes GetACP() UTF-8 so toActiveCodePage is a no-op. <activeCodePage> is
+    honoured from Windows 10 1803 onwards.
   -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>

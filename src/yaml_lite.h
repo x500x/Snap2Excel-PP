@@ -2,13 +2,13 @@
 // Minimal subset of the YAML dialect used by PaddleX `inference.yml` files:
 //   nested block mappings, block sequences, plain / single-quoted / double-quoted scalars.
 // Only what the model configs actually contain is supported; anything else throws.
-#include <fstream>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "win_path.h"
 
 namespace tr {
 
@@ -253,11 +253,8 @@ inline YamlPtr parseBlock(const std::vector<std::string>& lines, size_t& i, int 
 }  // namespace yaml_detail
 
 inline YamlPtr loadYaml(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("cannot open yaml: " + path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  std::string content = ss.str();
+  std::string content;
+  if (!readFileBytes(path, content)) throw std::runtime_error("cannot open yaml: " + path);
   if (content.size() >= 3 && (unsigned char)content[0] == 0xEF &&
       (unsigned char)content[1] == 0xBB && (unsigned char)content[2] == 0xBF)
     content = content.substr(3);

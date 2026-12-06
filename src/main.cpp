@@ -16,6 +16,7 @@
 #include <string>
 
 #include "recognizer.h"
+#include "win_path.h"
 #include "xlsx.h"
 
 namespace {
@@ -31,10 +32,10 @@ Args parseArgs(int argc, char** argv) {
   Args a;
   for (int i = 1; i < argc; ++i) {
     std::string s = argv[i];
-    if (s == "--out" && i + 1 < argc) a.out = argv[++i];
-    else if (s == "--models" && i + 1 < argc) a.models = argv[++i];
+    if (s == "--out" && i + 1 < argc) a.out = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--models" && i + 1 < argc) a.models = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--cloud" && i + 1 < argc) a.cloud = argv[++i];
-    else if (!s.empty() && s[0] != '-') a.image = s;
+    else if (!s.empty() && s[0] != '-') a.image = tr::fromActiveCodePage(argv[i]);
   }
   return a;
 }

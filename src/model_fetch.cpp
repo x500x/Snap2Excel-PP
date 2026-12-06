@@ -27,26 +27,13 @@
 #include "microtar/microtar.h"
 
 #include "nlohmann/json.hpp"
+#include "win_path.h"
 #include "../resources/resource.h"
 
 namespace tr {
 namespace {
 
-std::wstring widen(const std::string& s) {
-  if (s.empty()) return L"";
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-  std::wstring w(n, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-  return w;
-}
-
-std::string narrow(const std::wstring& w) {
-  if (w.empty()) return "";
-  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-  std::string s(n, '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
-  return s;
-}
+std::wstring widen(const std::string& s) { return widenUtf8(s); }
 
 // nlohmann::json rejects a leading UTF-8 BOM; tolerate files saved with one.
 std::string withoutBom(std::string s) {
@@ -414,11 +401,20 @@ bool extractTarArchive(const std::wstring& archive, const std::wstring& dest,
 }
 
 // Extract a deflated zip (the release package) into dest.
+//
+// miniz's file APIs take narrow paths and open them with the process code page, so the
+// archive is read into memory and each entry is extracted to memory and written through
+// CreateFileW instead. The package is ~80 MB, which is fine to hold briefly.
 bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
                        std::wstring& error) {
+  std::string archiveBytes;
+  if (!readFileBytes(archive, archiveBytes)) {  // up to 1 GB; the package is ~80 MB
+    error = L"无法打开更新包";
+    return false;
+  }
+
   mz_zip_archive zip{};
-  const std::string archive8 = narrow(archive);
-  if (!mz_zip_reader_init_file(&zip, archive8.c_str(), 0)) {
+  if (!mz_zip_reader_init_mem(&zip, archiveBytes.data(), archiveBytes.size(), 0)) {
     error = L"无法打开更新包";
     return false;
   }
@@ -438,8 +434,10 @@ bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
       continue;
     }
     createParents(full);
-    const std::string full8 = narrow(full);
-    if (!mz_zip_reader_extract_to_file(&zip, i, full8.c_str(), 0)) {
+    std::string data((size_t)st.m_uncomp_size, '\0');
+    if ((st.m_uncomp_size > 0 &&
+         !mz_zip_reader_extract_to_mem(&zip, i, data.data(), data.size(), 0)) ||
+        !writeFileBytes(full, data.data(), data.size())) {
       error = L"解包更新文件失败（磁盘/权限？）";
       ok = false;
       break;
@@ -485,21 +483,7 @@ std::string readResourceText(int id) {
   return data ? std::string(data, size) : std::string();
 }
 
-bool readFileText(const std::wstring& path, std::string& out) {
-  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return false;
-  LARGE_INTEGER sz{};
-  bool ok = GetFileSizeEx(f, &sz) && sz.QuadPart <= (LONGLONG)64 * 1024 * 1024;
-  if (ok) {
-    out.resize((size_t)sz.QuadPart);
-    DWORD read = 0;
-    ok = out.empty() || (ReadFile(f, out.data(), (DWORD)out.size(), &read, nullptr) &&
-                         read == out.size());
-  }
-  CloseHandle(f);
-  return ok;
-}
+bool readFileText(const std::wstring& path, std::string& out) { return readFileBytes(path, out); }
 
 // Write via a sibling temp file then replace, so a partial write never corrupts the target.
 bool writeFileAtomic(const std::wstring& dest, const std::string& bytes) {

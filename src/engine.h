@@ -1,6 +1,5 @@
 #pragma once
 // Thin RAII wrapper around Paddle Inference (PIR / inference.json + inference.pdiparams).
-#include <fstream>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -8,6 +7,7 @@
 #include <vector>
 
 #include "paddle_inference_api.h"
+#include "win_path.h"
 
 namespace tr {
 
@@ -28,17 +28,31 @@ class Engine {
  public:
   Engine(const std::string& modelDir, int threads = 10) {
     // Paddle reports a missing model as a raw JSON parse error, so fail with a
-    // message that says which directory is missing.
-    std::ifstream json(modelDir + "/inference.json", std::ios::binary);
-    std::ifstream params(modelDir + "/inference.pdiparams", std::ios::binary);
-    if (!json || json.peek() == std::char_traits<char>::eof() || !params) {
+    // message that says which directory is missing. Existence is checked through the
+    // wide API so a non-ASCII directory such as "E:\表\..." is not mistaken for a
+    // missing one.
+    const std::wstring dir = widenUtf8(modelDir);
+    const std::wstring jsonPath = dir + L"\\inference.json";
+    const std::wstring paramsPath = dir + L"\\inference.pdiparams";
+    if (GetFileAttributesW(jsonPath.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(paramsPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
       throw std::runtime_error(
           "未找到模型文件：" + modelDir +
           "（请先运行 tools/fetch_models.py 下载模型，或在模型下拉框中选择已下载的模型）");
     }
 
+    // Paddle opens these paths with the *process* code page, so they are converted to
+    // CP_ACP rather than passed as UTF-8. With the app manifest active ACP is 65001
+    // (UTF-8) and this is a no-op; on a system that ignores <activeCodePage> it is CP936
+    // and the path still resolves.
+    //
+    // SetProgFile/SetParamsFile are used instead of the two-argument SetModel: that
+    // overload probes the path itself and crashes (fastfail, not catchable) when the
+    // path is non-ASCII in the ANSI code page. SetModelBuffer would avoid paths entirely
+    // but segfaults in this Paddle build for PIR models.
     paddle_infer::Config cfg;
-    cfg.SetModel(modelDir + "/inference.json", modelDir + "/inference.pdiparams");
+    cfg.SetProgFile(toActiveCodePage(jsonPath));
+    cfg.SetParamsFile(toActiveCodePage(paramsPath));
     cfg.DisableGpu();
     cfg.DisableONEDNN();
     cfg.SetCpuMathLibraryNumThreads(threads);
