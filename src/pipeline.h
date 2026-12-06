@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -174,25 +175,27 @@ inline std::vector<std::vector<cv::Point>> sortQuadBoxes(std::vector<std::vector
 
 class OcrPipeline {
  public:
-  OcrPipeline(const std::string& detDir, const std::string& recDir)
-      : detDir_(detDir), recDir_(recDir) {}
+  // `reuseModels` keeps det/rec loaded between run() calls (batch mode). When false the
+  // two are constructed one after the other and never alive at once: detection's
+  // activation tensors are the largest transient in the whole pipeline, so the
+  // recognizer's weights must not be resident while it runs.
+  OcrPipeline(const std::string& detDir, const std::string& recDir, bool reuseModels = false)
+      : detDir_(detDir), recDir_(recDir), reuseModels_(reuseModels) {}
 
   std::vector<OcrBox> run(const cv::Mat& bgr) {
-    // Detection and recognition models are constructed one after the other, never both
-    // alive at once: detection's activation tensors are the largest transient in the
-    // whole pipeline, so the recognizer's weights must not be resident while it runs.
     std::vector<std::vector<cv::Point>> polys;
     {
-      DetModel det(detDir_);
+      if (!det_) det_ = std::make_unique<DetModel>(detDir_);
       // Effective params from table_recognition_v2.yaml GeneralOCR TextDetection.
-      det.config().limitSideLen = 960;
-      det.config().limitType = "max";
-      det.config().maxSideLimit = 4000;
-      det.config().thresh = 0.3;
-      det.config().boxThresh = 0.4;
-      det.config().unclipRatio = 1.5;
+      det_->config().limitSideLen = 960;
+      det_->config().limitType = "max";
+      det_->config().maxSideLimit = 4000;
+      det_->config().thresh = 0.3;
+      det_->config().boxThresh = 0.4;
+      det_->config().unclipRatio = 1.5;
       std::vector<double> scores;
-      polys = det.run(bgr, &scores);
+      polys = det_->run(bgr, &scores);
+      if (!reuseModels_) det_.reset();
     }
     polys = sortQuadBoxes(polys);
 
@@ -208,9 +211,10 @@ class OcrPipeline {
     std::stable_sort(order.begin(), order.end(),
                      [](const Item& a, const Item& b) { return a.ratio < b.ratio; });
 
-    RecModel rec(recDir_);
+    if (!rec_) rec_ = std::make_unique<RecModel>(recDir_);
     std::vector<RecModel::Result> results(polys.size());
-    for (const auto& it : order) results[it.idx] = rec.recognize(crops[it.idx]);
+    for (const auto& it : order) results[it.idx] = rec_->recognize(crops[it.idx]);
+    if (!reuseModels_) rec_.reset();
 
     std::vector<OcrBox> out;
     for (int i = 0; i < (int)polys.size(); ++i) {
@@ -234,6 +238,9 @@ class OcrPipeline {
  private:
   std::string detDir_;
   std::string recDir_;
+  bool reuseModels_ = false;
+  std::unique_ptr<DetModel> det_;
+  std::unique_ptr<RecModel> rec_;
 };
 
 // ---------------------------------------------------------------------------

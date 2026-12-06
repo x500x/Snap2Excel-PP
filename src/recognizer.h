@@ -52,7 +52,12 @@ class Recognizer {
   // cell-detection model after the table type (wired/wireless) is known, so only the
   // one actually needed is fetched. Return false and set `error` on failure.
   using ProvisionFn = std::function<bool(const std::string& modelDir, std::string& error)>;
-  explicit Recognizer(const ModelDirs& dirs, ProvisionFn provision = nullptr);
+  // `reuseModels` keeps each stage's predictor alive between run() calls, so a batch
+  // caller pays the model-load time once instead of per image. All predictors then stay
+  // resident (only one cell detector at a time), which raises steady-state memory; the
+  // single-shot GUI leaves it false.
+  explicit Recognizer(const ModelDirs& dirs, ProvisionFn provision = nullptr,
+                      bool reuseModels = false);
 
   // Runs the full pipeline on one image. `cancel` may be null. Throws Cancelled or
   // std::runtime_error. Returns cell text as a rectangular grid.

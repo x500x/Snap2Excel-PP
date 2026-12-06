@@ -109,6 +109,24 @@ build\Snap2Excel-PP.exe --models models --image table.png --run 1 --export resul
 build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
 
+**批量识别**：一次传入多张图片（或用 `--list` 指定路径清单），模型只加载一次，省去每张图片 1.4–2.2 s 的初始化时间：
+
+```bat
+rem 输出到 out\ 目录，文件名为 <图片名>.xlsx
+build\Snap2Excel-PP-cli.exe a.png b.png c.png --models models --out-dir out
+
+rem 路径清单：每行一张图片，支持 UTF-8 或 ANSI 编码
+build\Snap2Excel-PP-cli.exe --models models --list images.txt --out-dir out
+
+rem 不指定 --out-dir 时，每张图片的 xlsx 写在图片同目录下
+build\Snap2Excel-PP-cli.exe a.png b.png --models models
+```
+
+- `--out` 只能用于单张图片；批量请用 `--out-dir`（目录不存在时会自动创建）。
+- 不同目录下的同名图片不会互相覆盖，后者会写成 `<图片名>-2.xlsx`。
+- 单张失败不会中断整批：错误打印到 stderr，其余图片继续识别，结束时汇总成功/失败数量，有失败时退出码为 `1`。
+- 批量模式会让所有模型常驻内存（单元格检测模型同一时刻只保留一个），峰值内存比单张模式高；单张识别仍沿用逐阶段加载/释放的低内存策略。
+
 ### 4. 卸载
 
 发布包内附带 `uninstall.bat`，将其与程序放在同一目录下双击运行即可卸载。它会：
@@ -249,7 +267,7 @@ Snap2Excel-PP/
 │   ├── recognizer.h/.cpp  # 可复用的端到端识别流水线（CLI 与 GUI 共用）
 │   ├── cloud_ocr.h/.cpp   # 可选云端 OCR（PaddleOCR AI Studio 异步任务 API）
 │   ├── xlsx.h             # 无依赖 XLSX 写出器（inline string + stored ZIP）
-│   ├── main.cpp           # CLI 入口
+│   ├── main.cpp           # CLI 入口（单张 / 批量）
 │   └── gui.cpp            # Win32 + Direct2D 图形界面
 ├── resources/
 │   ├── models.json        # 模型清单（URL 模板、size、sha256、默认配置）

@@ -1,7 +1,12 @@
 // Table recognition CLI: image -> xlsx, matching paddlex 3.8.0 TableRecognitionPipelineV2.
 //
 // Usage:
-//   table_rec <image> [--out out.xlsx] [--models <dir>] [--cloud PP-OCRv6|PP-OCRv5]
+//   Snap2Excel-PP-cli <image>... --models <dir> [--out out.xlsx | --out-dir <dir>]
+//                       [--list <file>] [--cloud PP-OCRv6|PP-OCRv5]
+//
+// One image writes --out (default out.xlsx). Several images run in one process and load
+// each model once: --out-dir names the folder for <image-stem>.xlsx, otherwise every
+// workbook is written next to its image. --list appends image paths, one per line.
 //
 // --cloud replaces local det+rec with the PaddleOCR AI Studio API; PADDLEOCR_TOKEN
 // must be set. Table structure / classification / cell detection stay local.
@@ -13,7 +18,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "recognizer.h"
 #include "win_path.h"
@@ -22,10 +29,12 @@
 namespace {
 
 struct Args {
-  std::string image;
-  std::string out;
+  std::vector<std::string> images;
+  std::string out;      // single-image output file
+  std::string outDir;   // folder for <stem>.xlsx
+  std::string list;     // file with one image path per line
   std::string models;
-  std::string cloud;  // PP-OCRv6 / PP-OCRv5; empty = local det+rec
+  std::string cloud;    // PP-OCRv6 / PP-OCRv5; empty = local det+rec
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -33,9 +42,11 @@ Args parseArgs(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string s = argv[i];
     if (s == "--out" && i + 1 < argc) a.out = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--out-dir" && i + 1 < argc) a.outDir = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--list" && i + 1 < argc) a.list = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--models" && i + 1 < argc) a.models = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--cloud" && i + 1 < argc) a.cloud = argv[++i];
-    else if (!s.empty() && s[0] != '-') a.image = tr::fromActiveCodePage(argv[i]);
+    else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
 }
@@ -47,17 +58,92 @@ std::string joinPath(const std::string& a, const std::string& b) {
   return a + "/" + b;
 }
 
+std::string pathDir(const std::string& p) {
+  const size_t slash = p.find_last_of("/\\");
+  return slash == std::string::npos ? "" : p.substr(0, slash);
+}
+
+std::string pathStem(const std::string& p) {
+  const size_t slash = p.find_last_of("/\\");
+  const std::string base = slash == std::string::npos ? p : p.substr(slash + 1);
+  const size_t dot = base.find_last_of('.');
+  return (dot == std::string::npos || dot == 0) ? base : base.substr(0, dot);
+}
+
+bool ensureDir(const std::string& dir) {
+  if (dir.empty()) return true;
+  const std::wstring w = tr::widenUtf8(dir);
+  if (CreateDirectoryW(w.c_str(), nullptr)) return true;
+  if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+  const DWORD attr = GetFileAttributesW(w.c_str());
+  return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+// A list file may be UTF-8 (what this program writes) or ANSI (an older editor's
+// default); decode whichever the bytes are valid as.
+std::string decodeListLine(const std::string& raw) {
+  const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(),
+                                    nullptr, 0);
+  if (n <= 0) return tr::fromActiveCodePage(raw.c_str());
+  std::wstring w((size_t)n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), w.data(), n);
+  return tr::narrowUtf8(w);
+}
+
+bool readList(const std::string& path, std::vector<std::string>* images, std::string* error) {
+  std::string bytes;
+  std::wstring why;
+  if (!tr::readFileBytes(path, bytes, &why)) {
+    *error = "无法读取列表文件：" + path + "（" +
+             tr::narrowUtf8(why.empty() ? L"未知原因" : why) + "）";
+    return false;
+  }
+  if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
+      static_cast<unsigned char>(bytes[1]) == 0xBB &&
+      static_cast<unsigned char>(bytes[2]) == 0xBF)
+    bytes.erase(0, 3);
+  size_t start = 0;
+  while (start <= bytes.size()) {
+    size_t end = bytes.find('\n', start);
+    if (end == std::string::npos) end = bytes.size();
+    std::string line = bytes.substr(start, end - start);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty()) images->push_back(decodeListLine(line));
+    if (end == bytes.size()) break;
+    start = end + 1;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   Args args = parseArgs(argc, argv);
-  if (args.image.empty() || args.models.empty()) {
+  if (!args.list.empty()) {
+    std::string error;
+    if (!readList(args.list, &args.images, &error)) {
+      std::fprintf(stderr, "%s\n", error.c_str());
+      return 2;
+    }
+  }
+  if (args.images.empty() || args.models.empty()) {
     std::fprintf(stderr,
-                 "usage: table_rec <image> --models <dir> [--out out.xlsx] "
+                 "usage: Snap2Excel-PP-cli <image>... --models <dir> "
+                 "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
                  "[--cloud PP-OCRv6|PP-OCRv5]\n");
     return 2;
   }
-  std::string out = args.out.empty() ? "out.xlsx" : args.out;
+  const bool multi = args.images.size() > 1;
+  if (multi && !args.out.empty()) {
+    std::fprintf(stderr,
+                 "识别 %zu 张图片时请用 --out-dir 指定输出目录（--out 仅用于单张图片）\n",
+                 args.images.size());
+    return 2;
+  }
+  if (!ensureDir(args.outDir)) {
+    std::fprintf(stderr, "无法创建输出目录：%s\n", args.outDir.c_str());
+    return 2;
+  }
 
   tr::ModelDirs dirs;
   dirs.structure = joinPath(args.models, "SLANet_plus");
@@ -78,31 +164,67 @@ int main(int argc, char** argv) {
     dirs.cloudModel = args.cloud;
   }
 
-  auto t0 = std::chrono::steady_clock::now();
-  // Without this the runtime_error thrown by the pipeline (unreadable image, missing
-  // model, …) escapes main and terminates the process with 0xC0000409, printing nothing.
+  // Batch mode keeps every stage's predictor loaded so the model-load time is paid once
+  // for the whole run. A single image keeps the low-memory per-stage behavior.
+  tr::Recognizer recognizer(dirs, nullptr, multi);
   int rc = 0;
-  tr::TableResult result;
-  try {
-    tr::Recognizer recognizer(dirs);
+  size_t ok = 0, failed = 0;
+  std::set<std::string> usedOut;
+  const auto batchStart = std::chrono::steady_clock::now();
 
-    result = recognizer.run(args.image, nullptr, nullptr);
-    auto tEnd = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < args.images.size(); ++i) {
+    const std::string& image = args.images[i];
+    std::string outPath;
+    if (multi) {
+      const std::string dir = args.outDir.empty() ? pathDir(image) : args.outDir;
+      const std::string stem = pathStem(image);
+      outPath = joinPath(dir, stem + ".xlsx");
+      // Two images from different folders can share a stem; never overwrite a result.
+      for (int k = 2; usedOut.count(outPath); ++k)
+        outPath = joinPath(dir, stem + "-" + std::to_string(k) + ".xlsx");
+      usedOut.insert(outPath);
+      std::printf("[%zu/%zu] %s -> %s\n", i + 1, args.images.size(), image.c_str(),
+                  outPath.c_str());
+    } else if (!args.out.empty()) {
+      outPath = args.out;
+    } else if (!args.outDir.empty()) {
+      outPath = joinPath(args.outDir, pathStem(image) + ".xlsx");
+    } else {
+      outPath = "out.xlsx";
+    }
 
-    tr::SheetLayout layout = tr::SheetLayout::fromPixels(result.colPx, result.rowPx);
-    tr::writeXlsx(out, result.grid, "Sheet1", &result.spans, &layout);
+    const auto t0 = std::chrono::steady_clock::now();
+    // Without the catch the runtime_error thrown by the pipeline (unreadable image,
+    // missing model, …) escapes main and terminates the process with 0xC0000409,
+    // printing nothing. In batch mode one bad image must not stop the rest.
+    try {
+      tr::TableResult result = recognizer.run(image, nullptr, nullptr);
+      const auto tEnd = std::chrono::steady_clock::now();
 
-    auto ms = [](auto a, auto b) {
-      return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
-    };
-    // Models load lazily inside run(), so there is no separate init phase to report.
-    std::printf("total %lld ms\n", (long long)ms(t0, tEnd));
-    std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(), result.grid.size(),
-                result.grid.empty() ? 0 : result.grid[0].size());
-    if (result.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "%s\n", e.what());
-    rc = 1;
+      tr::SheetLayout layout = tr::SheetLayout::fromPixels(result.colPx, result.rowPx);
+      tr::writeXlsx(outPath, result.grid, "Sheet1", &result.spans, &layout);
+
+      const auto ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - t0).count();
+      std::printf("total %lld ms\n", (long long)ms);
+      std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(),
+                  result.grid.size(), result.grid.empty() ? 0 : result.grid[0].size());
+      if (result.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
+      ++ok;
+    } catch (const std::exception& e) {
+      if (multi) std::fprintf(stderr, "  失败：%s\n", e.what());
+      else std::fprintf(stderr, "%s\n", e.what());
+      rc = 1;
+      ++failed;
+    }
+  }
+
+  if (multi) {
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - batchStart)
+            .count();
+    std::printf("完成：成功 %zu，失败 %zu，共 %lld ms\n", ok, failed, (long long)ms);
   }
   return rc;
 }

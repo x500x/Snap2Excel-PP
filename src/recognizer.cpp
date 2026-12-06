@@ -18,12 +18,22 @@ namespace tr {
 struct Recognizer::Impl {
   ModelDirs dirs;
   ProvisionFn provision;
+  bool reuseModels = false;
+  // Populated only when reuseModels is set; run() is const, so these are mutable.
+  // At most one cell detector is kept: a batch that mixes wired and wireless tables
+  // reloads it when the table type changes rather than holding both 123 MB models.
+  mutable std::unique_ptr<OcrPipeline> ocr;
+  mutable std::unique_ptr<ClsModel> cls;
+  mutable std::unique_ptr<StructModel> structure;
+  mutable std::unique_ptr<CellDetModel> cell;
+  mutable std::string cellDir;
 };
 
-Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision)
+Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseModels)
     : impl_(std::make_shared<Impl>()) {
   impl_->dirs = dirs;
   impl_->provision = std::move(provision);
+  impl_->reuseModels = reuseModels;
 }
 
 namespace {
@@ -174,24 +184,25 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
     CloudOcr cloudOcr(impl_->dirs.cloudToken, impl_->dirs.cloudModel);
     ocrBoxes = cloudOcr.run(bgr, progress, cancel);
   } else {
-    OcrPipeline ocr(impl_->dirs.det, impl_->dirs.rec);
-    ocrBoxes = ocr.run(bgr);
+    if (!impl_->ocr)
+      impl_->ocr = std::make_unique<OcrPipeline>(impl_->dirs.det, impl_->dirs.rec,
+                                                 impl_->reuseModels);
+    ocrBoxes = impl_->ocr->run(bgr);
+    if (!impl_->reuseModels) impl_->ocr.reset();
   }
   checkCancel(cancel);
 
   report(55, L"表格分类");
-  {
-    ClsModel cls(impl_->dirs.tableCls);
-    result.tableCls = cls.classify(bgr);
-  }
+  if (!impl_->cls) impl_->cls = std::make_unique<ClsModel>(impl_->dirs.tableCls);
+  result.tableCls = impl_->cls->classify(bgr);
+  if (!impl_->reuseModels) impl_->cls.reset();
   checkCancel(cancel);
 
   report(65, L"表格结构识别");
-  StructResult structure;
-  {
-    StructModel structureModel(impl_->dirs.structure);
-    structure = structureModel.run(bgr);
-  }
+  if (!impl_->structure)
+    impl_->structure = std::make_unique<StructModel>(impl_->dirs.structure);
+  StructResult structure = impl_->structure->run(bgr);
+  if (!impl_->reuseModels) impl_->structure.reset();
   checkCancel(cancel);
 
   report(80, L"单元格检测");
@@ -205,8 +216,15 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
       throw std::runtime_error(error.empty() ? "单元格检测模型不可用" : error);
   }
   const int imgW = bgr.cols, imgH = bgr.rows;
-  CellDetModel cellModel(cellDir);
-  std::vector<Box> rawCells = cellModel.detect(bgr, 0.3);
+  if (!impl_->cell || impl_->cellDir != cellDir) {
+    impl_->cell = std::make_unique<CellDetModel>(cellDir);
+    impl_->cellDir = cellDir;
+  }
+  std::vector<Box> rawCells = impl_->cell->detect(bgr, 0.3);
+  if (!impl_->reuseModels) {
+    impl_->cell.reset();
+    impl_->cellDir.clear();
+  }
   checkCancel(cancel);
   // Nothing below needs the pixels; release the full-size image before the O(N^2)
   // post-processing so it does not sit in memory alongside the result buffers.
