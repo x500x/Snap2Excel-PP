@@ -11,6 +11,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PADDLE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/paddle")
 set(OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opencv5_install")
 
+# resources/app.rc embeds resources/app.manifest (UTF-8 active code page). Point the
+# resource compiler at the resources dir so it can find the manifest, and link the exes
+# with /MANIFEST:NO so that embedded manifest is the only one (the linker would otherwise
+# generate a second, conflicting manifest).
+if (MSVC)
+  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /I \"${CMAKE_CURRENT_SOURCE_DIR}/resources\"")
+endif()
+
 # Recognition core shared by the CLI and the GUI.
 add_library(table_rec_core STATIC
   src/recognizer.cpp
@@ -55,6 +63,11 @@ target_compile_options(table_rec_gui PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(table_rec_gui PRIVATE
   table_rec_core
   user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs crypt32)
+
+# Both exes embed resources/app.manifest via app.rc; suppress the linker's own manifest.
+if (MSVC)
+  set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "/MANIFEST:NO")
+endif()
 
 # Runtime DLLs from Paddle Inference must sit next to each exe. Copy once after both
 # targets are linked; per-target POST_BUILD copies race when Ninja builds in parallel.

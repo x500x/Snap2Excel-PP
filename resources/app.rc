@@ -38,3 +38,11 @@ IDR_MODELS_JSON RCDATA "models.json"
 // Embedded UI/model-choice config (overridden at runtime by a newer copy downloaded
 // from the GitHub latest release into the exe directory).
 IDR_CONFIG_JSON RCDATA "config.json"
+
+// Application manifest: opts the process into the UTF-8 active code page so narrow
+// (ANSI) path APIs resolve non-ASCII (e.g. Chinese) paths correctly. Embedding it here
+// means the exe must be linked with /MANIFEST:NO (see build.bat / build_gui.bat /
+// CMakeLists.txt) so the linker does not also generate its own manifest.
+#define CREATEPROCESS_MANIFEST_RESOURCE_ID 1
+#define RT_MANIFEST 24
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"

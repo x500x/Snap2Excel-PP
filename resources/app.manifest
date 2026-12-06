@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Snap2Excel-PP" version="1.0.0.0" processorArchitecture="amd64"/>
+
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11. Also the baseline required for <activeCodePage> below. -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+
+  <!--
+    Opt this process into the UTF-8 active code page. Without it, the Windows "ANSI"
+    (narrow, char*) file APIs — used by std::ifstream/std::ofstream, OpenCV's imread and
+    Paddle Inference's Config::SetModel — decode paths with the system code page (e.g.
+    CP936 on Chinese Windows), not UTF-8. Our internal paths are UTF-8 (see wideToUtf8),
+    so on a non-ASCII path such as "D:\...\图片识别为表格...\models\..." the narrow APIs
+    resolved a wrong, non-existent path and loading failed with "未找到模型文件". This
+    setting makes those APIs interpret paths as UTF-8, fixing model loading, image loading
+    and XLSX export for non-ASCII paths in one place.
+  -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
