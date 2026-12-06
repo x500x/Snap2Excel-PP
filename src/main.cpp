@@ -84,7 +84,8 @@ int main(int argc, char** argv) {
   tr::TableResult result = recognizer.run(args.image, nullptr, nullptr);
   auto tEnd = std::chrono::steady_clock::now();
 
-  tr::writeXlsx(out, result.grid, "Sheet1");
+  tr::SheetLayout layout = tr::SheetLayout::fromPixels(result.colPx, result.rowPx);
+  tr::writeXlsx(out, result.grid, "Sheet1", &result.spans, &layout);
 
   auto ms = [](auto a, auto b) { return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count(); };
   std::printf("init %lld ms | total %lld ms\n", (long long)ms(t0, tInit), (long long)ms(t0, tEnd));

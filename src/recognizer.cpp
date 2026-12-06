@@ -35,9 +35,106 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision)
 }
 
 namespace {
-
 void checkCancel(const std::atomic<bool>* cancel) {
   if (cancel && cancel->load()) throw Cancelled();
+}
+
+// Measures column widths / row heights in pixels from the structure model's cell boxes.
+// Walks the token stream directly rather than pred_html: every `<td` token consumes
+// exactly one bbox entry, whereas pred_html drops cells that matched no OCR text and
+// would shift the alignment. A colspan=5 header is one wide box, so its edges still pin
+// down both boundaries it spans; every observed edge is averaged per grid boundary,
+// which keeps the sheet's proportions close to the source image without letting one
+// noisy box shift everything to its right.
+void deriveGeometry(const std::vector<std::string>& structure,
+                    const std::vector<std::array<int, 8>>& bbox,
+                    std::vector<double>* colPx, std::vector<double>* rowPx) {
+  struct Placed { int row, col, rowspan, colspan; const std::array<int, 8>* q; };
+  std::vector<Placed> cells;
+  std::vector<std::vector<bool>> occupied;
+  int row = 0, col = 0, rows = 0, cols = 0;
+  size_t bi = 0;
+  int rowspan = 1, colspan = 1;
+  bool inAttrs = false;
+
+  auto place = [&]() {
+    if (bi >= bbox.size()) return;
+    while (occupied.size() > (size_t)row && col < (int)occupied[row].size() &&
+           occupied[row][col])
+      ++col;
+    cells.push_back({row, col, rowspan, colspan, &bbox[bi++]});
+    while ((int)occupied.size() < row + rowspan) occupied.emplace_back();
+    for (auto& r : occupied)
+      if ((int)r.size() < col + colspan) r.resize(col + colspan, false);
+    for (int r = row; r < row + rowspan; ++r)
+      for (int c = col; c < col + colspan; ++c) occupied[r][c] = true;
+    cols = std::max(cols, col + colspan);
+    col += colspan;
+    rowspan = colspan = 1;
+  };
+
+  for (const auto& t : structure) {
+    if (t == "<tr>") {
+      col = 0;
+      inAttrs = false;
+    } else if (t == "</tr>") {
+      rows = ++row;
+    } else if (t == "<td>" || t == "<td></td>") {
+      rowspan = colspan = 1;
+      place();
+    } else if (t == "<td") {
+      rowspan = colspan = 1;
+      inAttrs = true;
+    } else if (inAttrs) {
+      size_t cs = t.find("colspan=\"");
+      size_t rs = t.find("rowspan=\"");
+      if (cs != std::string::npos) colspan = std::atoi(t.c_str() + cs + 9);
+      if (rs != std::string::npos) rowspan = std::atoi(t.c_str() + rs + 9);
+      if (t == ">") {
+        inAttrs = false;
+        place();
+      }
+    }
+  }
+  if (cells.empty() || rows <= 0 || cols <= 0) return;
+
+  std::vector<double> xSum(cols + 1, 0.0), xCnt(cols + 1, 0.0);
+  std::vector<double> ySum(rows + 1, 0.0), yCnt(rows + 1, 0.0);
+  for (const auto& c : cells) {
+    const auto& q = *c.q;
+    double x1 = std::min({q[0], q[2], q[4], q[6]});
+    double x2 = std::max({q[0], q[2], q[4], q[6]});
+    double y1 = std::min({q[1], q[3], q[5], q[7]});
+    double y2 = std::max({q[1], q[3], q[5], q[7]});
+    int c2 = std::min(c.col + c.colspan, cols);
+    int r2 = std::min(c.row + c.rowspan, rows);
+    if (c.col < cols) { xSum[c.col] += x1; xCnt[c.col] += 1; }
+    if (c2 > 0) { xSum[c2] += x2; xCnt[c2] += 1; }
+    if (c.row < rows) { ySum[c.row] += y1; yCnt[c.row] += 1; }
+    if (r2 > 0) { ySum[r2] += y2; yCnt[r2] += 1; }
+  }
+  auto resolve = [](int count, const std::vector<double>& sum, const std::vector<double>& cnt) {
+    std::vector<double> b(count + 1, 0.0);
+    for (int i = 0; i <= count; ++i) b[i] = cnt[i] > 0 ? sum[i] / cnt[i] : 0.0;
+    // Boundaries no cell touched interpolate between their neighbours.
+    for (int i = 0; i <= count; ++i) {
+      if (cnt[i] > 0) continue;
+      int lo = i - 1, hi = i + 1;
+      while (lo >= 0 && cnt[lo] == 0) --lo;
+      while (hi <= count && cnt[hi] == 0) ++hi;
+      if (lo >= 0 && hi <= count) b[i] = b[lo] + (b[hi] - b[lo]) * (i - lo) / (hi - lo);
+      else if (lo >= 0) b[i] = b[lo];
+      else if (hi <= count) b[i] = b[hi];
+    }
+    for (int i = 1; i <= count; ++i) b[i] = std::max(b[i], b[i - 1]);
+    return b;
+  };
+  std::vector<double> bx = resolve(cols, xSum, xCnt);
+  std::vector<double> by = resolve(rows, ySum, yCnt);
+  colPx->clear();
+  rowPx->clear();
+  for (int c = 0; c < cols; ++c) colPx->push_back(std::max(8.0, bx[c + 1] - bx[c]));
+  for (int r = 0; r < rows; ++r) rowPx->push_back(std::max(8.0, by[r + 1] - by[r]));
 }
 
 }  // namespace
@@ -148,14 +245,37 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
 
   result.html = predHtml;
 
-  // Drop the leading/trailing empty rows SLANet_plus predicts.
+  // Measure the geometry from the structure model's own token stream, before the
+  // empty-row cleanup below renumbers rows.
+  deriveGeometry(structure.structure, structure.bbox, &result.colPx, &result.rowPx);
+
+  // Drop the leading/trailing empty rows SLANet_plus predicts. Each is a whole <tr>, so
+  // every later row shifts up; the same indices trim the measured row heights.
   const std::string emptyRow = "<tr><td colspan=\"7\"></td></tr>";
-  while (predHtml.find(emptyRow) != std::string::npos) {
-    size_t p = predHtml.find(emptyRow);
+  std::vector<int> droppedRows;
+  for (size_t p = predHtml.find(emptyRow); p != std::string::npos;) {
+    int row = 0;
+    for (size_t q = predHtml.find("<tr"); q != std::string::npos && q < p;
+         q = predHtml.find("<tr", q + 1))
+      ++row;
+    droppedRows.push_back(row);
     predHtml.erase(p, emptyRow.size());
+    p = predHtml.find(emptyRow, p);
   }
 
-  result.grid = htmlToGrid(predHtml);
+  result.grid = htmlToGrid(predHtml, &result.spans);
+  for (auto it = droppedRows.rbegin(); it != droppedRows.rend(); ++it)
+    if (*it >= 0 && *it < (int)result.rowPx.size())
+      result.rowPx.erase(result.rowPx.begin() + *it);
+
+  // pred_html drops a <td> whose cell matched no OCR text, so in rare cases the grid is
+  // narrower than the token stream. The measured widths would then be off by one column;
+  // fall back to text-derived sizing rather than misalign the sheet.
+  int gridCols = result.grid.empty() ? 0 : (int)result.grid[0].size();
+  if ((int)result.colPx.size() != gridCols || (int)result.rowPx.size() != (int)result.grid.size()) {
+    result.colPx.clear();
+    result.rowPx.clear();
+  }
   report(100, L"完成");
   return result;
 }
@@ -163,7 +283,8 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
 // ---------------------------------------------------------------------------
 // HTML -> grid
 // ---------------------------------------------------------------------------
-std::vector<std::vector<std::string>> htmlToGrid(const std::string& html) {
+std::vector<std::vector<std::string>> htmlToGrid(const std::string& html,
+                                                 std::vector<std::vector<CellSpan>>* spans) {
   struct Cell {
     std::string text;
     int colspan = 1;
@@ -209,16 +330,30 @@ std::vector<std::vector<std::string>> htmlToGrid(const std::string& html) {
   }
   std::vector<std::vector<std::string>> grid(rows.size(), std::vector<std::string>(maxWidth, ""));
   std::vector<std::vector<bool>> occupied(rows.size(), std::vector<bool>(maxWidth, false));
+  if (spans) spans->assign(rows.size(), std::vector<CellSpan>(maxWidth));
 
   for (size_t r = 0; r < rows.size(); ++r) {
     int col = 0;
     for (const auto& c : rows[r]) {
       while (col < maxWidth && occupied[r][col]) ++col;
       if (col >= maxWidth) break;
-      for (int dr = 0; dr < c.rowspan && r + dr < rows.size(); ++dr)
-        for (int dc = 0; dc < c.colspan && col + dc < maxWidth; ++dc)
-          occupied[r + dr][col + dc] = true;
+      int rowEnd = std::min<int>((int)r + c.rowspan, (int)rows.size());
+      int colEnd = std::min(col + c.colspan, maxWidth);
+      for (int rr = (int)r; rr < rowEnd; ++rr)
+        for (int cc = col; cc < colEnd; ++cc) occupied[rr][cc] = true;
       grid[r][col] = c.text;
+      if (spans) {
+        CellSpan& anchor = (*spans)[r][col];
+        anchor.rowspan = rowEnd - (int)r;
+        anchor.colspan = colEnd - col;
+        for (int rr = (int)r; rr < rowEnd; ++rr) {
+          for (int cc = col; cc < colEnd; ++cc) {
+            if (rr == (int)r && cc == col) continue;
+            (*spans)[rr][cc].anchorRow = (int)r;
+            (*spans)[rr][cc].anchorCol = col;
+          }
+        }
+      }
       col += c.colspan;
     }
   }

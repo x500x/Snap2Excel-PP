@@ -745,6 +745,8 @@ struct AppState {
 
   // Result DataGrid
   std::vector<std::vector<std::string>> grid;
+  std::vector<std::vector<tr::CellSpan>> spans;  // merged ranges; empty when none
+  tr::SheetLayout sheetLayout;                   // column/row sizes matching the image
   std::vector<float> colWidths;
   float scrollY = 0.0f;
   float scrollX = 0.0f;
@@ -2013,6 +2015,12 @@ void recomputeColumnWidths() {
       g->colWidths[c] = std::max(g->colWidths[c], std::clamp(est, 84.0f, 320.0f));
     }
   }
+
+  // When the structure model gave us cell geometry, keep the image's proportions so the
+  // preview and the exported sheet line up with the screenshot.
+  if (g->sheetLayout.colWidth.empty()) return;
+  for (size_t c = 0; c < g->colWidths.size() && c < g->sheetLayout.colWidth.size(); ++c)
+    g->colWidths[c] = (float)g->sheetLayout.colWidth[c] * 7.0f;
 }
 
 void copyTextToClipboard(const std::wstring& text, const std::string& html = {}) {
@@ -2050,6 +2058,10 @@ void copyTableAsTsv() {
     }
     return e;
   };
+  auto spanAt = [&](size_t r, size_t c) {
+    if (r >= g->spans.size() || c >= g->spans[r].size()) return tr::CellSpan{};
+    return g->spans[r][c];
+  };
   for (size_t r = 0; r < g->grid.size(); ++r) {
     body += "<tr>";
     for (size_t c = 0; c < g->grid[r].size(); ++c) {
@@ -2057,12 +2069,18 @@ void copyTableAsTsv() {
       for (char& ch : cell) {
         if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
       }
+      // TSV has no merge concept, so every grid cell keeps its tab to preserve columns.
       if (c > 0) out += L'\t';
       out += utf8ToWide(cell);
+      tr::CellSpan span = spanAt(r, c);
+      if (span.anchorRow >= 0) continue;  // covered by a merge; the anchor emits it
+      std::string attrs;
+      if (span.colspan > 1) attrs += " colspan=\"" + std::to_string(span.colspan) + "\"";
+      if (span.rowspan > 1) attrs += " rowspan=\"" + std::to_string(span.rowspan) + "\"";
       // x:str makes WPS/Excel keep the exact OCR text. Otherwise WPS re-parses
       // numbers ("40.000" -> "40") and shows ###### for values with thousands
       // separators that do not fit its default column width.
-      body += "<td x:str>" + escapeHtml(cell) + "</td>";
+      body += "<td" + attrs + " x:str>" + escapeHtml(cell) + "</td>";
     }
     body += "</tr>";
     if (r + 1 < g->grid.size()) out += L"\r\n";
@@ -2226,8 +2244,13 @@ bool sendTableToWps() {
     ok = wpsPut(range.pdispVal, L"WrapText", _variant_t(false)) && ok;
   }
 
+  auto spanAt = [&](size_t r, size_t c) {
+    if (r >= g->spans.size() || c >= g->spans[r].size()) return tr::CellSpan{};
+    return g->spans[r][c];
+  };
   for (size_t r = 0; r < rows; ++r) {
     for (size_t c = 0; c < g->grid[r].size(); ++c) {
+      if (spanAt(r, c).anchorRow >= 0) continue;  // filled by the merge below
       _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
                                {_variant_t(row + (long)r),
                                 _variant_t(col + (long)c)});
@@ -2240,10 +2263,28 @@ bool sendTableToWps() {
     }
   }
 
+  // Merge after filling so WPS keeps the anchor's value.
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t c = 0; c < g->grid[r].size(); ++c) {
+      tr::CellSpan span = spanAt(r, c);
+      if (span.anchorRow >= 0 || (span.rowspan == 1 && span.colspan == 1)) continue;
+      long r2 = row + (long)r + span.rowspan - 1;
+      long c2 = col + (long)c + span.colspan - 1;
+      _variant_t s = wpsGet(sheet.pdispVal, L"Cells", {_variant_t(row + (long)r), _variant_t(col + (long)c)});
+      _variant_t e = wpsGet(sheet.pdispVal, L"Cells", {_variant_t(r2), _variant_t(c2)});
+      _variant_t merged = wpsGet(sheet.pdispVal, L"Range", {s, e});
+      if (merged.pdispVal) wpsCall(merged.pdispVal, L"Merge");
+    }
+  }
+
   for (size_t c = 0; c < cols; ++c) {
     int w = 0;
-    for (const auto& r : g->grid) {
-      if (c < r.size()) w = std::max(w, tr::xlsx_detail::displayWidth(r[c]));
+    if (c < g->sheetLayout.colWidth.size()) {
+      w = g->sheetLayout.colWidth[c];
+    } else {
+      for (const auto& r : g->grid) {
+        if (c < r.size()) w = std::max(w, tr::xlsx_detail::displayWidth(r[c]));
+      }
     }
     _variant_t column = wpsGet(sheet.pdispVal, L"Columns",
                                {_variant_t(col + (long)c)});
@@ -2253,6 +2294,13 @@ bool sendTableToWps() {
     }
     ok = wpsPut(column.pdispVal, L"ColumnWidth",
                 _variant_t((double)std::clamp(w + 2, 8, 60))) && ok;
+  }
+
+  for (size_t r = 0; r < g->sheetLayout.rowHeight.size() && r < rows; ++r) {
+    _variant_t rowObj = wpsGet(sheet.pdispVal, L"Rows", {_variant_t(row + (long)r)});
+    if (rowObj.pdispVal)
+      wpsPut(rowObj.pdispVal, L"RowHeight",
+             _variant_t((double)std::clamp(g->sheetLayout.rowHeight[r], 12, 240)));
   }
 
   long wpsHwnd = (long)wpsGet(app, L"Hwnd");
@@ -2314,6 +2362,8 @@ void loadImageFromPath(const std::wstring& path) {
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
   g->grid.clear();
+  g->spans.clear();
+  g->sheetLayout = tr::SheetLayout{};
   g->colWidths.clear();
   g->scrollX = g->scrollY = 0.0f;
   g->selRow = g->selCol = -1;
@@ -2484,7 +2534,7 @@ bool exportXlsxDialog() {
         std::wstring outPath = path;
         CoTaskMemFree(path);
         try {
-          tr::writeXlsx(wideToUtf8(outPath), g->grid, "Sheet1");
+          tr::writeXlsx(wideToUtf8(outPath), g->grid, "Sheet1", &g->spans, &g->sheetLayout);
           setInfoBar(InfoSeverity::Success, L"已导出到：" + fileNameFromPath(outPath));
           exported = true;
         } catch (const std::exception& e) {
@@ -3016,12 +3066,40 @@ void paintTableCard() {
   float viewW = std::max(1.0f, (body.right - body.left) - gutterW - sbSize);
   float viewH = std::max(1.0f, (body.bottom - body.top) - headerRowH - sbSize);
 
+  // Column x-offsets and row y-offsets, shared by the grid lines, the cell rectangles
+  // (which must grow across rowspan/colspan) and hit testing.
+  auto rowHAt = [&](int row) {
+    return (row < (int)g->sheetLayout.rowHeight.size() && g->sheetLayout.rowHeight[row] > 0)
+               ? std::max(24.0f, (float)g->sheetLayout.rowHeight[row] * 1.333f)
+               : rowH;
+  };
+  float dataH = 0.0f;
+  for (int r = 1; r < totalRows; ++r) dataH += rowHAt(r);
+
   g->maxScrollX = std::max(0.0f, totalDataW - viewW);
-  g->maxScrollY = std::max(0.0f, dataRows * rowH - viewH);
+  g->maxScrollY = std::max(0.0f, dataH - viewH);
   g->scrollX = std::clamp(g->scrollX, 0.0f, g->maxScrollX);
   g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
 
   float colScale = (totalDataW > 0.0f && totalDataW < viewW) ? (viewW / totalDataW) : 1.0f;
+
+  std::vector<float> colX(g->colWidths.size() + 1, 0.0f);
+  for (size_t c = 0; c < g->colWidths.size(); ++c)
+    colX[c + 1] = colX[c] + g->colWidths[c] * colScale;
+  std::vector<float> rowY(g->grid.size() + 1, 0.0f);
+  for (size_t r = 0; r < g->grid.size(); ++r) rowY[r + 1] = rowY[r] + rowHAt((int)r);
+
+  auto spanAt = [&](int r, int c) {
+    if (r < 0 || r >= (int)g->spans.size() || c < 0 || c >= (int)g->spans[r].size())
+      return tr::CellSpan{};
+    return g->spans[r][c];
+  };
+  auto cellRight = [&](int c, const tr::CellSpan& s) {
+    return colX[std::min<int>(c + s.colspan, (int)colX.size() - 1)];
+  };
+  auto cellBottom = [&](int r, const tr::CellSpan& s) {
+    return rowY[std::min<int>(r + s.rowspan, (int)rowY.size() - 1)];
+  };
 
   D2D1_RECT_F gridClip = D2D1::RectF(body.left, body.top, body.right - sbSize, body.bottom - sbSize);
   g->dc->PushAxisAlignedClip(gridClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -3030,52 +3108,77 @@ void paintTableCard() {
   D2D1_RECT_F dataClip = D2D1::RectF(body.left, body.top + headerRowH, gridClip.right, gridClip.bottom);
   g->dc->PushAxisAlignedClip(dataClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-  int firstVis = std::max(0, (int)(g->scrollY / rowH));
-  int lastVis = std::min(dataRows - 1, (int)((g->scrollY + viewH) / rowH) + 1);
+  int firstVis = 0;
+  while (firstVis < dataRows && rowY[firstVis + 1] - rowY[1] < g->scrollY) ++firstVis;
+  int lastVis = firstVis;
+  while (lastVis < dataRows && rowY[lastVis + 1] - rowY[1] < g->scrollY + viewH) ++lastVis;
+  // A single row taller than the viewport must still be drawn.
+  lastVis = std::max(lastVis, std::min(firstVis + 1, dataRows));
+  // Start one row early when the row above is a merged cell reaching into the viewport,
+  // otherwise its top part would be missing.
+  if (firstVis > 0 && firstVis < (int)g->spans.size()) {
+    for (int c = 0; c < (int)g->spans[firstVis].size(); ++c) {
+      if (g->spans[firstVis][c].anchorRow >= 0 && g->spans[firstVis][c].anchorRow < firstVis) {
+        firstVis = g->spans[firstVis][c].anchorRow;
+        break;
+      }
+    }
+  }
 
-  for (int dr = firstVis; dr <= lastVis; ++dr) {
+  for (int dr = firstVis; dr < lastVis; ++dr) {
     int row = dr + 1;
-    float y = body.top + headerRowH + dr * rowH - g->scrollY;
+    float y = body.top + headerRowH + (rowY[row] - rowY[1]) - g->scrollY;
+    float rh = rowHAt(row);
 
     if (row == g->hoverRow) {
       setBrush(g->theme.gridRowHover);
-      g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rowH), g->brush);
+      g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rh), g->brush);
     } else if (dr % 2 == 1) {
       setBrush(g->theme.gridRowAlt);
-      g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rowH), g->brush);
+      g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rh), g->brush);
     }
 
     float x = body.left + gutterW - g->scrollX;
     for (size_t c = 0; c < g->colWidths.size(); ++c) {
       float cw = g->colWidths[c] * colScale;
       if (x + cw >= body.left + gutterW && x <= gridClip.right) {
+        tr::CellSpan span = spanAt(row, (int)c);
+        if (span.anchorRow >= 0) {  // covered by a merge; the anchor draws it
+          x += cw;
+          continue;
+        }
+        float x2 = body.left + gutterW - g->scrollX + cellRight((int)c, span);
+        float y2 = body.top + headerRowH - g->scrollY + (cellBottom(row, span) - rowY[1]);
         if (row == g->selRow && (int)c == g->selCol) {
           setBrush(g->theme.accentSubtle);
-          g->dc->FillRectangle(D2D1::RectF(x, y, x + cw, y + rowH), g->brush);
+          g->dc->FillRectangle(D2D1::RectF(x, y, x2, y2), g->brush);
           setBrush(g->theme.accent);
-          g->dc->DrawRectangle(D2D1::RectF(x + 0.75f, y + 0.75f, x + cw - 0.75f, y + rowH - 0.75f),
+          g->dc->DrawRectangle(D2D1::RectF(x + 0.75f, y + 0.75f, x2 - 0.75f, y2 - 0.75f),
                                g->brush, 1.5f);
         }
         if (c < g->grid[row].size()) {
           std::wstring text = utf8ToWide(g->grid[row][c]);
-          drawText(text, g->fmtBody, D2D1::RectF(x + 10.0f, y, x + cw - 8.0f, y + rowH),
+          drawText(text, g->fmtBody, D2D1::RectF(x + 10.0f, y, x2 - 8.0f, y2),
                    g->theme.textPrimary);
         }
         setBrush(g->theme.gridLine);
-        g->dc->DrawLine(D2D1::Point2F(x + cw, y), D2D1::Point2F(x + cw, y + rowH), g->brush, 1.0f);
+        g->dc->DrawLine(D2D1::Point2F(x2, y), D2D1::Point2F(x2, y2), g->brush, 1.0f);
+        g->dc->DrawLine(D2D1::Point2F(x, y2), D2D1::Point2F(x2, y2), g->brush, 1.0f);
       }
       x += cw;
     }
 
     setBrush(g->theme.gridHeaderFill);
-    g->dc->FillRectangle(D2D1::RectF(body.left, y, body.left + gutterW, y + rowH), g->brush);
+    g->dc->FillRectangle(D2D1::RectF(body.left, y, body.left + gutterW, y + rh), g->brush);
     drawText(std::to_wstring(row), g->fmtMicro,
-             D2D1::RectF(body.left, y, body.left + gutterW, y + rowH), g->theme.textTertiary);
+             D2D1::RectF(body.left, y, body.left + gutterW, y + rh), g->theme.textTertiary);
     setBrush(g->theme.gridLine);
     g->dc->DrawLine(D2D1::Point2F(body.left + gutterW, y),
-                    D2D1::Point2F(body.left + gutterW, y + rowH), g->brush, 1.0f);
-    g->dc->DrawLine(D2D1::Point2F(body.left, y + rowH),
-                    D2D1::Point2F(gridClip.right, y + rowH), g->brush, 1.0f);
+                    D2D1::Point2F(body.left + gutterW, y + rh), g->brush, 1.0f);
+    // The row separator only spans the gutter; cells draw their own bottom edge, so a
+    // merged cell is not cut by the row boundary running through it.
+    g->dc->DrawLine(D2D1::Point2F(body.left, y + rh),
+                    D2D1::Point2F(body.left + gutterW, y + rh), g->brush, 1.0f);
   }
   g->dc->PopAxisAlignedClip();
 
@@ -3087,18 +3190,24 @@ void paintTableCard() {
   for (size_t c = 0; c < g->colWidths.size(); ++c) {
     float cw = g->colWidths[c] * colScale;
     if (hx + cw >= body.left + gutterW && hx <= gridClip.right) {
+      tr::CellSpan span = spanAt(0, (int)c);
+      if (span.anchorRow >= 0) {
+        hx += cw;
+        continue;
+      }
+      float hx2 = hx + cellRight((int)c, span);
       if (0 == g->selRow && (int)c == g->selCol) {
         setBrush(g->theme.accentSubtle);
-        g->dc->FillRectangle(D2D1::RectF(hx, body.top, hx + cw, body.top + headerRowH), g->brush);
+        g->dc->FillRectangle(D2D1::RectF(hx, body.top, hx2, body.top + headerRowH), g->brush);
       }
       if (c < g->grid[0].size()) {
         drawText(utf8ToWide(g->grid[0][c]), g->fmtBodyStrong,
-                 D2D1::RectF(hx + 10.0f, body.top, hx + cw - 8.0f, body.top + headerRowH),
+                 D2D1::RectF(hx + 10.0f, body.top, hx2 - 8.0f, body.top + headerRowH),
                  g->theme.textPrimary);
       }
       setBrush(g->theme.gridLine);
-      g->dc->DrawLine(D2D1::Point2F(hx + cw, body.top),
-                      D2D1::Point2F(hx + cw, body.top + headerRowH), g->brush, 1.0f);
+      g->dc->DrawLine(D2D1::Point2F(hx2, body.top),
+                      D2D1::Point2F(hx2, body.top + headerRowH), g->brush, 1.0f);
     }
     hx += cw;
   }
@@ -3991,9 +4100,28 @@ bool hitTableCell(float x, float y, int& outRow, int& outCol) {
   if (y < body.top + headerRowH) {
     row = 0;
   } else {
-    row = 1 + (int)((y - (body.top + headerRowH) + g->scrollY) / rowH);
+    float relY = (y - (body.top + headerRowH)) + g->scrollY;
+    float accY = 0.0f;
+    for (int r = 1; r < (int)g->grid.size(); ++r) {
+      float rh = (r < (int)g->sheetLayout.rowHeight.size() && g->sheetLayout.rowHeight[r] > 0)
+                     ? std::max(24.0f, (float)g->sheetLayout.rowHeight[r] * 1.333f)
+                     : rowH;
+      if (relY < accY + rh) {
+        row = r;
+        break;
+      }
+      accY += rh;
+    }
   }
   if (row < 0 || row >= (int)g->grid.size()) return false;
+  // Clicking a merged cell selects its anchor, so copying always yields the content.
+  if (row < (int)g->spans.size() && col < (int)g->spans[row].size()) {
+    const tr::CellSpan& s = g->spans[row][col];
+    if (s.anchorRow >= 0) {
+      row = s.anchorRow;
+      col = s.anchorCol;
+    }
+  }
   outRow = row;
   outCol = col;
   return true;
@@ -5772,6 +5900,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_DONE: {
       auto* result = reinterpret_cast<tr::TableResult*>(lParam);
       g->grid = std::move(result->grid);
+      g->spans = std::move(result->spans);
+      g->sheetLayout = tr::SheetLayout::fromPixels(result->colPx, result->rowPx);
       delete result;
       recomputeColumnWidths();
       g->scrollX = g->scrollY = 0.0f;
@@ -5788,7 +5918,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                      std::to_wstring(g->colWidths.size()) + L" 列。");
       if (!g->autoExportPath.empty()) {
         try {
-          tr::writeXlsx(wideToUtf8(g->autoExportPath), g->grid, "Sheet1");
+          tr::writeXlsx(wideToUtf8(g->autoExportPath), g->grid, "Sheet1", &g->spans,
+                        &g->sheetLayout);
           DestroyWindow(hwnd);
         } catch (const std::exception& e) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));

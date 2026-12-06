@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "xlsx.h"
+
 namespace tr {
 
 // Resolved model directories (each contains inference.json / .pdiparams / .yml).
@@ -26,6 +28,12 @@ struct ModelDirs {
 
 struct TableResult {
   std::vector<std::vector<std::string>> grid;  // UTF-8 cell text
+  // Same shape as `grid`: merged ranges from the structure model. Empty when no spans.
+  std::vector<std::vector<CellSpan>> spans;
+  // Column widths / row heights in pixels, measured from the structure model's cell
+  // boxes so the sheet keeps the proportions of the source image.
+  std::vector<double> colPx;
+  std::vector<double> rowPx;
   std::string html;                            // pred_html before empty-row stripping
   std::string tableCls;                        // "wired_table" / "wireless_table"
 };
@@ -54,7 +62,10 @@ class Recognizer {
   std::shared_ptr<Impl> impl_;
 };
 
-// Parses pred_html into a rectangular grid, applying rowspan/colspan.
-std::vector<std::vector<std::string>> htmlToGrid(const std::string& html);
+// Parses pred_html into a rectangular grid, applying rowspan/colspan. `spans`, when
+// given, receives one CellSpan per grid cell; merged ranges are marked on the anchor
+// and every covered cell points back at it.
+std::vector<std::vector<std::string>> htmlToGrid(const std::string& html,
+                                                 std::vector<std::vector<CellSpan>>* spans = nullptr);
 
 }  // namespace tr

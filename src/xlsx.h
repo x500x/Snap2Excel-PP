@@ -5,6 +5,7 @@
 // (matching how paddlex's tablepyxl path materialises every cell as a string). ZIP entries are
 // stored (method 0) so no compression library is needed.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -13,6 +14,15 @@
 #include <vector>
 
 namespace tr {
+
+// Merge information for one grid cell. A cell is either the anchor of a merge
+// (anchorRow < 0) or hidden underneath one (anchorRow/anchorCol point at the anchor).
+struct CellSpan {
+  int rowspan = 1;
+  int colspan = 1;
+  int anchorRow = -1;
+  int anchorCol = -1;
+};
 
 namespace xlsx_detail {
 
@@ -103,19 +113,50 @@ inline int displayWidth(const std::string& s) {
 
 }  // namespace xlsx_detail
 
-// rows[r][c] is the cell text. Missing/short rows are treated as empty.
+// Sheet geometry in Excel's own units. Empty vectors mean "derive from the text".
+struct SheetLayout {
+  std::vector<int> colWidth;   // Excel character widths
+  std::vector<int> rowHeight;  // points
+
+  // Keeps the proportions of the source image: Excel's default column is ~7 px and
+  // its default row is 15 pt (20 px) at 96 DPI.
+  static SheetLayout fromPixels(const std::vector<double>& colPx,
+                                const std::vector<double>& rowPx) {
+    SheetLayout l;
+    for (double px : colPx)
+      l.colWidth.push_back((int)std::clamp(std::lround(px / 7.0), 4L, 80L));
+    for (double px : rowPx)
+      l.rowHeight.push_back((int)std::clamp(std::lround(px * 0.75), 12L, 240L));
+    return l;
+  }
+};
+
+// rows[r][c] is the cell text. Missing/short rows are treated as empty. `spans`, when
+// given, is the same shape as `rows` and marks merged ranges (covered cells are skipped).
 inline void writeXlsx(const std::string& path, const std::vector<std::vector<std::string>>& rows,
-                      const std::string& sheetName = "Sheet1") {
+                      const std::string& sheetName = "Sheet1",
+                      const std::vector<std::vector<CellSpan>>* spans = nullptr,
+                      const SheetLayout* layout = nullptr) {
   using namespace xlsx_detail;
 
   int maxCols = 0;
   for (const auto& r : rows) maxCols = std::max(maxCols, (int)r.size());
+
+  auto spanAt = [&](size_t r, size_t c) -> CellSpan {
+    if (!spans || r >= spans->size() || c >= (*spans)[r].size()) return {};
+    return (*spans)[r][c];
+  };
+  auto isCovered = [&](size_t r, size_t c) { return spanAt(r, c).anchorRow >= 0; };
 
   std::vector<int> widths(std::max(0, maxCols), 0);
   for (const auto& r : rows) {
     for (size_t c = 0; c < r.size(); ++c) {
       widths[c] = std::max(widths[c], displayWidth(r[c]));
     }
+  }
+  if (layout) {
+    for (size_t c = 0; c < widths.size() && c < layout->colWidth.size(); ++c)
+      widths[c] = layout->colWidth[c];
   }
 
   std::string sheet;
@@ -126,7 +167,8 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
   if (!widths.empty()) {
     sheet += "<cols>";
     for (int c = 0; c < maxCols; ++c) {
-      int w = std::clamp(widths[c] + 2, 8, 60);
+      // Layout widths are already in Excel units; text-derived ones need a little padding.
+      int w = layout ? std::clamp(widths[c], 4, 255) : std::clamp(widths[c] + 2, 8, 60);
       sheet += "<col min=\"" + std::to_string(c + 1) + "\" max=\"" + std::to_string(c + 1) +
                "\" width=\"" + std::to_string(w) + "\" customWidth=\"1\"/>";
     }
@@ -134,8 +176,12 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
   }
   sheet += "<sheetData>";
   for (size_t r = 0; r < rows.size(); ++r) {
-    sheet += "<row r=\"" + std::to_string(r + 1) + "\">";
+    sheet += "<row r=\"" + std::to_string(r + 1) + "\"";
+    if (layout && r < layout->rowHeight.size())
+      sheet += " ht=\"" + std::to_string(layout->rowHeight[r]) + "\" customHeight=\"1\"";
+    sheet += ">";
     for (size_t c = 0; c < rows[r].size(); ++c) {
+      if (isCovered(r, c)) continue;
       if (rows[r][c].empty()) continue;
       sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
       sheet += xmlEscape(rows[r][c]);
@@ -143,7 +189,27 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
     }
     sheet += "</row>";
   }
-  sheet += "</sheetData></worksheet>";
+  sheet += "</sheetData>";
+  if (spans) {
+    std::string merges;
+    int mergeCount = 0;
+    for (size_t r = 0; r < spans->size(); ++r) {
+      for (size_t c = 0; c < (*spans)[r].size(); ++c) {
+        const CellSpan& s = (*spans)[r][c];
+        if (s.anchorRow >= 0 || (s.rowspan == 1 && s.colspan == 1)) continue;
+        int r2 = std::min((int)r + s.rowspan, (int)rows.size());
+        int c2 = std::min((int)c + s.colspan, maxCols);
+        if (r2 - (int)r < 2 && c2 - (int)c < 2) continue;
+        merges += "<mergeCell ref=\"" + colName((int)c) + std::to_string(r + 1) + ":" +
+                  colName(c2 - 1) + std::to_string(r2) + "\"/>";
+        ++mergeCount;
+      }
+    }
+    if (mergeCount > 0)
+      sheet += "<mergeCells count=\"" + std::to_string(mergeCount) + "\">" + merges +
+               "</mergeCells>";
+  }
+  sheet += "</worksheet>";
 
   std::string contentTypes =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"

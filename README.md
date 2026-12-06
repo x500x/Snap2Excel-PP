@@ -13,6 +13,7 @@
 - **与 Python 端逐单元格对齐**：基于 Paddle Inference 3.3.1 C++（FP32，无 ONNX 转换、无量化），前后处理与 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 逐行对齐，并采用同版本 OpenCV 5.0.0 保证轮廓、`minAreaRect` 与 `unclip` 数值一致。
 - **开箱即用的 Fluent 风格界面**：Mica / Acrylic 材质背景、自绘标题栏与圆角控件、进度环动画、Direct2D 可滚动结果表；自动跟随系统浅色/深色主题，支持每显示器 DPI 缩放与窗口置顶。
 - **高效输入与多种导出**：支持拖拽图片、文件打开或 `Ctrl+V` 直接粘贴截图（支持 PNG / JPG / BMP / WebP）；识别结果支持 **导出 XLSX**、**写入 WPS** 与 **复制表格 (TSV)**。
+- **保留合并单元格与版面比例**：结构模型预测的 `rowspan` / `colspan` 会写入 XLSX 的合并区域、WPS 的合并单元格以及复制时的 HTML 表格；列宽 / 行高按结构模型给出的单元格几何还原，导出结果与截图版式基本一致。
 - **全局快捷键 + 系统托盘**：在任意程序中按 `Ctrl+Win+V`，即可把剪贴板里最新的图片识别成表格并**自动复制到剪贴板**，直接粘贴进 Excel / WPS；关闭主窗口时可选择**最小化到托盘**在后台继续运行，或**完全退出**。
 - **默认完全离线，按需扩展云端**：本地默认离线运行；也可将文本检测与识别切换至百度 AI Studio 云端 PP-OCRv6 / PP-OCRv5 API，同时保留本地表格结构与单元格检测。
 - **支持命令行与自动化**：内置无依赖 XLSX 写出器，CLI 与 GUI 均支持脚本化批量调用。
@@ -227,8 +228,9 @@ Snap2Excel-PP/
 4. **单元格匹配 IoU 分母**：`cells_det_results_reprocessing` 中 IoU 的分母为 OCR 文本框面积，而非单元格面积。
 5. **SLANet_plus 坐标缩放**：按 `_get_bbox_scales` 逻辑，非 `SLANet` 时采用 `pad / ratio` 缩放，且 `.astype(int)` 为截断取整。
 6. **首尾空行清理**：`SLANet_plus` 可能多预测 `<tr><td colspan="7"></td></tr>`，导出前按 `pipeline.json` 中的 tag 规则剔除。
-7. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
-8. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
+7. **合并单元格与几何**：`rowspan` / `colspan` 取自 `pred_html`；列宽 / 行高不取自 `pred_html`（匹配不到 OCR 文本的单元格会被整格丢弃，下标会错位），而是遍历结构模型 token 流，按每个 `<td` 与 `bbox` 的一一对应关系统计各边界坐标。
+8. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
+9. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
 
 </details>
 
