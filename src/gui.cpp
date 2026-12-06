@@ -77,6 +77,15 @@ constexpr UINT WM_APP_ERROR = WM_APP + 3;
 constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
 constexpr UINT WM_APP_CONFIG_UPDATED = WM_APP + 5;
 constexpr UINT WM_APP_UPDATE_READY = WM_APP + 6;
+constexpr UINT WM_APP_TRAY = WM_APP + 7;
+
+// Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
+// thread-local to this process; menu ids live well above the control ids (101-122).
+constexpr int kHotkeyId = 0x5344;
+constexpr int kTrayIconId = 1;
+constexpr int kTrayMenuShow = 9001;
+constexpr int kTrayMenuHotkey = 9002;
+constexpr int kTrayMenuExit = 9003;
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
@@ -590,6 +599,19 @@ struct AppState {
   int hotPopupItem = -1;
   int hotCaptionBtn = 0;  // 0=none, 1=min, 2=max, 3=close
   InfoBarState infoBar;
+
+  // System tray, global hotkey, and the close-confirmation modal.
+  NOTIFYICONDATAW trayIcon{};
+  bool trayAdded = false;
+  bool hotkeyRegistered = false;
+  bool autoCopyAfterRun = false;   // hotkey flow: copy the table to the clipboard on done
+  bool firstTrayTipShown = false;
+  bool closeDialogOpen = false;
+  int closeDialogHot = 0;          // 1 = 最小化到托盘, 2 = 完全退出, 0 = none
+  int closeDialogDown = 0;
+  D2D1_RECT_F closeDialogRect{};
+  D2D1_RECT_F closeDialogMinBtn{};
+  D2D1_RECT_F closeDialogExitBtn{};
 
   // Result DataGrid
   std::vector<std::vector<std::string>> grid;
@@ -1420,6 +1442,18 @@ void layoutUI() {
   g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
   g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
 
+  // Close-confirmation dialog: a centered Fluent modal over the whole window.
+  const float dlgW = 468.0f, dlgH = 200.0f;
+  const float dcx = W * 0.5f, dcy = H * 0.5f;
+  g->closeDialogRect =
+      D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
+  const float bW = 118.0f, bH = 34.0f, bGap = 10.0f, bPadR = 20.0f, bPadB = 18.0f;
+  const float btnBottom = g->closeDialogRect.bottom - bPadB;
+  const float btnRight = g->closeDialogRect.right - bPadR;
+  g->closeDialogExitBtn = D2D1::RectF(btnRight - bW, btnBottom - bH, btnRight, btnBottom);
+  g->closeDialogMinBtn = D2D1::RectF(btnRight - bW - bGap - bW, btnBottom - bH,
+                                     btnRight - bW - bGap, btnBottom);
+
   syncControlStates();
 }
 
@@ -1843,9 +1877,16 @@ bool saveHBitmapToPng(HBITMAP hBmp, const std::wstring& outPath) {
   return ok;
 }
 
-void pasteImageFromClipboard() {
-  if (g->busy) return;
-  if (!OpenClipboard(g->hwnd)) return;
+// Reads the newest image on the clipboard into a file path. For a copied file (CF_HDROP)
+// it returns that file's own path (outIsTemp=false); for a bitmap/screenshot (CF_BITMAP)
+// it saves a temp PNG (outIsTemp=true, to be deleted later). Returns false with `err` set
+// when there is nothing usable.
+bool readClipboardImageToPath(std::wstring& outPath, bool& outIsTemp, std::wstring& err) {
+  outIsTemp = false;
+  if (!OpenClipboard(g->hwnd)) {
+    err = L"无法打开剪贴板。";
+    return false;
+  }
 
   if (IsClipboardFormatAvailable(CF_HDROP)) {
     HDROP hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
@@ -1856,12 +1897,12 @@ void pasteImageFromClipboard() {
         DragQueryFileW(hDrop, 0, path.data(), len + 1);
         path.resize(len);
         CloseClipboard();
-        if (isSupportedImagePath(path)) {
-          loadImageFromPath(path);
-        } else {
-          setInfoBar(InfoSeverity::Warning, L"剪贴板中的文件不是支持的图片格式。");
+        if (!isSupportedImagePath(path)) {
+          err = L"剪贴板中的文件不是支持的图片格式。";
+          return false;
         }
-        return;
+        outPath = std::move(path);
+        return true;
       }
     }
   }
@@ -1875,20 +1916,35 @@ void pasteImageFromClipboard() {
                              std::to_wstring(GetTickCount64()) + L".png";
       bool saved = saveHBitmapToPng(hBmp, tmpPath);
       CloseClipboard();
-      if (saved) {
-        if (!g->tempClipboardFile.empty()) DeleteFileW(g->tempClipboardFile.c_str());
-        g->tempClipboardFile = tmpPath;
-        loadImageFromPath(tmpPath);
-        setInfoBar(InfoSeverity::Info, L"已从剪贴板导入图片。");
-      } else {
-        setInfoBar(InfoSeverity::Error, L"保存剪贴板图片失败。");
+      if (!saved) {
+        err = L"保存剪贴板图片失败。";
+        return false;
       }
-      return;
+      outPath = std::move(tmpPath);
+      outIsTemp = true;
+      return true;
     }
   }
 
   CloseClipboard();
-  setInfoBar(InfoSeverity::Info, L"剪贴板中没有可用的图片。");
+  err = L"剪贴板中没有可用的图片。";
+  return false;
+}
+
+void pasteImageFromClipboard() {
+  if (g->busy) return;
+  std::wstring path, err;
+  bool isTemp = false;
+  if (!readClipboardImageToPath(path, isTemp, err)) {
+    setInfoBar(InfoSeverity::Warning, err);
+    return;
+  }
+  if (isTemp) {
+    if (!g->tempClipboardFile.empty()) DeleteFileW(g->tempClipboardFile.c_str());
+    g->tempClipboardFile = path;
+  }
+  loadImageFromPath(path);
+  if (isTemp) setInfoBar(InfoSeverity::Info, L"已从剪贴板导入图片。");
 }
 
 // ---------------------------------------------------------------------------
@@ -2787,6 +2843,57 @@ void paintComboPopup() {
   }
 }
 
+void paintCloseDialog() {
+  if (!g->closeDialogOpen) return;
+  const D2D1_RECT_F& dlg = g->closeDialogRect;
+
+  // Dim scrim over the entire window (Fluent ContentDialog smoke layer).
+  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
+            rgba(0, 0, 0, g->dark ? 0.40f : 0.28f));
+
+  // Soft elevation shadow, mirroring the combo flyout.
+  for (int k = 6; k >= 1; --k) {
+    float spread = (float)k * 2.0f;
+    fillRound(D2D1::RectF(dlg.left - spread, dlg.top - spread * 0.5f + 6.0f,
+                          dlg.right + spread, dlg.bottom + spread + 6.0f),
+              12.0f, rgba(0, 0, 0, g->dark ? 0.16f : 0.07f));
+  }
+  fillRound(dlg, 10.0f, g->theme.flyoutFill);
+  strokeRound(dlg, 10.0f, 1.0f, g->theme.flyoutStroke);
+
+  drawText(L"关闭表格识别工具", g->fmtSection,
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 18.0f, dlg.right - 24.0f, dlg.top + 44.0f),
+           g->theme.textPrimary);
+  drawText(L"是否将程序最小化到系统托盘，在后台继续运行？", g->fmtBody,
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 54.0f, dlg.right - 24.0f, dlg.top + 78.0f),
+           g->theme.textSecondary);
+  drawText(L"最小化后按 Ctrl + Win + V 可随时识别剪贴板图片。", g->fmtCaption,
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 80.0f, dlg.right - 24.0f, dlg.top + 102.0f),
+           g->theme.textTertiary);
+
+  auto paintDlgBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool destructive, bool hot,
+                         bool down) {
+    D2D1_COLOR_F fill, stroke, fg;
+    if (destructive) {
+      D2D1_COLOR_F base = g->theme.errorBg;
+      fill = down ? adjustLuminance(base, 0.90f) : (hot ? adjustLuminance(base, 0.95f) : base);
+      stroke = g->theme.errorAccent;
+      fg = g->theme.errorAccent;
+    } else {
+      fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
+      stroke = g->theme.ctrlStroke;
+      fg = g->theme.textPrimary;
+    }
+    fillRound(r, 6.0f, fill);
+    strokeRound(r, 6.0f, 1.0f, stroke);
+    drawText(label, g->fmtBodyCenter, r, fg);
+  };
+  paintDlgBtn(g->closeDialogMinBtn, L"最小化到托盘", false, g->closeDialogHot == 1,
+              g->closeDialogDown == 1 && g->closeDialogHot == 1);
+  paintDlgBtn(g->closeDialogExitBtn, L"完全退出", true, g->closeDialogHot == 2,
+              g->closeDialogDown == 2 && g->closeDialogHot == 2);
+}
+
 void paint() {
   createDeviceResources();
   createTextFormats();
@@ -2817,6 +2924,7 @@ void paint() {
   paintTableCard();
   paintControls();
   paintComboPopup();
+  paintCloseDialog();
 
   HRESULT hr = g->dc->EndDraw();
   g->dc->SetTarget(nullptr);
@@ -2861,6 +2969,13 @@ int hitCaptionButton(float x, float y) {
   if (ptInRect(g->layout.capClose, x, y)) return 3;
   if (ptInRect(g->layout.capMax, x, y)) return 2;
   if (ptInRect(g->layout.capMin, x, y)) return 1;
+  return 0;
+}
+
+int hitCloseDialogButton(float x, float y) {
+  if (!g->closeDialogOpen) return 0;
+  if (ptInRect(g->closeDialogExitBtn, x, y)) return 2;
+  if (ptInRect(g->closeDialogMinBtn, x, y)) return 1;
   return 0;
 }
 
@@ -2937,6 +3052,118 @@ void applyTheme(bool followSystem) {
 void updateDpi(HWND hwnd) {
   UINT dpi = GetDpiForWindow(hwnd);
   g->dpi = dpi ? (float)dpi : 96.0f;
+}
+
+// ---------------------------------------------------------------------------
+// System Tray, Global Hotkey & Close Confirmation
+// ---------------------------------------------------------------------------
+void showMainWindow() {
+  if (!g->hwnd) return;
+  ShowWindow(g->hwnd, IsIconic(g->hwnd) ? SW_RESTORE : SW_SHOW);
+  SetForegroundWindow(g->hwnd);
+}
+
+void addTrayIcon() {
+  if (g->trayAdded) return;
+  NOTIFYICONDATAW& nid = g->trayIcon;
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = g->hwnd;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+  nid.uCallbackMessage = WM_APP_TRAY;
+  nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON),
+                                IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                GetSystemMetrics(SM_CYSMICON), 0);
+  if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+  lstrcpynW(nid.szTip, L"表格识别工具 — Ctrl+Win+V 识别剪贴板图片",
+            ARRAYSIZE(nid.szTip));
+  g->trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+}
+
+void removeTrayIcon() {
+  if (!g->trayAdded) return;
+  g->trayIcon.uFlags = 0;
+  Shell_NotifyIconW(NIM_DELETE, &g->trayIcon);
+  g->trayAdded = false;
+}
+
+void showTrayBalloon(const std::wstring& title, const std::wstring& msg) {
+  if (!g->trayAdded) return;
+  NOTIFYICONDATAW& nid = g->trayIcon;
+  nid.uFlags = NIF_INFO;
+  nid.dwInfoFlags = NIIF_NONE;
+  lstrcpynW(nid.szInfoTitle, title.c_str(), ARRAYSIZE(nid.szInfoTitle));
+  lstrcpynW(nid.szInfo, msg.c_str(), ARRAYSIZE(nid.szInfo));
+  Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void showTrayMenu() {
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
+  AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片 (Ctrl+Win+V)");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kTrayMenuExit, L"完全退出");
+  POINT pt{};
+  GetCursorPos(&pt);
+  // Required so the menu dismisses when clicking elsewhere (Win32 tray-menu idiom).
+  SetForegroundWindow(g->hwnd);
+  TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g->hwnd, nullptr);
+  PostMessageW(g->hwnd, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+}
+
+void requestExit() {
+  g->closeDialogOpen = false;
+  DestroyWindow(g->hwnd);
+}
+
+void minimizeToTray() {
+  g->closeDialogOpen = false;
+  ShowWindow(g->hwnd, SW_HIDE);
+  if (!g->firstTrayTipShown) {
+    g->firstTrayTipShown = true;
+    showTrayBalloon(L"表格识别工具", L"已最小化到托盘。按 Ctrl+Win+V 可识别剪贴板图片。");
+  }
+}
+
+void openCloseDialog() {
+  if (g->closeDialogOpen) return;
+  g->closeDialogOpen = true;
+  g->closeDialogHot = 0;
+  g->closeDialogDown = 0;
+  g->openCombo = -1;
+  layoutUI();
+  SetForegroundWindow(g->hwnd);
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+// Convert the newest clipboard image to a table and copy the result to the clipboard so it
+// can be pasted straight into Excel/WPS. Works whether the window is shown or in the tray.
+void triggerClipboardToTable() {
+  if (g->busy) {
+    setInfoBar(InfoSeverity::Warning, L"正在识别中，请等待当前任务完成。");
+    showTrayBalloon(L"正在识别", L"请等待当前任务完成后再试。");
+    return;
+  }
+  std::wstring path, err;
+  bool isTemp = false;
+  if (!readClipboardImageToPath(path, isTemp, err)) {
+    setInfoBar(InfoSeverity::Warning, err);
+    showTrayBalloon(L"表格识别工具", err);
+    return;
+  }
+  if (isTemp) {
+    if (!g->tempClipboardFile.empty() && g->tempClipboardFile != path)
+      DeleteFileW(g->tempClipboardFile.c_str());
+    g->tempClipboardFile = path;
+  }
+  loadImageFromPath(path);
+  if (g->imagePath != path) return;  // load failed; error already shown
+  g->autoCopyAfterRun = true;
+  startRecognition();
+  if (!g->busy) g->autoCopyAfterRun = false;  // start was refused (config/token); error shown
+  else setInfoBar(InfoSeverity::Info, L"正在识别剪贴板图片，完成后将自动复制到剪贴板…");
 }
 
 // ---------------------------------------------------------------------------
@@ -3087,8 +3314,58 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       float scale = g->dpi / 96.0f;
       g->clientDip = D2D1::SizeF((rc.right - rc.left) / scale, (rc.bottom - rc.top) / scale);
       layoutUI();
+
+      // System tray + global hotkey (Ctrl+Win+V). Both stay live while the window is
+      // hidden in the tray; the hotkey converts the newest clipboard image to a table.
+      addTrayIcon();
+      g->hotkeyRegistered =
+          RegisterHotKey(hwnd, kHotkeyId, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, 'V') != FALSE;
+      if (!g->hotkeyRegistered) {
+        setInfoBar(InfoSeverity::Warning,
+                   L"全局快捷键 Ctrl+Win+V 注册失败（可能已被其他程序占用），"
+                   L"仍可通过托盘菜单识别剪贴板图片。");
+      }
       return 0;
     }
+
+    case WM_CLOSE:
+      // Never destroy directly: ask whether to minimize to the tray or fully exit.
+      if (!g->closeDialogOpen) openCloseDialog();
+      return 0;
+
+    case WM_HOTKEY:
+      if (wParam == kHotkeyId) {
+        triggerClipboardToTable();
+        return 0;
+      }
+      break;
+
+    case WM_APP_TRAY:
+      switch (LOWORD(lParam)) {
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+          showMainWindow();
+          break;
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU:
+          showTrayMenu();
+          break;
+      }
+      return 0;
+
+    case WM_COMMAND:
+      switch (LOWORD(wParam)) {
+        case kTrayMenuShow:
+          showMainWindow();
+          return 0;
+        case kTrayMenuHotkey:
+          triggerClipboardToTable();
+          return 0;
+        case kTrayMenuExit:
+          requestExit();
+          return 0;
+      }
+      break;
 
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
@@ -3153,6 +3430,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
+
+      if (g->closeDialogOpen) return HTCLIENT;  // modal: no caption drag / resize
 
       if (!IsZoomed(hwnd)) {
         const float border = 6.0f;
@@ -3245,6 +3524,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
+      if (g->closeDialogOpen) {
+        int h = hitCloseDialogButton(dp.x, dp.y);
+        if (h != g->closeDialogHot) {
+          g->closeDialogHot = h;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       bool dirty = false;
 
       if (g->splitterDragging) {
@@ -3384,6 +3671,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       D2D1_POINT_2F dp = clientPxToDip(pt);
       SetCapture(hwnd);
 
+      if (g->closeDialogOpen) {
+        int b = hitCloseDialogButton(dp.x, dp.y);
+        if (b) {
+          g->closeDialogDown = b;
+          g->closeDialogHot = b;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (!ptInRect(g->closeDialogRect, dp.x, dp.y)) {
+          g->closeDialogOpen = false;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+
       if (g->openCombo >= 0) {
         int item = hitPopupItem(dp.x, dp.y);
         if (item >= 0) {
@@ -3510,6 +3810,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONUP: {
+      if (g->closeDialogOpen) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        int b = hitCloseDialogButton(dp.x, dp.y);
+        int down = g->closeDialogDown;
+        g->closeDialogDown = 0;
+        ReleaseCapture();
+        if (b && b == down) {
+          if (b == 1) {
+            minimizeToTray();
+          } else if (b == 2) {
+            requestExit();
+            return 0;
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       int ctrl = g->activeCtrl;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->vThumbDown || g->hThumbDown;
       g->activeCtrl = -1;
@@ -3602,6 +3920,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_KEYDOWN: {
+      if (g->closeDialogOpen) {
+        if (wParam == VK_ESCAPE) {
+          g->closeDialogOpen = false;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
       if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
           g->controls[g->focusEdit].enabled) {
@@ -3722,6 +4047,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_SETCURSOR: {
+      if (g->closeDialogOpen) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        SetCursor(hitCloseDialogButton(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
+                                                   : LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+      }
       if (LOWORD(lParam) == HTCLIENT) {
         POINT pt{};
         GetCursorPos(&pt);
@@ -3785,11 +4119,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));
         }
       }
+      // Global-hotkey flow: put the finished table on the clipboard so the user can paste
+      // it straight into Excel/WPS, and notify via the tray without stealing focus.
+      if (g->autoCopyAfterRun) {
+        g->autoCopyAfterRun = false;
+        copyTableAsTsv();
+        showTrayBalloon(L"表格已复制", L"识别完成，可直接在 Excel / WPS 中粘贴。");
+      }
       return 0;
     }
 
     case WM_APP_CANCELLED: {
       if (g->worker.joinable()) g->worker.join();
+      g->autoCopyAfterRun = false;
       g->busy = false;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -3819,6 +4161,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
       delete msgText;
       if (g->worker.joinable()) g->worker.join();
+      g->autoCopyAfterRun = false;
       g->busy = false;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -3830,6 +4173,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DESTROY:
+      removeTrayIcon();
+      if (g->hotkeyRegistered) {
+        UnregisterHotKey(hwnd, kHotkeyId);
+        g->hotkeyRegistered = false;
+      }
       KillTimer(hwnd, kAnimTimerId);
       RevokeDragDrop(hwnd);
       if (g->dropTarget) {
