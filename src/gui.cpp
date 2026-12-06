@@ -160,6 +160,8 @@ enum ExportActionId {
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
 constexpr wchar_t kClassName[] = L"TableRecFluentWindow";
+// Result popup: its own top-level (layered) window so it never drags the main window along.
+constexpr wchar_t kPopupClassName[] = L"TableRecResultPopup";
 constexpr float kPi = 3.14159265358979323846f;
 
 // DWM attributes (defined explicitly for compatibility with older Windows SDKs).
@@ -623,6 +625,32 @@ struct Layout {
 
 class FluentDropTarget;
 
+// A standalone DirectComposition-composed surface (its own top-level window + swap chain).
+// Used by the result popup so it draws through the shared D2D helpers without touching the
+// main window.
+struct CompSurface {
+  HWND hwnd = nullptr;
+  IDXGISwapChain1* swapChain = nullptr;
+  IDCompositionTarget* dcompTarget = nullptr;
+  IDCompositionVisual* dcompVisual = nullptr;
+  ID2D1DeviceContext* dc = nullptr;
+  ID2D1Bitmap1* bmp = nullptr;
+  ID2D1SolidColorBrush* brush = nullptr;
+  UINT w = 0, h = 0;
+  float dpi = 96.0f;
+  float surfaceDpi = 0.0f;
+
+  void releaseAll() {
+    if (dc) dc->SetTarget(nullptr);
+    release(bmp);
+    release(swapChain);
+    release(brush);
+    release(dcompVisual);
+    release(dcompTarget);
+    release(dc);
+  }
+};
+
 struct AppState {
   HWND hwnd = nullptr;
   float dpi = 96.0f;
@@ -718,16 +746,19 @@ struct AppState {
   D2D1_RECT_F closeDialogExitBtn{};
   D2D1_RECT_F closeDialogCloseBtn{};
 
-  // Quick Export Chooser modal (shown when global-hotkey recognition finishes).
-  bool exportDialogOpen = false;
-  bool exportDialogReturnToTray = false;
-  int exportDialogHot = kExpHitNone;
-  int exportDialogDown = kExpHitNone;
-  int exportDialogSelected = 0;    // keyboard-focused export option [0, kExportOptionCount)
-  D2D1_RECT_F exportDialogRect{};
-  D2D1_RECT_F exportDialogCloseBtn{};
-  D2D1_RECT_F exportDialogViewBtn{};
-  D2D1_RECT_F exportDialogOptionRects[kExportOptionCount]{};
+  // Independent result popup (its own top-level window, never the main window).
+  bool resultPopupOpen = false;
+  bool popupReturnToTray = false;
+  HWND popupHwnd = nullptr;
+  CompSurface popupSurface{};
+  bool popupTrackingMouse = false;
+  int popupHot = kExpHitNone;
+  int popupDown = kExpHitNone;
+  int popupSelected = 0;
+  D2D1_RECT_F popupRect{};
+  D2D1_RECT_F popupCloseBtn{};
+  D2D1_RECT_F popupViewBtn{};
+  D2D1_RECT_F popupOptionRects[kExportOptionCount]{};
 
   // Settings (快捷键设置) modal.
   bool settingsOpen = false;
@@ -795,6 +826,7 @@ struct AppState {
     if (!tempClipboardFile.empty()) {
       DeleteFileW(tempClipboardFile.c_str());
     }
+    popupSurface.releaseAll();
     release(ellipsisSign);
     release(fmtTitle);
     release(fmtDialogTitle);
@@ -842,6 +874,11 @@ std::wstring hotkeyToString(UINT mods, UINT vk);
 bool isGlobalHotkeyActive();
 void updateTrayTooltip();
 void startUpdateCheck(bool manual);
+void closeResultPopup();
+void openResultPopup(bool returnToTray);
+void executeExportDialogOption(int idx);
+void showTrayBalloon(const std::wstring& title, const std::wstring& msg);
+void createResultPopupWindow();
 
 // ---------------------------------------------------------------------------
 // OLE IDropTarget for Real-Time Fluent Drag-Over Feedback
@@ -1851,36 +1888,6 @@ void layoutModals() {
                                         btnRight - minW - bGap, btnBottom);
   }
 
-  // Quick Export Chooser dialog (auto-sized for kExportOptionCount options).
-  {
-    const float headerH = 74.0f;
-    const float cardH = 60.0f;
-    const float cardGap = 8.0f;
-    const float bodyPadB = 18.0f;
-    const float footerH = 62.0f;
-    const float listH = kExportOptionCount * cardH +
-                        std::max(0, kExportOptionCount - 1) * cardGap;
-    const float expW = std::min(468.0f, W - 40.0f);
-    const float expH = std::min(headerH + listH + bodyPadB + footerH, H - 40.0f);
-    const float ecx = W * 0.5f, ecy = H * 0.5f;
-    D2D1_RECT_F& er = g->exportDialogRect;
-    er = D2D1::RectF(ecx - expW * 0.5f, ecy - expH * 0.5f, ecx + expW * 0.5f, ecy + expH * 0.5f);
-    g->exportDialogCloseBtn =
-        D2D1::RectF(er.right - 40.0f, er.top + 14.0f, er.right - 12.0f, er.top + 42.0f);
-    const float cardL = er.left + 20.0f;
-    const float cardR = er.right - 20.0f;
-    const float firstTop = er.top + headerH;
-    for (int i = 0; i < kExportOptionCount; ++i) {
-      float top = firstTop + (float)i * (cardH + cardGap);
-      g->exportDialogOptionRects[i] = D2D1::RectF(cardL, top, cardR, top + cardH);
-    }
-    const float bH = 34.0f, bW = 96.0f;
-    const float footerMidY = er.bottom - footerH * 0.5f;
-    g->exportDialogViewBtn =
-        D2D1::RectF(er.right - 20.0f - bW, footerMidY - bH * 0.5f, er.right - 20.0f,
-                    footerMidY + bH * 0.5f);
-  }
-
   // Settings dialog: clamp to leave a margin so it always fits the window.
   {
     const float setW = std::min(620.0f, W - 40.0f);
@@ -2629,6 +2636,9 @@ void startRecognition() {
   syncControlStates();
   ensureAnimTimer();
   InvalidateRect(g->hwnd, nullptr, FALSE);
+  // Remind the user immediately that recognition has started (also when the window is hidden
+  // in the tray, where the in-window progress ring is invisible).
+  showTrayBalloon(L"开始识别", L"正在识别表格，完成后会弹出导出选项。");
 
   if (g->worker.joinable()) g->worker.join();
   const std::wstring modelsDir = g->modelsDir;
@@ -3472,11 +3482,14 @@ void paintComboPopup() {
 }
 
 void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool closeHot,
-                       bool closeDown, float footerH = 0.0f) {
+                       bool closeDown, float footerH = 0.0f, bool scrim = true) {
   const bool dark = g->dark;
   // Soft calibrated scrim so the Mica window & table remain subtly legible underneath.
-  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-            rgba(0, 0, 0, dark ? 0.52f : 0.34f));
+  // Omitted for the standalone result popup, whose window is only as large as the card.
+  if (scrim) {
+    fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
+              rgba(0, 0, 0, dark ? 0.52f : 0.34f));
+  }
 
   // Directional Fluent elevation shadow (downward-biased, tapered opacity, plus crisp contact).
   for (int k = 8; k >= 1; --k) {
@@ -3683,14 +3696,14 @@ void paintCloseDialog() {
                    false);
 }
 
-void paintExportDialog() {
-  if (!g->exportDialogOpen) return;
-  const D2D1_RECT_F& d = g->exportDialogRect;
+void paintResultPopup() {
+  if (!g->resultPopupOpen) return;
+  const D2D1_RECT_F& d = g->popupRect;
   const float footerH = 62.0f;
 
-  paintModalSurface(d, g->exportDialogCloseBtn, g->exportDialogHot == kExpHitClose,
-                    g->exportDialogDown == kExpHitClose && g->exportDialogHot == kExpHitClose,
-                    footerH);
+  paintModalSurface(d, g->popupCloseBtn, g->popupHot == kExpHitClose,
+                    g->popupDown == kExpHitClose && g->popupHot == kExpHitClose, footerH,
+                    /*scrim=*/false);
 
   // Header: success badge + title + table-size pill (matches DataGrid header pill).
   const D2D1_RECT_F badge =
@@ -3722,12 +3735,12 @@ void paintExportDialog() {
 
   // Interactive Fluent export option cards.
   for (int i = 0; i < kExportOptionCount; ++i) {
-    const D2D1_RECT_F& r = g->exportDialogOptionRects[i];
+    const D2D1_RECT_F& r = g->popupOptionRects[i];
     if (r.bottom > d.bottom - footerH - 4.0f) break;
     const ExportOptionMeta& opt = kExportOptions[i];
-    const bool hot = (g->exportDialogHot == kExpHitOptionBase + i);
-    const bool down = hot && (g->exportDialogDown == kExpHitOptionBase + i);
-    const bool selected = (g->exportDialogSelected == i);
+    const bool hot = (g->popupHot == kExpHitOptionBase + i);
+    const bool down = hot && (g->popupDown == kExpHitOptionBase + i);
+    const bool selected = (g->popupSelected == i);
     const bool active = hot || selected;
 
     D2D1_COLOR_F fill = down ? g->theme.ctrlPressed
@@ -3774,13 +3787,13 @@ void paintExportDialog() {
 
   // Footer keyboard hints + "查看结果" button.
   drawText(L"↑↓ 切换 · Enter 确认 · Esc 关闭", g->fmtCaption,
-           D2D1::RectF(d.left + 20.0f, d.bottom - footerH, g->exportDialogViewBtn.left - 12.0f,
+           D2D1::RectF(d.left + 20.0f, d.bottom - footerH, g->popupViewBtn.left - 12.0f,
                        d.bottom),
            g->theme.textTertiary);
-  paintModalButton(g->exportDialogViewBtn, L"查看结果", false,
-                   g->exportDialogHot == kExpHitViewResult,
-                   g->exportDialogDown == kExpHitViewResult &&
-                       g->exportDialogHot == kExpHitViewResult);
+  paintModalButton(g->popupViewBtn, L"查看结果", false,
+                   g->popupHot == kExpHitViewResult,
+                   g->popupDown == kExpHitViewResult &&
+                       g->popupHot == kExpHitViewResult);
 }
 
 void paintSettings() {
@@ -3930,7 +3943,7 @@ void paintSettings() {
 }
 
 void paintTooltip() {
-  if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
+  if (g->closeDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
   const Ctrl& c = g->controls[g->hotCtrl];
   if (!c.visible || c.tooltip.empty()) return;
@@ -3985,7 +3998,6 @@ void paint() {
   paintComboPopup();
   paintTooltip();
   paintCloseDialog();
-  paintExportDialog();
   paintSettings();
 
   HRESULT hr = g->dc->EndDraw();
@@ -4043,11 +4055,11 @@ int hitCloseDialogButton(float x, float y) {
 }
 
 int hitExportDialogElement(float x, float y) {
-  if (!g->exportDialogOpen) return kExpHitNone;
-  if (ptInRect(g->exportDialogCloseBtn, x, y)) return kExpHitClose;
-  if (ptInRect(g->exportDialogViewBtn, x, y)) return kExpHitViewResult;
+  if (!g->resultPopupOpen) return kExpHitNone;
+  if (ptInRect(g->popupCloseBtn, x, y)) return kExpHitClose;
+  if (ptInRect(g->popupViewBtn, x, y)) return kExpHitViewResult;
   for (int i = 0; i < kExportOptionCount; ++i) {
-    if (ptInRect(g->exportDialogOptionRects[i], x, y)) return kExpHitOptionBase + i;
+    if (ptInRect(g->popupOptionRects[i], x, y)) return kExpHitOptionBase + i;
   }
   return kExpHitNone;
 }
@@ -4133,6 +4145,9 @@ bool hitTableCell(float x, float y, int& outRow, int& outCol) {
 void applyBackdrop() {
   BOOL dark = g->dark ? TRUE : FALSE;
   DwmSetWindowAttribute(g->hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+  if (g->popupHwnd) {
+    DwmSetWindowAttribute(g->popupHwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+  }
 
   int corner = kCornerRound;
   DwmSetWindowAttribute(g->hwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
@@ -4156,6 +4171,7 @@ void applyTheme(bool followSystem) {
   applyBackdrop();
   syncControlStates();
   InvalidateRect(g->hwnd, nullptr, FALSE);
+  if (g->popupHwnd) InvalidateRect(g->popupHwnd, nullptr, FALSE);
 }
 
 void updateDpi(HWND hwnd) {
@@ -4352,7 +4368,7 @@ void cancelShortcutCapture() {
 
 void openSettings() {
   if (g->settingsOpen) return;
-  g->exportDialogOpen = false;
+  closeResultPopup();
   g->closeDialogOpen = false;
   g->settingsOpen = true;
   g->capturingSlot = -1;
@@ -4564,7 +4580,7 @@ void showTrayBalloon(const std::wstring& title, const std::wstring& msg) {
   if (!g->trayAdded) return;
   NOTIFYICONDATAW& nid = g->trayIcon;
   nid.uFlags = NIF_INFO;
-  nid.dwInfoFlags = NIIF_NONE;
+  nid.dwInfoFlags = NIIF_INFO;
   lstrcpynW(nid.szInfoTitle, title.c_str(), ARRAYSIZE(nid.szInfoTitle));
   lstrcpynW(nid.szInfo, msg.c_str(), ARRAYSIZE(nid.szInfo));
   Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -4608,9 +4624,363 @@ void minimizeToTray() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Standalone Result Popup Window
+// A separate top-level (DComp-composed) window that hosts only the export chooser card,
+// so it appears on its own instead of attached to the main window.
+// ---------------------------------------------------------------------------
+constexpr float kPopupMargin = 24.0f;   // transparent gap around the card for its shadow
+constexpr float kPopupCardW = 468.0f;
+constexpr float kPopupCardH = 350.0f;
+
+void layoutResultPopup() {
+  const float m = kPopupMargin;
+  D2D1_RECT_F& er = g->popupRect;
+  er = D2D1::RectF(m, m, m + kPopupCardW, m + kPopupCardH);
+  g->popupCloseBtn =
+      D2D1::RectF(er.right - 40.0f, er.top + 14.0f, er.right - 12.0f, er.top + 42.0f);
+  const float headerH = 74.0f;
+  const float cardH = 60.0f;
+  const float cardGap = 8.0f;
+  const float cardL = er.left + 20.0f;
+  const float cardR = er.right - 20.0f;
+  for (int i = 0; i < kExportOptionCount; ++i) {
+    float top = er.top + headerH + (float)i * (cardH + cardGap);
+    g->popupOptionRects[i] = D2D1::RectF(cardL, top, cardR, top + cardH);
+  }
+  const float footerH = 62.0f;
+  const float bH = 34.0f, bW = 96.0f;
+  const float footerMidY = er.bottom - footerH * 0.5f;
+  g->popupViewBtn =
+      D2D1::RectF(er.right - 20.0f - bW, footerMidY - bH * 0.5f, er.right - 20.0f,
+                  footerMidY + bH * 0.5f);
+}
+
+D2D1_POINT_2F popupPxToDip(POINT pt) {
+  float scale = g->popupSurface.dpi / 96.0f;
+  return D2D1::Point2F(pt.x / scale, pt.y / scale);
+}
+
+void createCompDeviceResources(CompSurface& s) {
+  if (s.dc) return;
+  createDeviceResources();
+  if (!g->d2dDevice || !g->dcompDevice || !g->dxgiFactory || !s.hwnd) return;
+  g->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &s.dc);
+  if (!s.dc) return;
+  s.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  s.dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &s.brush);
+  g->dcompDevice->CreateTargetForHwnd(s.hwnd, TRUE, &s.dcompTarget);
+  g->dcompDevice->CreateVisual(&s.dcompVisual);
+  if (s.dcompTarget) s.dcompTarget->SetRoot(s.dcompVisual);
+}
+
+void resizeCompSurface(CompSurface& s, UINT pxW, UINT pxH) {
+  if (!s.dc || !s.dcompVisual || !g->dxgiFactory || pxW < 1 || pxH < 1) return;
+  if (pxW == s.w && pxH == s.h && s.dpi == s.surfaceDpi && s.swapChain && s.bmp) return;
+
+  s.dc->SetTarget(nullptr);
+  release(s.bmp);
+
+  if (!s.swapChain) {
+    DXGI_SWAP_CHAIN_DESC1 scDesc{};
+    scDesc.Width = pxW;
+    scDesc.Height = pxH;
+    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scDesc.Stereo = FALSE;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.Scaling = DXGI_SCALING_STRETCH;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    if (FAILED(g->dxgiFactory->CreateSwapChainForComposition(g->dxgiDevice, &scDesc, nullptr,
+                                                             &s.swapChain))) {
+      return;
+    }
+    s.dcompVisual->SetContent(s.swapChain);
+    g->dcompDevice->Commit();
+  } else if (pxW != s.w || pxH != s.h) {
+    if (FAILED(s.swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
+      release(s.swapChain);
+      s.w = s.h = 0;
+      return;
+    }
+  }
+
+  IDXGISurface* dxgiSurface = nullptr;
+  if (SUCCEEDED(s.swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface)))) {
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), s.dpi,
+        s.dpi);
+    s.dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &s.bmp);
+    release(dxgiSurface);
+  }
+  if (s.bmp) {
+    s.w = pxW;
+    s.h = pxH;
+    s.surfaceDpi = s.dpi;
+  }
+}
+
+// Points the shared D2D drawing helpers (fillRound/drawText/…) at the given surface, runs the
+// draw callback, then restores them. Returns false when the surface could not be drawn to.
+template <typename DrawFn>
+bool drawOnCompSurface(CompSurface& s, DrawFn&& draw) {
+  createCompDeviceResources(s);
+  if (!s.dc || !s.dcompVisual) return false;
+  RECT rc{};
+  GetClientRect(s.hwnd, &rc);
+  UINT pxW = (UINT)std::max<LONG>(1, rc.right - rc.left);
+  UINT pxH = (UINT)std::max<LONG>(1, rc.bottom - rc.top);
+  resizeCompSurface(s, pxW, pxH);
+  if (!s.bmp) return false;
+
+  ID2D1DeviceContext* savedDc = g->dc;
+  ID2D1SolidColorBrush* savedBrush = g->brush;
+  D2D1_SIZE_F savedClient = g->clientDip;
+  float savedDpi = g->dpi;
+  g->dc = s.dc;
+  g->brush = s.brush;
+  float scale = s.dpi / 96.0f;
+  g->clientDip = D2D1::SizeF(pxW / scale, pxH / scale);
+  g->dpi = s.dpi;
+
+  s.dc->SetTarget(s.bmp);
+  s.dc->SetDpi(s.dpi, s.dpi);
+  s.dc->BeginDraw();
+  s.dc->SetTransform(D2D1::Matrix3x2F::Identity());
+  s.dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+  draw();
+  HRESULT hr = s.dc->EndDraw();
+  s.dc->SetTarget(nullptr);
+
+  g->dc = savedDc;
+  g->brush = savedBrush;
+  g->clientDip = savedClient;
+  g->dpi = savedDpi;
+
+  if (FAILED(hr)) {
+    release(s.bmp);
+    release(s.swapChain);
+    s.w = s.h = 0;
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+    return false;
+  }
+  s.swapChain->Present(0, 0);
+  return true;
+}
+
+void paintPopup() {
+  drawOnCompSurface(g->popupSurface, [] {
+    layoutResultPopup();
+    paintResultPopup();
+  });
+}
+
+void showResultPopupWindow() {
+  if (!g->popupHwnd) return;
+  g->popupSurface.dpi = (float)GetDpiForWindow(g->popupHwnd);
+  if (g->popupSurface.dpi <= 0.0f) g->popupSurface.dpi = g->dpi;
+  float scale = g->popupSurface.dpi / 96.0f;
+  const int w = (int)std::lround((kPopupCardW + kPopupMargin * 2.0f) * scale);
+  const int h = (int)std::lround((kPopupCardH + kPopupMargin * 2.0f) * scale);
+  layoutResultPopup();
+
+  // Center on the monitor under the cursor (or over the main window when it is visible).
+  RECT anchor{};
+  HMONITOR mon = nullptr;
+  if (IsWindowVisible(g->hwnd) && !IsIconic(g->hwnd)) {
+    GetWindowRect(g->hwnd, &anchor);
+    mon = MonitorFromWindow(g->hwnd, MONITOR_DEFAULTTONEAREST);
+  } else {
+    POINT pt{};
+    GetCursorPos(&pt);
+    mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi)) anchor = mi.rcWork;
+  }
+  MONITORINFO mi{sizeof(mi)};
+  RECT work = anchor;
+  if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+  int x = work.left + ((work.right - work.left) - w) / 2;
+  int y = work.top + ((work.bottom - work.top) - h) / 2;
+
+  SetWindowPos(g->popupHwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+  SetForegroundWindow(g->popupHwnd);
+  SetFocus(g->popupHwnd);
+  InvalidateRect(g->popupHwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      BeginPaint(hwnd, &ps);
+      paintPopup();
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_DPICHANGED: {
+      g->popupSurface.dpi = (float)HIWORD(wParam);
+      const RECT* r = reinterpret_cast<const RECT*>(lParam);
+      SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (!g->popupTrackingMouse) {
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        g->popupTrackingMouse = true;
+      }
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      D2D1_POINT_2F dp = popupPxToDip(pt);
+      int h = hitExportDialogElement(dp.x, dp.y);
+      bool dirty = (h != g->popupHot);
+      g->popupHot = h;
+      if (h >= kExpHitOptionBase && h < kExpHitOptionBase + kExportOptionCount) {
+        int idx = h - kExpHitOptionBase;
+        if (idx != g->popupSelected) {
+          g->popupSelected = idx;
+          dirty = true;
+        }
+      }
+      if (dirty) InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_MOUSELEAVE: {
+      g->popupTrackingMouse = false;
+      if (g->popupHot != kExpHitNone) {
+        g->popupHot = kExpHitNone;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_LBUTTONDOWN: {
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      D2D1_POINT_2F dp = popupPxToDip(pt);
+      int b = hitExportDialogElement(dp.x, dp.y);
+      if (b != kExpHitNone) {
+        g->popupDown = b;
+        g->popupHot = b;
+        if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
+          g->popupSelected = b - kExpHitOptionBase;
+        }
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (!ptInRect(g->popupRect, dp.x, dp.y)) {
+        closeResultPopup();
+      }
+      return 0;
+    }
+    case WM_LBUTTONUP: {
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      D2D1_POINT_2F dp = popupPxToDip(pt);
+      int b = hitExportDialogElement(dp.x, dp.y);
+      int down = g->popupDown;
+      g->popupDown = kExpHitNone;
+      ReleaseCapture();
+      if (b != kExpHitNone && b == down) {
+        if (b == kExpHitClose) {
+          closeResultPopup();
+        } else if (b == kExpHitViewResult) {
+          closeResultPopup();
+          showMainWindow();
+        } else if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
+          executeExportDialogOption(b - kExpHitOptionBase);
+        }
+      }
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_CAPTURECHANGED:
+      g->popupDown = kExpHitNone;
+      return 0;
+    case WM_KEYDOWN: {
+      if (wParam == VK_ESCAPE) {
+        closeResultPopup();
+      } else if (wParam == VK_UP) {
+        g->popupSelected = (g->popupSelected + kExportOptionCount - 1) % kExportOptionCount;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (wParam == VK_DOWN) {
+        g->popupSelected = (g->popupSelected + 1) % kExportOptionCount;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (wParam == VK_RETURN) {
+        executeExportDialogOption(g->popupSelected);
+      } else if (wParam >= '1' && wParam < (WPARAM)('1' + kExportOptionCount)) {
+        executeExportDialogOption((int)(wParam - '1'));
+      } else if (wParam >= VK_NUMPAD1 && wParam < (WPARAM)(VK_NUMPAD1 + kExportOptionCount)) {
+        executeExportDialogOption((int)(wParam - VK_NUMPAD1));
+      }
+      return 0;
+    }
+    case WM_NCHITTEST: {
+      // The card body drags the popup (it is a real top-level window now); interactive
+      // elements and the transparent margin stay client area.
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      ScreenToClient(hwnd, &pt);
+      D2D1_POINT_2F dp = popupPxToDip(pt);
+      if (!ptInRect(g->popupRect, dp.x, dp.y)) return HTCLIENT;
+      if (hitExportDialogElement(dp.x, dp.y) != kExpHitNone) return HTCLIENT;
+      return HTCAPTION;
+    }
+    case WM_NCLBUTTONDBLCLK:
+      return 0;  // the card body is a drag handle, not a maximize target
+    case WM_SETCURSOR: {
+      POINT pt{};
+      GetCursorPos(&pt);
+      ScreenToClient(hwnd, &pt);
+      D2D1_POINT_2F dp = popupPxToDip(pt);
+      SetCursor(hitExportDialogElement(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
+                                                   : LoadCursorW(nullptr, IDC_ARROW));
+      return TRUE;
+    }
+    case WM_CLOSE:
+      closeResultPopup();
+      return 0;
+    case WM_DESTROY:
+      return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void createResultPopupWindow() {
+  if (g->popupHwnd) return;
+  static bool registered = false;
+  if (!registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = popupProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kPopupClassName;
+    RegisterClassExW(&wc);
+    registered = true;
+  }
+  // Unowned top-level window: it must stay visible even while the main window is hidden in the
+  // tray, so it is not an owned window (which Windows hides together with its owner). It is a
+  // tool window so it does not add a second taskbar entry next to the main window.
+  g->popupHwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, kPopupClassName,
+                                 L"识别完成", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                                 GetModuleHandleW(nullptr), nullptr);
+  if (!g->popupHwnd) return;
+  g->popupSurface.hwnd = g->popupHwnd;
+  g->popupSurface.dpi = (float)GetDpiForWindow(g->popupHwnd);
+  if (g->popupSurface.dpi <= 0.0f) g->popupSurface.dpi = g->dpi;
+  BOOL dark = g->dark ? TRUE : FALSE;
+  DwmSetWindowAttribute(g->popupHwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+  int corner = kCornerRound;
+  DwmSetWindowAttribute(g->popupHwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
+}
+
 void openCloseDialog() {
   if (g->closeDialogOpen) return;
-  g->exportDialogOpen = false;
+  closeResultPopup();
   g->closeDialogOpen = true;
   g->closeDialogHot = 0;
   g->closeDialogDown = 0;
@@ -4620,39 +4990,43 @@ void openCloseDialog() {
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-void closeExportDialog() {
-  g->exportDialogOpen = false;
-  g->exportDialogReturnToTray = false;
-  g->exportDialogHot = kExpHitNone;
-  g->exportDialogDown = kExpHitNone;
-  InvalidateRect(g->hwnd, nullptr, FALSE);
+void closeResultPopup() {
+  if (!g->resultPopupOpen) return;
+  g->resultPopupOpen = false;
+  g->popupReturnToTray = false;
+  g->popupHot = kExpHitNone;
+  g->popupDown = kExpHitNone;
+  if (g->popupHwnd) ShowWindow(g->popupHwnd, SW_HIDE);
+  // Hand focus back to the main window when it is on screen; when the popup was summoned from
+  // the tray and the main window is hidden, leave focus where it is.
+  if (g->hwnd && IsWindowVisible(g->hwnd) && !IsIconic(g->hwnd)) SetForegroundWindow(g->hwnd);
 }
 
-void openExportDialog(bool returnToTray) {
+void openResultPopup(bool returnToTray) {
   if (g->grid.empty()) return;
   g->closeDialogOpen = false;
   if (g->settingsOpen) closeSettings();
-  g->exportDialogOpen = true;
-  g->exportDialogReturnToTray = returnToTray;
-  g->exportDialogHot = kExpHitNone;
-  g->exportDialogDown = kExpHitNone;
-  g->exportDialogSelected = 0;
+  g->popupReturnToTray = returnToTray;
+  g->popupHot = kExpHitNone;
+  g->popupDown = kExpHitNone;
+  g->popupSelected = 0;
   g->openCombo = -1;
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
     g->focusEdit = -1;
     KillTimer(g->hwnd, kCaretTimerId);
   }
-  layoutUI();
-  SetForegroundWindow(g->hwnd);
-  SetFocus(g->hwnd);
+  createResultPopupWindow();
+  if (!g->popupHwnd) return;
+  g->resultPopupOpen = true;
+  showResultPopupWindow();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 void executeExportDialogOption(int idx) {
   if (idx < 0 || idx >= kExportOptionCount) return;
-  const bool returnToTray = g->exportDialogReturnToTray;
-  closeExportDialog();
+  const bool returnToTray = g->popupReturnToTray;
+  closeResultPopup();
   switch (idx) {
     case kExportCopyTsv:
       copyTableAsTsv();
@@ -4875,6 +5249,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->clientDip = D2D1::SizeF((rc.right - rc.left) / scale, (rc.bottom - rc.top) / scale);
       layoutUI();
 
+      // The result popup lives in its own top-level window; create it up front (hidden) so the
+      // first recognition can reveal it without a visible creation delay.
+      createResultPopupWindow();
+
       // System tray + global hotkey (Ctrl+Win+V by default). Both stay live while the window is
       // hidden in the tray; the hotkey converts the newest clipboard image to a table.
       applyGlobalHotkey();
@@ -4893,10 +5271,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       // Never destroy directly: if a modal is open close it first, else ask minimize/exit.
       if (g->settingsOpen) {
         closeSettings();
-        return 0;
-      }
-      if (g->exportDialogOpen) {
-        closeExportDialog();
         return 0;
       }
       if (!g->closeDialogOpen) openCloseDialog();
@@ -5009,7 +5383,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen) return HTCLIENT;  // modal: no drag / resize
+      if (g->closeDialogOpen || g->settingsOpen) return HTCLIENT;  // modal: no drag / resize
 
       if (!IsZoomed(hwnd)) {
         const float border = 6.0f;
@@ -5108,20 +5482,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           g->closeDialogHot = h;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
-        return 0;
-      }
-      if (g->exportDialogOpen) {
-        int h = hitExportDialogElement(dp.x, dp.y);
-        bool dirty = (h != g->exportDialogHot);
-        g->exportDialogHot = h;
-        if (h >= kExpHitOptionBase && h < kExpHitOptionBase + kExportOptionCount) {
-          int idx = h - kExpHitOptionBase;
-          if (idx != g->exportDialogSelected) {
-            g->exportDialogSelected = idx;
-            dirty = true;
-          }
-        }
-        if (dirty) InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
       if (g->settingsOpen) {
@@ -5296,21 +5656,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
-      if (g->exportDialogOpen) {
-        int b = hitExportDialogElement(dp.x, dp.y);
-        if (b != kExpHitNone) {
-          g->exportDialogDown = b;
-          g->exportDialogHot = b;
-          if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
-            g->exportDialogSelected = b - kExpHitOptionBase;
-          }
-          InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (!ptInRect(g->exportDialogRect, dp.x, dp.y)) {
-          closeExportDialog();
-        }
-        return 0;
-      }
-
       if (g->settingsOpen) {
         if (!ptInRect(g->settingsRect, dp.x, dp.y)) {
           closeSettings();
@@ -5450,7 +5795,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONDBLCLK: {
-      if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen) return 0;
+      if (g->closeDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
@@ -5483,25 +5828,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
           } else if (b == 3) {
             g->closeDialogOpen = false;
-          }
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-      }
-      if (g->exportDialogOpen) {
-        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        D2D1_POINT_2F dp = clientPxToDip(pt);
-        int b = hitExportDialogElement(dp.x, dp.y);
-        int down = g->exportDialogDown;
-        g->exportDialogDown = kExpHitNone;
-        ReleaseCapture();
-        if (b != kExpHitNone && b == down) {
-          if (b == kExpHitClose || b == kExpHitViewResult) {
-            closeExportDialog();
-            return 0;
-          } else if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
-            executeExportDialogOption(b - kExpHitOptionBase);
-            return 0;
           }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -5560,7 +5886,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CAPTURECHANGED:
       g->activeCtrl = -1;
       g->closeDialogDown = 0;
-      g->exportDialogDown = kExpHitNone;
+      g->popupDown = kExpHitNone;
       g->settingsDown = kSetHitNone;
       g->splitterDragging = false;
       g->panningPreview = false;
@@ -5570,7 +5896,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_MOUSEWHEEL: {
-      if (g->closeDialogOpen || g->exportDialogOpen || g->settingsOpen) return 0;
+      if (g->closeDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -5647,25 +5973,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == VK_RETURN) {
           minimizeToTray();
-        }
-        return 0;
-      }
-      if (g->exportDialogOpen) {
-        if (wParam == VK_ESCAPE) {
-          closeExportDialog();
-        } else if (wParam == VK_UP) {
-          g->exportDialogSelected =
-              (g->exportDialogSelected + kExportOptionCount - 1) % kExportOptionCount;
-          InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (wParam == VK_DOWN) {
-          g->exportDialogSelected = (g->exportDialogSelected + 1) % kExportOptionCount;
-          InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (wParam == VK_RETURN) {
-          executeExportDialogOption(g->exportDialogSelected);
-        } else if (wParam >= '1' && wParam < (WPARAM)('1' + kExportOptionCount)) {
-          executeExportDialogOption((int)(wParam - '1'));
-        } else if (wParam >= VK_NUMPAD1 && wParam < (WPARAM)(VK_NUMPAD1 + kExportOptionCount)) {
-          executeExportDialogOption((int)(wParam - VK_NUMPAD1));
         }
         return 0;
       }
@@ -5840,15 +6147,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                                    : LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
       }
-      if (g->exportDialogOpen) {
-        POINT pt{};
-        GetCursorPos(&pt);
-        ScreenToClient(hwnd, &pt);
-        D2D1_POINT_2F dp = clientPxToDip(pt);
-        SetCursor(hitExportDialogElement(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
-                                                     : LoadCursorW(nullptr, IDC_ARROW));
-        return TRUE;
-      }
       if (g->settingsOpen) {
         POINT pt{};
         GetCursorPos(&pt);
@@ -5925,8 +6223,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));
         }
       }
-      // Global-hotkey flow: surface the Fluent Quick Export Chooser modal so the user can
-      // pick any export target (TSV clipboard, WPS, XLSX) or inspect the recognized table.
+      // Global-hotkey flow: surface the export chooser as its own standalone window so it
+      // never brings the main window along with it.
       if (g->showExportDialogAfterRun) {
         const bool fromTray = g->hotkeyTriggeredFromTray;
         g->showExportDialogAfterRun = false;
@@ -5934,8 +6232,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g->grid.empty()) {
           showTrayBalloon(L"表格识别工具", L"未识别出有效表格内容。");
         } else {
-          if (fromTray) showMainWindow();
-          openExportDialog(fromTray);
+          openResultPopup(fromTray);
         }
       }
       return 0;
@@ -6013,6 +6310,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (g->dropTarget) {
         g->dropTarget->Release();
         g->dropTarget = nullptr;
+      }
+      if (g->popupHwnd) {
+        DestroyWindow(g->popupHwnd);
+        g->popupHwnd = nullptr;
       }
       PostQuitMessage(0);
       return 0;
