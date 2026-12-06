@@ -86,6 +86,14 @@ constexpr int kTrayIconId = 1;
 constexpr int kTrayMenuShow = 9001;
 constexpr int kTrayMenuHotkey = 9002;
 constexpr int kTrayMenuExit = 9003;
+constexpr int kTrayMenuSettings = 9004;
+
+// Default global hotkey (Ctrl+Win+V) and its registry value names under kSettingsKey.
+constexpr UINT kDefaultHotkeyMods = MOD_CONTROL | MOD_WIN;
+constexpr UINT kDefaultHotkeyVk = 'V';
+constexpr const wchar_t* kHotkeyModsValue = L"HotkeyMods";
+constexpr const wchar_t* kHotkeyVkValue = L"HotkeyVk";
+constexpr const wchar_t* kHotkeyEnabledValue = L"HotkeyEnabled";
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
@@ -122,6 +130,7 @@ constexpr int kCtrlInfoCopy = 115;
 constexpr int kCtrlSendToWps = 116;
 constexpr int kCtrlPinToggle = 117;
 constexpr int kCtrlAbout = 122;
+constexpr int kCtrlSettings = 123;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -472,6 +481,7 @@ enum class IconKind {
   Eye,
   EyeOff,
   Check,
+  Settings,
 };
 
 struct Ctrl {
@@ -605,6 +615,9 @@ struct AppState {
   NOTIFYICONDATAW trayIcon{};
   bool trayAdded = false;
   bool hotkeyRegistered = false;
+  UINT hotkeyMods = kDefaultHotkeyMods;  // configurable, persisted to the registry
+  UINT hotkeyVk = kDefaultHotkeyVk;
+  bool hotkeyEnabled = true;
   bool autoCopyAfterRun = false;   // hotkey flow: copy the table to the clipboard on done
   bool firstTrayTipShown = false;
   bool closeDialogOpen = false;
@@ -613,6 +626,20 @@ struct AppState {
   D2D1_RECT_F closeDialogRect{};
   D2D1_RECT_F closeDialogMinBtn{};
   D2D1_RECT_F closeDialogExitBtn{};
+
+  // Settings (快捷键设置) modal.
+  bool settingsOpen = false;
+  bool capturingHotkey = false;    // armed: the next key combination is captured
+  std::wstring hotkeyError;        // inline validation message
+  int settingsHot = 0;             // 0 none, 1 field, 2 reset, 3 toggle, 4 done
+  int settingsDown = 0;
+  D2D1_RECT_F settingsRect{};
+  D2D1_RECT_F settingsHotkeyField{};
+  D2D1_RECT_F settingsResetBtn{};
+  D2D1_RECT_F settingsToggleTrack{};
+  D2D1_RECT_F settingsToggleRow{};  // clickable label + switch
+  D2D1_RECT_F settingsDoneBtn{};
+  D2D1_RECT_F settingsListTop{};    // top-left anchor of the in-app shortcut list
 
   // Result DataGrid
   std::vector<std::vector<std::string>> grid;
@@ -697,10 +724,12 @@ tr::AppConfig g_config;
 
 // Forward declarations
 void layoutUI();
+void layoutModals();
 void loadImageFromPath(const std::wstring& path);
 void ensureAnimTimer();
 void setInfoBar(InfoSeverity sev, const std::wstring& msg);
 void syncControlStates();
+std::wstring hotkeyToString(UINT mods, UINT vk);
 
 // ---------------------------------------------------------------------------
 // OLE IDropTarget for Real-Time Fluent Drag-Over Feedback
@@ -1146,6 +1175,21 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       D2D1::Point2F(cx + h * 0.62f, cy - h * 0.5f), g->brush, sw, st);
       break;
     }
+    case IconKind::Settings: {
+      // Gear: outer ring + centre hole + eight short radial teeth.
+      float r = h * 0.60f;
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), g->brush, sw, st);
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.40f, r * 0.40f), g->brush, sw,
+                         st);
+      for (int i = 0; i < 8; ++i) {
+        float a = (float)i * kPi / 4.0f;
+        float c = std::cos(a), s = std::sin(a);
+        g->dc->DrawLine(D2D1::Point2F(cx + c * r, cy + s * r),
+                        D2D1::Point2F(cx + c * (r + h * 0.26f), cy + s * (r + h * 0.26f)),
+                        g->brush, sw, st);
+      }
+      break;
+    }
     default:
       break;
   }
@@ -1216,6 +1260,7 @@ void initControls() {
   addBtn(kCtrlPinToggle, L"", BtnVariant::Subtle, IconKind::Pin);
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
   addBtn(kCtrlAbout, L"", BtnVariant::Subtle, IconKind::Info);
+  addBtn(kCtrlSettings, L"", BtnVariant::Subtle, IconKind::Settings);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
@@ -1322,6 +1367,10 @@ void layoutUI() {
   }
   if (Ctrl* c = findCtrl(kCtrlAbout)) {
     c->rect = D2D1::RectF(g->layout.capMin.left - 114.0f, 6.0f, g->layout.capMin.left - 80.0f,
+                          titleH - 6.0f);
+  }
+  if (Ctrl* c = findCtrl(kCtrlSettings)) {
+    c->rect = D2D1::RectF(g->layout.capMin.left - 152.0f, 6.0f, g->layout.capMin.left - 118.0f,
                           titleH - 6.0f);
   }
 
@@ -1446,20 +1495,47 @@ void layoutUI() {
   g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
   g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
 
-  // Close-confirmation dialog: a centered Fluent modal over the whole window.
-  const float dlgW = 430.0f, dlgH = 186.0f;
-  const float dcx = W * 0.5f, dcy = H * 0.5f;
-  g->closeDialogRect =
-      D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
-  const float bH = 32.0f, bGap = 8.0f, bPadR = 20.0f, bPadB = 18.0f;
-  const float btnBottom = g->closeDialogRect.bottom - bPadB;
-  const float btnRight = g->closeDialogRect.right - bPadR;
-  const float minW = 128.0f, exitW = 96.0f;
-  g->closeDialogMinBtn = D2D1::RectF(btnRight - minW, btnBottom - bH, btnRight, btnBottom);
-  g->closeDialogExitBtn = D2D1::RectF(btnRight - minW - bGap - exitW, btnBottom - bH,
-                                      btnRight - minW - bGap, btnBottom);
+  layoutModals();
 
   syncControlStates();
+}
+
+// Centred Fluent modals. Computed from the current client size so they stay centred and fit
+// regardless of when DPI/exact dimensions settle (layoutUI and paint both call this).
+void layoutModals() {
+  const float W = g->clientDip.width, H = g->clientDip.height;
+  if (W < 10.0f || H < 10.0f) return;
+
+  // Close-confirmation dialog.
+  {
+    const float dlgW = 430.0f, dlgH = 186.0f;
+    const float dcx = W * 0.5f, dcy = H * 0.5f;
+    D2D1_RECT_F& d = g->closeDialogRect;
+    d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
+    const float bH = 32.0f, bGap = 8.0f, bPadR = 20.0f, bPadB = 18.0f;
+    const float btnBottom = d.bottom - bPadB, btnRight = d.right - bPadR;
+    const float minW = 128.0f, exitW = 96.0f;
+    g->closeDialogMinBtn = D2D1::RectF(btnRight - minW, btnBottom - bH, btnRight, btnBottom);
+    g->closeDialogExitBtn = D2D1::RectF(btnRight - minW - bGap - exitW, btnBottom - bH,
+                                        btnRight - minW - bGap, btnBottom);
+  }
+
+  // Settings dialog: clamp to leave a margin so it always fits the window.
+  {
+    const float setW = std::min(600.0f, W - 40.0f);
+    const float setH = std::min(470.0f, H - 40.0f);
+    const float scx = W * 0.5f, scy = H * 0.5f;
+    D2D1_RECT_F& sr = g->settingsRect;
+    sr = D2D1::RectF(scx - setW * 0.5f, scy - setH * 0.5f, scx + setW * 0.5f, scy + setH * 0.5f);
+    const float L = sr.left, T = sr.top, R = sr.right;
+    g->settingsHotkeyField = D2D1::RectF(L + 24.0f, T + 104.0f, L + 344.0f, T + 144.0f);
+    g->settingsResetBtn = D2D1::RectF(L + 356.0f, T + 104.0f, L + 452.0f, T + 144.0f);
+    g->settingsToggleTrack = D2D1::RectF(R - 66.0f, T + 114.0f, R - 24.0f, T + 134.0f);
+    g->settingsToggleRow = D2D1::RectF(R - 130.0f, T + 104.0f, R - 24.0f, T + 144.0f);
+    g->settingsDoneBtn =
+        D2D1::RectF(R - 120.0f, sr.bottom - 50.0f, R - 24.0f, sr.bottom - 18.0f);
+    g->settingsListTop = D2D1::RectF(L + 24.0f, T + 218.0f, R - 24.0f, T + 407.0f);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2194,7 +2270,7 @@ void paintTitleBar() {
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float pillMaxRight = g->layout.capMin.left - 122.0f;  // leave room for the About icon
+    float pillMaxRight = g->layout.capMin.left - 160.0f;  // leave room for the About/Settings icons
     if (pillMaxRight > 200.0f) {
       float pillW = std::min(pillMaxRight - 166.0f, 24.0f + (float)fname.size() * 7.8f);
       D2D1_RECT_F pill = D2D1::RectF(166.0f, midY - 11.0f, 166.0f + pillW, midY + 11.0f);
@@ -2911,6 +2987,135 @@ void paintCloseDialog() {
               g->closeDialogDown == 1 && g->closeDialogHot == 1);
 }
 
+void paintSettings() {
+  if (!g->settingsOpen) return;
+  const D2D1_RECT_F& d = g->settingsRect;
+  const float L = d.left, T = d.top, R = d.right;
+  const bool dark = g->dark;
+
+  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
+            rgba(0, 0, 0, dark ? 0.55f : 0.42f));
+  for (int k = 14; k >= 1; --k) {
+    float s = (float)k * 1.6f;
+    fillRound(D2D1::RectF(d.left - s, d.top - s + 4.0f, d.right + s, d.bottom + s + 4.0f),
+              10.0f + s, rgba(0, 0, 0, dark ? 0.022f : 0.016f));
+  }
+  D2D1_COLOR_F card = dark ? rgba(44, 44, 44, 1.0f) : rgba(252, 252, 252, 1.0f);
+  fillRound(d, 8.0f, card);
+  strokeRound(d, 8.0f, 1.0f, g->theme.flyoutStroke);
+
+  drawText(L"快捷键设置", g->fmtDialogTitle,
+           D2D1::RectF(L + 24.0f, T + 16.0f, R - 24.0f, T + 46.0f), g->theme.textPrimary);
+
+  // --- Global hotkey ---
+  drawText(L"全局快捷键", g->fmtSection, D2D1::RectF(L + 24.0f, T + 56.0f, R - 24.0f, T + 80.0f),
+           g->theme.textPrimary);
+  drawText(L"在任意程序中唤起「识别剪贴板图片」。点击输入框后按下新的组合键。", g->fmtCaption,
+           D2D1::RectF(L + 24.0f, T + 80.0f, R - 24.0f, T + 98.0f), g->theme.textTertiary);
+
+  const D2D1_RECT_F& fld = g->settingsHotkeyField;
+  {
+    bool hot = (g->settingsHot == 1) || g->capturingHotkey;
+    D2D1_COLOR_F fill = !g->hotkeyEnabled
+                            ? g->theme.ctrlDisabled
+                            : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
+    fillRound(fld, 5.0f, fill);
+    strokeRound(fld, 5.0f, g->capturingHotkey ? 1.6f : 1.0f,
+                g->capturingHotkey ? g->theme.accent : g->theme.ctrlStroke);
+    std::wstring text = g->capturingHotkey ? L"请按下新的组合键…  (Esc 取消)"
+                                           : hotkeyToString(g->hotkeyMods, g->hotkeyVk);
+    D2D1_COLOR_F col = g->capturingHotkey ? g->theme.accent
+                                          : (g->hotkeyEnabled ? g->theme.textPrimary
+                                                              : g->theme.textDisabled);
+    drawText(text, g->fmtBody,
+             D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 12.0f, fld.bottom), col);
+  }
+
+  auto paintBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool accent, bool hot, bool down) {
+    D2D1_COLOR_F fill, stroke, fg;
+    if (accent) {
+      fill = down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
+      stroke = rgba(0, 0, 0, 0.10f);
+      fg = g->theme.textOnAccent;
+    } else {
+      fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
+      stroke = g->theme.ctrlStroke;
+      fg = g->theme.textPrimary;
+    }
+    fillRound(r, 5.0f, fill);
+    strokeRound(r, 5.0f, 1.0f, stroke);
+    if (!accent) {
+      setBrush(g->theme.ctrlStrokeBottom);
+      g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
+                      D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
+    }
+    drawText(label, g->fmtBodyCenter, r, fg);
+  };
+  paintBtn(g->settingsResetBtn, L"恢复默认", false, g->settingsHot == 2,
+           g->settingsDown == 2 && g->settingsHot == 2);
+
+  // Enable toggle (label + switch).
+  const D2D1_RECT_F& trk = g->settingsToggleTrack;
+  drawText(L"启用", g->fmtBody,
+           D2D1::RectF(g->settingsToggleRow.left, g->settingsToggleRow.top, trk.left - 10.0f,
+                       g->settingsToggleRow.bottom),
+           g->theme.textSecondary);
+  {
+    D2D1_COLOR_F on = g->theme.accent;
+    D2D1_COLOR_F off = dark ? rgba(255, 255, 255, 0.20f) : rgba(0, 0, 0, 0.22f);
+    fillRound(trk, 10.0f, g->hotkeyEnabled ? on : off);
+    float cy = (trk.top + trk.bottom) * 0.5f;
+    float kx = g->hotkeyEnabled ? trk.right - 10.0f : trk.left + 10.0f;
+    setBrush(rgba(255, 255, 255));
+    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 8.0f, 8.0f), g->brush);
+  }
+
+  if (!g->hotkeyError.empty()) {
+    drawText(g->hotkeyError, g->fmtCaption,
+             D2D1::RectF(L + 24.0f, T + 150.0f, R - 24.0f, T + 172.0f), g->theme.errorAccent);
+  }
+
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 180.0f), D2D1::Point2F(R - 24.0f, T + 180.0f),
+                  g->brush, 1.0f);
+
+  // --- Built-in in-app shortcuts (reference) ---
+  drawText(L"应用内快捷键", g->fmtSection,
+           D2D1::RectF(L + 24.0f, T + 190.0f, R - 24.0f, T + 214.0f), g->theme.textPrimary);
+  struct RefRow {
+    const wchar_t* keys;
+    const wchar_t* action;
+  };
+  static const RefRow refs[] = {
+      {L"Ctrl + O", L"打开图片"},
+      {L"Ctrl + V", L"粘贴剪贴板截图"},
+      {L"F5 / Ctrl + Enter", L"开始识别"},
+      {L"Esc", L"取消识别 / 关闭弹层"},
+      {L"Ctrl + S / Ctrl + E", L"导出 XLSX"},
+      {L"Ctrl + C", L"复制选中单元格 / 整张表格"},
+      {L"Ctrl + T", L"聚焦云端 Token 输入框"},
+  };
+  const float rowH = 27.0f;
+  float y = g->settingsListTop.top;
+  for (const RefRow& rr : refs) {
+    drawText(rr.keys, g->fmtBodyStrong, D2D1::RectF(L + 24.0f, y, L + 214.0f, y + rowH),
+             g->theme.textPrimary);
+    drawText(rr.action, g->fmtBody, D2D1::RectF(L + 218.0f, y, R - 24.0f, y + rowH),
+             g->theme.textSecondary);
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(L + 24.0f, y + rowH - 0.5f),
+                    D2D1::Point2F(R - 24.0f, y + rowH - 0.5f), g->brush, 1.0f);
+    y += rowH;
+  }
+
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 414.0f), D2D1::Point2F(R - 24.0f, T + 414.0f),
+                  g->brush, 1.0f);
+
+  paintBtn(g->settingsDoneBtn, L"完成", true, g->settingsHot == 4,
+           g->settingsDown == 4 && g->settingsHot == 4);
+}
+
 void paint() {
   createDeviceResources();
   createTextFormats();
@@ -2922,6 +3127,7 @@ void paint() {
   UINT pxH = (UINT)std::max<LONG>(1, rc.bottom - rc.top);
   float scale = g->dpi / 96.0f;
   g->clientDip = D2D1::SizeF(pxW / scale, pxH / scale);
+  layoutModals();  // keep modal geometry in sync with the actual draw size
 
   resizeSurface(pxW, pxH);
   if (!g->swapChain || !g->backBufferBmp) return;
@@ -2942,6 +3148,7 @@ void paint() {
   paintControls();
   paintComboPopup();
   paintCloseDialog();
+  paintSettings();
 
   HRESULT hr = g->dc->EndDraw();
   g->dc->SetTarget(nullptr);
@@ -2993,6 +3200,15 @@ int hitCloseDialogButton(float x, float y) {
   if (!g->closeDialogOpen) return 0;
   if (ptInRect(g->closeDialogExitBtn, x, y)) return 2;
   if (ptInRect(g->closeDialogMinBtn, x, y)) return 1;
+  return 0;
+}
+
+int hitSettingsElement(float x, float y) {
+  if (!g->settingsOpen) return 0;
+  if (ptInRect(g->settingsHotkeyField, x, y)) return 1;
+  if (ptInRect(g->settingsResetBtn, x, y)) return 2;
+  if (ptInRect(g->settingsToggleRow, x, y)) return 3;
+  if (ptInRect(g->settingsDoneBtn, x, y)) return 4;
   return 0;
 }
 
@@ -3074,6 +3290,184 @@ void updateDpi(HWND hwnd) {
 // ---------------------------------------------------------------------------
 // System Tray, Global Hotkey & Close Confirmation
 // ---------------------------------------------------------------------------
+std::wstring vkToName(UINT vk) {
+  if (vk >= 'A' && vk <= 'Z') return std::wstring(1, (wchar_t)vk);
+  if (vk >= '0' && vk <= '9') return std::wstring(1, (wchar_t)vk);
+  if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+  switch (vk) {
+    case VK_SPACE: return L"Space";
+    case VK_TAB: return L"Tab";
+    case VK_RETURN: return L"Enter";
+    case VK_BACK: return L"Backspace";
+    case VK_LEFT: return L"←";
+    case VK_RIGHT: return L"→";
+    case VK_UP: return L"↑";
+    case VK_DOWN: return L"↓";
+    case VK_HOME: return L"Home";
+    case VK_END: return L"End";
+    case VK_PRIOR: return L"PgUp";
+    case VK_NEXT: return L"PgDn";
+    case VK_INSERT: return L"Insert";
+    case VK_DELETE: return L"Delete";
+    case VK_OEM_1: return L";";
+    case VK_OEM_PLUS: return L"=";
+    case VK_OEM_COMMA: return L",";
+    case VK_OEM_MINUS: return L"-";
+    case VK_OEM_PERIOD: return L".";
+    case VK_OEM_2: return L"/";
+    case VK_OEM_3: return L"`";
+    case VK_OEM_4: return L"[";
+    case VK_OEM_5: return L"\\";
+    case VK_OEM_6: return L"]";
+    case VK_OEM_7: return L"'";
+    default: break;
+  }
+  UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+  wchar_t buf[64] = L"";
+  if (sc && GetKeyNameTextW((LONG)(sc << 16), buf, ARRAYSIZE(buf)) > 0) return buf;
+  return L"?";
+}
+
+std::wstring hotkeyToString(UINT mods, UINT vk) {
+  std::wstring s;
+  auto add = [&](const wchar_t* t) {
+    if (!s.empty()) s += L" + ";
+    s += t;
+  };
+  if (mods & MOD_CONTROL) add(L"Ctrl");
+  if (mods & MOD_ALT) add(L"Alt");
+  if (mods & MOD_SHIFT) add(L"Shift");
+  if (mods & MOD_WIN) add(L"Win");
+  std::wstring key = vkToName(vk);
+  if (!key.empty()) add(key.c_str());
+  return s;
+}
+
+// The global-hotkey configuration is stored per user under kSettingsKey (same key as the
+// cloud token). Missing values fall back to the defaults set on AppState.
+void loadHotkeySettings() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return;
+  auto readDword = [&](const wchar_t* name, DWORD& out) -> bool {
+    DWORD type = 0, size = sizeof(DWORD);
+    if (RegQueryValueExW(key, name, nullptr, &type, (LPBYTE)&out, &size) == ERROR_SUCCESS &&
+        type == REG_DWORD)
+      return true;
+    return false;
+  };
+  DWORD mods = 0, vk = 0, en = 0;
+  if (readDword(kHotkeyModsValue, mods)) g->hotkeyMods = mods;
+  if (readDword(kHotkeyVkValue, vk)) g->hotkeyVk = vk;
+  if (readDword(kHotkeyEnabledValue, en)) g->hotkeyEnabled = (en != 0);
+  RegCloseKey(key);
+}
+
+void saveHotkeySettings() {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS)
+    return;
+  DWORD mods = g->hotkeyMods, vk = g->hotkeyVk, en = g->hotkeyEnabled ? 1 : 0;
+  RegSetValueExW(key, kHotkeyModsValue, 0, REG_DWORD, (const BYTE*)&mods, sizeof(mods));
+  RegSetValueExW(key, kHotkeyVkValue, 0, REG_DWORD, (const BYTE*)&vk, sizeof(vk));
+  RegSetValueExW(key, kHotkeyEnabledValue, 0, REG_DWORD, (const BYTE*)&en, sizeof(en));
+  RegCloseKey(key);
+}
+
+// (Re)registers the configured hotkey. Returns false only when enabled but rejected by the OS
+// (typically because another app already owns that combination).
+bool applyGlobalHotkey() {
+  if (g->hotkeyRegistered) {
+    UnregisterHotKey(g->hwnd, kHotkeyId);
+    g->hotkeyRegistered = false;
+  }
+  if (!g->hotkeyEnabled || g->hotkeyMods == 0 || g->hotkeyVk == 0) return true;
+  g->hotkeyRegistered =
+      RegisterHotKey(g->hwnd, kHotkeyId, g->hotkeyMods | MOD_NOREPEAT, g->hotkeyVk) != FALSE;
+  return g->hotkeyRegistered;
+}
+
+void openSettings() {
+  if (g->settingsOpen) return;
+  g->settingsOpen = true;
+  g->capturingHotkey = false;
+  g->hotkeyError.clear();
+  g->settingsHot = 0;
+  g->settingsDown = 0;
+  g->openCombo = -1;
+  if (g->focusEdit >= 0) {
+    g->controls[g->focusEdit].focused = false;
+    g->focusEdit = -1;
+    KillTimer(g->hwnd, kCaretTimerId);
+  }
+  layoutUI();
+  SetForegroundWindow(g->hwnd);
+  SetFocus(g->hwnd);
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void closeSettings() {
+  g->settingsOpen = false;
+  g->capturingHotkey = false;
+  g->settingsHot = 0;
+  g->settingsDown = 0;
+  // If we were mid-capture the hotkey is unregistered; restore the current configuration.
+  if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void resetHotkeyToDefault() {
+  UINT oldM = g->hotkeyMods, oldV = g->hotkeyVk;
+  bool oldE = g->hotkeyEnabled;
+  g->hotkeyMods = kDefaultHotkeyMods;
+  g->hotkeyVk = kDefaultHotkeyVk;
+  g->hotkeyEnabled = true;
+  g->hotkeyError.clear();
+  g->capturingHotkey = false;
+  if (!applyGlobalHotkey()) {
+    g->hotkeyMods = oldM;
+    g->hotkeyVk = oldV;
+    g->hotkeyEnabled = oldE;
+    applyGlobalHotkey();
+    g->hotkeyError = L"默认快捷键 Ctrl + Win + V 已被其他程序占用。";
+  } else {
+    saveHotkeySettings();
+  }
+}
+
+void toggleHotkeyEnabled() {
+  bool target = !g->hotkeyEnabled;
+  bool old = g->hotkeyEnabled;
+  g->hotkeyEnabled = target;
+  g->hotkeyError.clear();
+  if (target && !applyGlobalHotkey()) {
+    g->hotkeyEnabled = old;
+    applyGlobalHotkey();
+    g->hotkeyError = L"无法启用：该快捷键已被其他程序占用。";
+  } else {
+    saveHotkeySettings();
+  }
+}
+
+void commitCapturedHotkey(UINT mods, UINT vk) {
+  UINT oldM = g->hotkeyMods, oldV = g->hotkeyVk;
+  bool oldE = g->hotkeyEnabled;
+  g->hotkeyMods = mods;
+  g->hotkeyVk = vk;
+  g->hotkeyEnabled = true;
+  if (applyGlobalHotkey()) {
+    g->hotkeyError.clear();
+    g->capturingHotkey = false;
+    saveHotkeySettings();
+  } else {
+    g->hotkeyMods = oldM;
+    g->hotkeyVk = oldV;
+    g->hotkeyEnabled = oldE;
+    applyGlobalHotkey();
+    g->hotkeyError = L"该快捷键已被其他程序占用，请换一个组合。";
+  }
+}
+
 void showMainWindow() {
   if (!g->hwnd) return;
   ShowWindow(g->hwnd, IsIconic(g->hwnd) ? SW_RESTORE : SW_SHOW);
@@ -3118,7 +3512,8 @@ void showTrayMenu() {
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
-  AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片 (Ctrl+Win+V)");
+  AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"快捷键设置…");
+  AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kTrayMenuExit, L"完全退出");
   POINT pt{};
@@ -3256,6 +3651,9 @@ void onCommand(int id) {
         ShellExecuteW(g->hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       }
       break;
+    case kCtrlSettings:
+      openSettings();
+      break;
     case kCtrlPinToggle:
       g->alwaysOnTop = !g->alwaysOnTop;
       SetWindowPos(g->hwnd, g->alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -3335,18 +3733,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       // System tray + global hotkey (Ctrl+Win+V). Both stay live while the window is
       // hidden in the tray; the hotkey converts the newest clipboard image to a table.
       addTrayIcon();
-      g->hotkeyRegistered =
-          RegisterHotKey(hwnd, kHotkeyId, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, 'V') != FALSE;
-      if (!g->hotkeyRegistered) {
+      applyGlobalHotkey();
+      if (g->hotkeyEnabled && !g->hotkeyRegistered) {
         setInfoBar(InfoSeverity::Warning,
-                   L"全局快捷键 Ctrl+Win+V 注册失败（可能已被其他程序占用），"
-                   L"仍可通过托盘菜单识别剪贴板图片。");
+                   L"全局快捷键 " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) +
+                       L" 注册失败（可能已被其他程序占用），可在「快捷键设置」中更换。");
       }
       return 0;
     }
 
     case WM_CLOSE:
-      // Never destroy directly: ask whether to minimize to the tray or fully exit.
+      // Never destroy directly: if a modal is open close it first, else ask minimize/exit.
+      if (g->settingsOpen) {
+        closeSettings();
+        return 0;
+      }
       if (!g->closeDialogOpen) openCloseDialog();
       return 0;
 
@@ -3374,6 +3775,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       switch (LOWORD(wParam)) {
         case kTrayMenuShow:
           showMainWindow();
+          return 0;
+        case kTrayMenuSettings:
+          showMainWindow();
+          openSettings();
           return 0;
         case kTrayMenuHotkey:
           triggerClipboardToTable();
@@ -3448,7 +3853,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      if (g->closeDialogOpen) return HTCLIENT;  // modal: no caption drag / resize
+      if (g->closeDialogOpen || g->settingsOpen) return HTCLIENT;  // modal: no drag / resize
 
       if (!IsZoomed(hwnd)) {
         const float border = 6.0f;
@@ -3470,7 +3875,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (cap == 2) return HTMAXBUTTON;
       if (cap != 0) return HTCLIENT;
 
-      for (int id : {kCtrlAbout, kCtrlPinToggle, kCtrlThemeToggle}) {
+      for (int id : {kCtrlAbout, kCtrlSettings, kCtrlPinToggle, kCtrlThemeToggle}) {
         if (Ctrl* c = findCtrl(id)) {
           if (ptInRect(c->rect, dp.x, dp.y)) return HTCLIENT;
         }
@@ -3545,6 +3950,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int h = hitCloseDialogButton(dp.x, dp.y);
         if (h != g->closeDialogHot) {
           g->closeDialogHot = h;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      if (g->settingsOpen) {
+        int h = hitSettingsElement(dp.x, dp.y);
+        if (h != g->settingsHot) {
+          g->settingsHot = h;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -3701,6 +4114,32 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
+      if (g->settingsOpen) {
+        if (!ptInRect(g->settingsRect, dp.x, dp.y)) {
+          closeSettings();
+          return 0;
+        }
+        int b = hitSettingsElement(dp.x, dp.y);
+        if (b == 1) {
+          g->capturingHotkey = true;
+          g->hotkeyError.clear();
+          // Release the current hotkey so the combo we are about to press arrives as a
+          // normal key event instead of firing the registered hotkey.
+          if (g->hotkeyRegistered) {
+            UnregisterHotKey(hwnd, kHotkeyId);
+            g->hotkeyRegistered = false;
+          }
+          SetFocus(hwnd);
+        } else if (g->capturingHotkey) {
+          g->capturingHotkey = false;
+          if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+        }
+        g->settingsDown = b;
+        g->settingsHot = b;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+
       if (g->openCombo >= 0) {
         int item = hitPopupItem(dp.x, dp.y);
         if (item >= 0) {
@@ -3845,6 +4284,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      if (g->settingsOpen) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        int b = hitSettingsElement(dp.x, dp.y);
+        int down = g->settingsDown;
+        g->settingsDown = 0;
+        ReleaseCapture();
+        if (b && b == down) {
+          if (b == 2) {
+            resetHotkeyToDefault();
+          } else if (b == 3) {
+            toggleHotkeyEnabled();
+          } else if (b == 4) {
+            closeSettings();
+            return 0;
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       int ctrl = g->activeCtrl;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->vThumbDown || g->hThumbDown;
       g->activeCtrl = -1;
@@ -3941,6 +4400,39 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wParam == VK_ESCAPE) {
           g->closeDialogOpen = false;
           InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      if (g->settingsOpen) {
+        if (g->capturingHotkey) {
+          UINT vk = (UINT)wParam;
+          bool isMod = vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                       vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_SHIFT ||
+                       vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LWIN || vk == VK_RWIN;
+          if (vk == VK_ESCAPE) {
+            g->capturingHotkey = false;
+            if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (isMod) return 0;  // wait until a real (non-modifier) key is pressed
+          UINT mods = 0;
+          if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+          if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+          if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+          if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+          if (mods == 0) {
+            g->hotkeyError = L"请使用至少一个修饰键（Ctrl / Alt / Shift / Win）。";
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          commitCapturedHotkey(mods, vk);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+          closeSettings();
+          return 0;
         }
         return 0;
       }
@@ -4071,6 +4563,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         D2D1_POINT_2F dp = clientPxToDip(pt);
         SetCursor(hitCloseDialogButton(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
                                                    : LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+      }
+      if (g->settingsOpen) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        SetCursor(hitSettingsElement(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
+                                                 : LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
       }
       if (LOWORD(lParam) == HTCLIENT) {
@@ -4254,6 +4755,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   OleInitialize(nullptr);
 
   g = new AppState();
+  loadHotkeySettings();  // persisted global-hotkey config (falls back to the defaults)
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
   // before the window is created, since creation builds the combo controls from it.
