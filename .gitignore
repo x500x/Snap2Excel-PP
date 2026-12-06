@@ -3,6 +3,9 @@ build/
 build_cmake/
 out/
 
+# Scratch screenshots dropped in for manual verification
+verify/
+
 # Fetched models (tools/fetch_models.py)
 models/
 
