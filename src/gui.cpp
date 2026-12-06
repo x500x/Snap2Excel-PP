@@ -1997,14 +1997,13 @@ void startRecognition() {
     dirs.cloudModel = wideToUtf8(source);
   }
 
-  // Model folders this run needs on disk. Cell detection + table classification are
-  // always loaded; det/rec are only used for local OCR (cloud mode fetches OCR remotely).
-  // Anything missing is downloaded on demand inside the worker thread.
+  // Model folders this run needs up front: the selected structure, table classification,
+  // and (local OCR only) the selected det/rec. The cell-detection model depends on the
+  // table type, which is only known after classification — so it is downloaded later,
+  // once recognised, and only the wired or wireless variant that is actually used.
   std::vector<std::string> missingModels;
   {
-    std::vector<std::string> required = {structId, "PP-LCNet_x1_0_table_cls",
-                                         "RT-DETR-L_wired_table_cell_det",
-                                         "RT-DETR-L_wireless_table_cell_det"};
+    std::vector<std::string> required = {structId, "PP-LCNet_x1_0_table_cls"};
     if (!dirs.useCloudOcr) {
       required.push_back(detId);
       required.push_back(recId);
@@ -2036,36 +2035,56 @@ void startRecognition() {
   const std::wstring modelsDir = g->modelsDir;
   g->worker = std::thread([dirs, image8, missingModels, modelsDir]() {
     try {
+      auto postProgress = [](int pct, const std::wstring& stage) {
+        auto* copy = new std::wstring(stage);
+        if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, (WPARAM)pct, (LPARAM)copy)) delete copy;
+      };
+
+      tr::ModelCatalog catalog;
+      const bool haveCatalog = tr::loadEmbeddedModelCatalog(catalog);
+
+      // Download the selected/required base models.
       if (!missingModels.empty()) {
-        tr::ModelCatalog catalog;
-        if (!tr::loadEmbeddedModelCatalog(catalog)) {
-          throw std::runtime_error("内置模型清单读取失败");
-        }
+        if (!haveCatalog) throw std::runtime_error("内置模型清单读取失败");
         std::wstring err;
-        auto onFetch = [](int pct, const std::wstring& stage) {
-          auto* copy = new std::wstring(stage);
-          if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, (WPARAM)pct, (LPARAM)copy)) delete copy;
-        };
-        if (!tr::ensureModels(catalog, modelsDir, missingModels, onFetch, &g->cancel, err)) {
+        if (!tr::ensureModels(catalog, modelsDir, missingModels, postProgress, &g->cancel, err)) {
           if (g->cancel) throw tr::Cancelled();
           throw std::runtime_error(wideToUtf8(err));
         }
       }
-      tr::Recognizer rec(dirs);
-      tr::TableResult result = rec.run(
-          image8,
-          [](int pct, const std::wstring& stage) {
-            auto* copy = new std::wstring(stage);
-            if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, (WPARAM)pct, (LPARAM)copy)) delete copy;
-          },
-          &g->cancel);
+
+      // The cell detector is fetched on demand, after classification, for the table type
+      // this image actually uses (wired or wireless) — never both.
+      auto provision = [catalog, haveCatalog, modelsDir, postProgress](
+                           const std::string& cellDir, std::string& error) -> bool {
+        const size_t slash = cellDir.find_last_of("/\\");
+        const std::string id = slash == std::string::npos ? cellDir : cellDir.substr(slash + 1);
+        if (tr::modelDirReady(modelsDir, id)) return true;
+        if (!haveCatalog) {
+          error = "内置模型清单读取失败";
+          return false;
+        }
+        std::wstring werr;
+        if (!tr::ensureModels(catalog, modelsDir, {id}, postProgress, &g->cancel, werr)) {
+          error = wideToUtf8(werr);
+          return false;
+        }
+        return true;
+      };
+
+      tr::Recognizer rec(dirs, provision);
+      tr::TableResult result = rec.run(image8, postProgress, &g->cancel);
       auto* payload = new tr::TableResult(std::move(result));
       if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
     } catch (const tr::Cancelled&) {
       PostMessageW(g->hwnd, WM_APP_CANCELLED, 0, 0);
     } catch (const std::exception& e) {
-      auto* msg = new std::string(e.what());
-      if (!PostMessageW(g->hwnd, WM_APP_ERROR, 0, (LPARAM)msg)) delete msg;
+      if (g->cancel) {
+        PostMessageW(g->hwnd, WM_APP_CANCELLED, 0, 0);
+      } else {
+        auto* msg = new std::string(e.what());
+        if (!PostMessageW(g->hwnd, WM_APP_ERROR, 0, (LPARAM)msg)) delete msg;
+      }
     }
   });
 }

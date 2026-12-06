@@ -38,7 +38,11 @@ class Cancelled {};
 // Owns the loaded models; constructing is the expensive part (~1.5 s).
 class Recognizer {
  public:
-  explicit Recognizer(const ModelDirs& dirs);
+  // Optional: provision a model folder on demand. The GUI uses it to download the
+  // cell-detection model after the table type (wired/wireless) is known, so only the
+  // one actually needed is fetched. Return false and set `error` on failure.
+  using ProvisionFn = std::function<bool(const std::string& modelDir, std::string& error)>;
+  explicit Recognizer(const ModelDirs& dirs, ProvisionFn provision = nullptr);
 
   // Runs the full pipeline on one image. `cancel` may be null. Throws Cancelled or
   // std::runtime_error. Returns cell text as a rectangular grid.

@@ -14,19 +14,20 @@
 namespace tr {
 
 struct Recognizer::Impl {
+  ModelDirs dirs;
+  ProvisionFn provision;
   std::unique_ptr<ClsModel> cls;
   std::unique_ptr<StructModel> structure;
-  std::unique_ptr<CellDetModel> cellWired;
-  std::unique_ptr<CellDetModel> cellWireless;
   std::unique_ptr<OcrPipeline> ocr;
   std::unique_ptr<CloudOcr> cloudOcr;
 };
 
-Recognizer::Recognizer(const ModelDirs& dirs) : impl_(std::make_shared<Impl>()) {
+Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision)
+    : impl_(std::make_shared<Impl>()) {
+  impl_->dirs = dirs;
+  impl_->provision = std::move(provision);
   impl_->cls = std::make_unique<ClsModel>(dirs.tableCls);
   impl_->structure = std::make_unique<StructModel>(dirs.structure);
-  impl_->cellWired = std::make_unique<CellDetModel>(dirs.wiredCell);
-  impl_->cellWireless = std::make_unique<CellDetModel>(dirs.wirelessCell);
   if (dirs.useCloudOcr)
     impl_->cloudOcr = std::make_unique<CloudOcr>(dirs.cloudToken, dirs.cloudModel);
   else
@@ -69,7 +70,16 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   checkCancel(cancel);
 
   report(80, L"单元格检测");
-  CellDetModel& cellModel = (result.tableCls == "wireless_table") ? *impl_->cellWireless : *impl_->cellWired;
+  // Only the cell detector for this table type is needed. Provision (download) it now
+  // that classification has told us which one it is, then load just that model.
+  const std::string& cellDir =
+      (result.tableCls == "wireless_table") ? impl_->dirs.wirelessCell : impl_->dirs.wiredCell;
+  if (impl_->provision) {
+    std::string error;
+    if (!impl_->provision(cellDir, error))
+      throw std::runtime_error(error.empty() ? "单元格检测模型不可用" : error);
+  }
+  CellDetModel cellModel(cellDir);
   std::vector<Box> rawCells = cellModel.detect(bgr, 0.3);
   checkCancel(cancel);
 
