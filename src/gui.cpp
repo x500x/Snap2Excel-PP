@@ -558,6 +558,7 @@ struct AppState {
   // DirectWrite
   IDWriteFactory* dwrite = nullptr;
   IDWriteTextFormat* fmtTitle = nullptr;
+  IDWriteTextFormat* fmtDialogTitle = nullptr;
   IDWriteTextFormat* fmtSection = nullptr;
   IDWriteTextFormat* fmtBody = nullptr;
   IDWriteTextFormat* fmtBodyStrong = nullptr;
@@ -660,6 +661,7 @@ struct AppState {
     }
     release(ellipsisSign);
     release(fmtTitle);
+    release(fmtDialogTitle);
     release(fmtSection);
     release(fmtBody);
     release(fmtBodyStrong);
@@ -870,6 +872,8 @@ void createTextFormats() {
 
   makeFmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
           DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtTitle);
+  makeFmt(17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtDialogTitle);
   makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
           DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtSection);
   makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1443,16 +1447,17 @@ void layoutUI() {
   g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
 
   // Close-confirmation dialog: a centered Fluent modal over the whole window.
-  const float dlgW = 468.0f, dlgH = 200.0f;
+  const float dlgW = 430.0f, dlgH = 186.0f;
   const float dcx = W * 0.5f, dcy = H * 0.5f;
   g->closeDialogRect =
       D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
-  const float bW = 118.0f, bH = 34.0f, bGap = 10.0f, bPadR = 20.0f, bPadB = 18.0f;
+  const float bH = 32.0f, bGap = 8.0f, bPadR = 20.0f, bPadB = 18.0f;
   const float btnBottom = g->closeDialogRect.bottom - bPadB;
   const float btnRight = g->closeDialogRect.right - bPadR;
-  g->closeDialogExitBtn = D2D1::RectF(btnRight - bW, btnBottom - bH, btnRight, btnBottom);
-  g->closeDialogMinBtn = D2D1::RectF(btnRight - bW - bGap - bW, btnBottom - bH,
-                                     btnRight - bW - bGap, btnBottom);
+  const float minW = 128.0f, exitW = 96.0f;
+  g->closeDialogMinBtn = D2D1::RectF(btnRight - minW, btnBottom - bH, btnRight, btnBottom);
+  g->closeDialogExitBtn = D2D1::RectF(btnRight - minW - bGap - exitW, btnBottom - bH,
+                                      btnRight - minW - bGap, btnBottom);
 
   syncControlStates();
 }
@@ -2847,51 +2852,63 @@ void paintCloseDialog() {
   if (!g->closeDialogOpen) return;
   const D2D1_RECT_F& dlg = g->closeDialogRect;
 
-  // Dim scrim over the entire window (Fluent ContentDialog smoke layer).
+  // Dim scrim: strong enough to clearly separate the modal from the window behind.
   fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-            rgba(0, 0, 0, g->dark ? 0.40f : 0.28f));
+            rgba(0, 0, 0, g->dark ? 0.55f : 0.42f));
 
-  // Soft elevation shadow, mirroring the combo flyout.
-  for (int k = 6; k >= 1; --k) {
-    float spread = (float)k * 2.0f;
-    fillRound(D2D1::RectF(dlg.left - spread, dlg.top - spread * 0.5f + 6.0f,
-                          dlg.right + spread, dlg.bottom + spread + 6.0f),
-              12.0f, rgba(0, 0, 0, g->dark ? 0.16f : 0.07f));
+  // Soft drop shadow built from stacked, very-low-alpha rounded rects.
+  for (int k = 14; k >= 1; --k) {
+    float s = (float)k * 1.6f;
+    fillRound(D2D1::RectF(dlg.left - s, dlg.top - s + 4.0f, dlg.right + s, dlg.bottom + s + 4.0f),
+              10.0f + s, rgba(0, 0, 0, g->dark ? 0.022f : 0.016f));
   }
-  fillRound(dlg, 10.0f, g->theme.flyoutFill);
-  strokeRound(dlg, 10.0f, 1.0f, g->theme.flyoutStroke);
 
-  drawText(L"关闭表格识别工具", g->fmtSection,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 18.0f, dlg.right - 24.0f, dlg.top + 44.0f),
+  // Opaque dialog surface (matching the flyout hue so it reads as the same material).
+  D2D1_COLOR_F card = g->dark ? rgba(44, 44, 44, 1.0f) : rgba(252, 252, 252, 1.0f);
+  fillRound(dlg, 8.0f, card);
+  strokeRound(dlg, 8.0f, 1.0f, g->theme.flyoutStroke);
+
+  drawText(L"关闭表格识别工具", g->fmtDialogTitle,
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 18.0f, dlg.right - 24.0f, dlg.top + 46.0f),
            g->theme.textPrimary);
   drawText(L"是否将程序最小化到系统托盘，在后台继续运行？", g->fmtBody,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 54.0f, dlg.right - 24.0f, dlg.top + 78.0f),
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 52.0f, dlg.right - 24.0f, dlg.top + 74.0f),
            g->theme.textSecondary);
   drawText(L"最小化后按 Ctrl + Win + V 可随时识别剪贴板图片。", g->fmtCaption,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 80.0f, dlg.right - 24.0f, dlg.top + 102.0f),
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 76.0f, dlg.right - 24.0f, dlg.top + 96.0f),
            g->theme.textTertiary);
 
-  auto paintDlgBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool destructive, bool hot,
+  // Command-bar divider (WinUI ContentDialog separates content from its commands).
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(dlg.left + 24.0f, dlg.top + 118.0f),
+                  D2D1::Point2F(dlg.right - 24.0f, dlg.top + 118.0f), g->brush, 1.0f);
+
+  auto paintDlgBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool accent, bool hot,
                          bool down) {
     D2D1_COLOR_F fill, stroke, fg;
-    if (destructive) {
-      D2D1_COLOR_F base = g->theme.errorBg;
-      fill = down ? adjustLuminance(base, 0.90f) : (hot ? adjustLuminance(base, 0.95f) : base);
-      stroke = g->theme.errorAccent;
-      fg = g->theme.errorAccent;
+    if (accent) {
+      fill = down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
+      stroke = rgba(0, 0, 0, 0.10f);
+      fg = g->theme.textOnAccent;
     } else {
       fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
       stroke = g->theme.ctrlStroke;
       fg = g->theme.textPrimary;
     }
-    fillRound(r, 6.0f, fill);
-    strokeRound(r, 6.0f, 1.0f, stroke);
+    fillRound(r, 5.0f, fill);
+    strokeRound(r, 5.0f, 1.0f, stroke);
+    if (!accent) {
+      setBrush(g->theme.ctrlStrokeBottom);
+      g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
+                      D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
+    }
     drawText(label, g->fmtBodyCenter, r, fg);
   };
-  paintDlgBtn(g->closeDialogMinBtn, L"最小化到托盘", false, g->closeDialogHot == 1,
-              g->closeDialogDown == 1 && g->closeDialogHot == 1);
-  paintDlgBtn(g->closeDialogExitBtn, L"完全退出", true, g->closeDialogHot == 2,
+  // Left: secondary "完全退出"; right: accent primary "最小化到托盘" (recommended default).
+  paintDlgBtn(g->closeDialogExitBtn, L"完全退出", false, g->closeDialogHot == 2,
               g->closeDialogDown == 2 && g->closeDialogHot == 2);
+  paintDlgBtn(g->closeDialogMinBtn, L"最小化到托盘", true, g->closeDialogHot == 1,
+              g->closeDialogDown == 1 && g->closeDialogHot == 1);
 }
 
 void paint() {
