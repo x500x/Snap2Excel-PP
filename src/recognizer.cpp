@@ -18,22 +18,12 @@ namespace tr {
 struct Recognizer::Impl {
   ModelDirs dirs;
   ProvisionFn provision;
-  std::unique_ptr<ClsModel> cls;
-  std::unique_ptr<StructModel> structure;
-  std::unique_ptr<OcrPipeline> ocr;
-  std::unique_ptr<CloudOcr> cloudOcr;
 };
 
 Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision)
     : impl_(std::make_shared<Impl>()) {
   impl_->dirs = dirs;
   impl_->provision = std::move(provision);
-  impl_->cls = std::make_unique<ClsModel>(dirs.tableCls);
-  impl_->structure = std::make_unique<StructModel>(dirs.structure);
-  if (dirs.useCloudOcr)
-    impl_->cloudOcr = std::make_unique<CloudOcr>(dirs.cloudToken, dirs.cloudModel);
-  else
-    impl_->ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec);
 }
 
 namespace {
@@ -175,18 +165,33 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
 
   TableResult result;
 
+  // Each stage constructs its model on entry and destroys it on exit, so the heavy
+  // predictors never overlap: OCR (det+rec) is gone before the structure model loads,
+  // and all of them are gone before the 100+ MB cell detector is loaded below.
   report(8, L"文本检测与识别");
-  std::vector<OcrBox> ocrBoxes = impl_->cloudOcr
-                                     ? impl_->cloudOcr->run(bgr, progress, cancel)
-                                     : impl_->ocr->run(bgr);
+  std::vector<OcrBox> ocrBoxes;
+  if (impl_->dirs.useCloudOcr) {
+    CloudOcr cloudOcr(impl_->dirs.cloudToken, impl_->dirs.cloudModel);
+    ocrBoxes = cloudOcr.run(bgr, progress, cancel);
+  } else {
+    OcrPipeline ocr(impl_->dirs.det, impl_->dirs.rec);
+    ocrBoxes = ocr.run(bgr);
+  }
   checkCancel(cancel);
 
   report(55, L"表格分类");
-  result.tableCls = impl_->cls->classify(bgr);
+  {
+    ClsModel cls(impl_->dirs.tableCls);
+    result.tableCls = cls.classify(bgr);
+  }
   checkCancel(cancel);
 
   report(65, L"表格结构识别");
-  StructResult structure = impl_->structure->run(bgr);
+  StructResult structure;
+  {
+    StructModel structureModel(impl_->dirs.structure);
+    structure = structureModel.run(bgr);
+  }
   checkCancel(cancel);
 
   report(80, L"单元格检测");
@@ -199,9 +204,13 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
     if (!impl_->provision(cellDir, error))
       throw std::runtime_error(error.empty() ? "单元格检测模型不可用" : error);
   }
+  const int imgW = bgr.cols, imgH = bgr.rows;
   CellDetModel cellModel(cellDir);
   std::vector<Box> rawCells = cellModel.detect(bgr, 0.3);
   checkCancel(cancel);
+  // Nothing below needs the pixels; release the full-size image before the O(N^2)
+  // post-processing so it does not sit in memory alongside the result buffers.
+  bgr.release();
 
   // cells_det_results_nms (IoU 0.3). RT-DETR output is already score-ordered.
   std::vector<Box> cells = rawCells;
@@ -235,7 +244,7 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   std::vector<CellBox> ocrRel;
   {
     double xminT = 0.0, yminT = 0.0;
-    double xmaxT = (double)bgr.cols - 1, ymaxT = (double)bgr.rows - 1;
+    double xmaxT = (double)imgW - 1, ymaxT = (double)imgH - 1;
     for (const auto& ob : ocrBoxes) {
       if (ob.rect.x1 >= xminT && ob.rect.y1 >= yminT && ob.rect.x2 <= xmaxT && ob.rect.y2 <= ymaxT)
         ocrRel.push_back({ob.rect.x1 - xminT, ob.rect.y1 - yminT, ob.rect.x2 - xminT, ob.rect.y2 - yminT});

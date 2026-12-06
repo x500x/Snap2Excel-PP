@@ -104,27 +104,24 @@ inline DetResizeResult detResize(const cv::Mat& src, const DetConfig& cfg) {
 // Build the normalized CHW tensor used by the DB model.
 inline Tensor detPreprocess(const cv::Mat& bgr, const DetConfig& cfg, DetResizeResult* rr) {
   *rr = detResize(bgr, cfg);
-  cv::Mat img = rr->img;
-  // NormalizeImage: alpha = scale/std, beta = -mean/std, per channel (BGR order as in cv2.split)
-  cv::Mat f;
-  img.convertTo(f, CV_32FC3);
+  const cv::Mat& img = rr->img;
+  // Split the 8-bit image and normalize one channel at a time straight into the tensor.
+  // Splitting/converting all three float channels at once (and merging them back) would
+  // hold several full-size float copies at the same time. convertTo(CV_32F) is exact for
+  // 8-bit input, so `ch[c] * alpha + beta` produces the same values as before.
   std::vector<cv::Mat> ch;
-  cv::split(f, ch);
+  cv::split(img, ch);
+  Tensor t;
+  t.shape = {1, 3, img.rows, img.cols};
+  t.data.resize((size_t)3 * img.rows * img.cols);
   for (int c = 0; c < 3; ++c) {
     float alpha = (float)((1.0 / 255.0) / cfg.std_[c]);
     float beta = (float)(-cfg.mean[c] / cfg.std_[c]);
-    ch[c] = ch[c] * alpha + beta;
-  }
-  cv::Mat merged;
-  cv::merge(ch, merged);  // HWC float32
-  Tensor t;
-  t.shape = {1, 3, merged.rows, merged.cols};
-  t.data.resize((size_t)3 * merged.rows * merged.cols);
-  std::vector<cv::Mat> ch2;
-  cv::split(merged, ch2);
-  for (int c = 0; c < 3; ++c) {
-    std::memcpy(t.data.data() + (size_t)c * merged.rows * merged.cols, ch2[c].ptr<float>(),
-                sizeof(float) * (size_t)merged.rows * merged.cols);
+    cv::Mat f;
+    ch[c].convertTo(f, CV_32F);
+    f = f * alpha + beta;
+    std::memcpy(t.data.data() + (size_t)c * img.rows * img.cols, f.ptr<float>(),
+                sizeof(float) * (size_t)img.rows * img.cols);
   }
   return t;
 }
@@ -328,28 +325,24 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg) {
     cv::resize(bgr, resized, cv::Size(resizedW, imgH));
   }
 
-  // (x / 255 - 0.5) / 0.5, in float32 exactly as the Python reference does it.
-  cv::Mat f;
-  resized.convertTo(f, CV_32FC3);
-  for (int y = 0; y < f.rows; ++y) {
-    float* p = f.ptr<float>(y);
-    for (int k = 0; k < f.cols * 3; ++k) {
-      float v = p[k] / 255.0f;
-      v -= 0.5f;
-      v /= 0.5f;
-      p[k] = v;
-    }
-  }
-
+  // (x / 255 - 0.5) / 0.5, in float32 exactly as the Python reference does it. Writing
+  // one channel at a time into the tensor avoids a full float32 HWC copy of the crop.
   Tensor t;
   t.shape = {1, imgC, imgH, imgW};
   t.data.assign((size_t)imgC * imgH * imgW, 0.0f);
   std::vector<cv::Mat> ch;
-  cv::split(f, ch);  // BGR order preserved
+  cv::split(resized, ch);  // BGR order preserved
   for (int c = 0; c < imgC; ++c) {
+    float* dst = t.data.data() + (size_t)c * imgH * imgW;
     for (int y = 0; y < imgH; ++y) {
-      float* row = ch[c].ptr<float>(y);
-      std::memcpy(t.data.data() + ((size_t)c * imgH + y) * imgW, row, sizeof(float) * resizedW);
+      const uchar* src = ch[c].ptr<uchar>(y);
+      float* row = dst + (size_t)y * imgW;
+      for (int x = 0; x < resizedW; ++x) {
+        float v = src[x] / 255.0f;
+        v -= 0.5f;
+        v /= 0.5f;
+        row[x] = v;
+      }
     }
   }
   return t;
@@ -376,8 +369,8 @@ class DetModel {
     Tensor in = detPreprocess(bgr, cfg_, &rr);
     Tensor out = eng_.runSingle(in);
     int oh = out.shape[2], ow = out.shape[3];
-    cv::Mat pred(oh, ow, CV_32FC1);
-    std::memcpy(pred.ptr<float>(), out.data.data(), sizeof(float) * oh * ow);
+    // Wrap the output buffer instead of copying the whole probability map.
+    cv::Mat pred(oh, ow, CV_32FC1, out.data.data());
     return dbPostprocess(pred, rr, cfg_, bgr.cols, bgr.rows, scores);
   }
 
@@ -548,30 +541,26 @@ class StructModel {
     cv::Mat resized;
     cv::resize(bgr, resized, cv::Size(wResize, hResize));
 
-    cv::Mat f;
-    resized.convertTo(f, CV_32FC3);
+    // Normalize one channel at a time into the zero-padded CHW tensor. Splitting the
+    // 8-bit image first (convertTo is exact for uchar) keeps the same values while
+    // avoiding a float HWC copy, merge, padded copy and second split.
     std::vector<cv::Mat> ch;
-    cv::split(f, ch);
-    for (int c = 0; c < 3; ++c) {
-      float alpha = (float)((1.0 / 255.0) / std_[c]);
-      float beta = (float)(-mean_[c] / std_[c]);
-      ch[c] = ch[c] * alpha + beta;
-    }
-    cv::Mat merged;
-    cv::merge(ch, merged);
-
-    // Pad to padSize_ with value 0 (bottom/right).
-    cv::Mat padded = cv::Mat::zeros(padSize_, padSize_, CV_32FC3);
-    merged.copyTo(padded(cv::Rect(0, 0, merged.cols, merged.rows)));
-
+    cv::split(resized, ch);
     Tensor in;
     in.shape = {1, 3, padSize_, padSize_};
     in.data.assign((size_t)3 * padSize_ * padSize_, 0.0f);
-    std::vector<cv::Mat> ch2;
-    cv::split(padded, ch2);
-    for (int c = 0; c < 3; ++c)
-      std::memcpy(in.data.data() + (size_t)c * padSize_ * padSize_, ch2[c].ptr<float>(),
-                  sizeof(float) * (size_t)padSize_ * padSize_);
+    for (int c = 0; c < 3; ++c) {
+      float alpha = (float)((1.0 / 255.0) / std_[c]);
+      float beta = (float)(-mean_[c] / std_[c]);
+      cv::Mat f;
+      ch[c].convertTo(f, CV_32F);
+      f = f * alpha + beta;
+      float* dst = in.data.data() + (size_t)c * padSize_ * padSize_;
+      const int rows = std::min(f.rows, padSize_);
+      const int cols = std::min(f.cols, padSize_);
+      for (int y = 0; y < rows; ++y)
+        std::memcpy(dst + (size_t)y * padSize_, f.ptr<float>(y), sizeof(float) * (size_t)cols);
+    }
 
     auto outs = eng_.run({{"x", in}});
     // outs[0] = bbox (1, T, 8), outs[1] = structure logits (1, T, C)

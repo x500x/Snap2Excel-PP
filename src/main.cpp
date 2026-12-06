@@ -85,7 +85,6 @@ int main(int argc, char** argv) {
   tr::TableResult result;
   try {
     tr::Recognizer recognizer(dirs);
-    auto tInit = std::chrono::steady_clock::now();
 
     result = recognizer.run(args.image, nullptr, nullptr);
     auto tEnd = std::chrono::steady_clock::now();
@@ -96,8 +95,8 @@ int main(int argc, char** argv) {
     auto ms = [](auto a, auto b) {
       return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
     };
-    std::printf("init %lld ms | total %lld ms\n", (long long)ms(t0, tInit),
-                (long long)ms(t0, tEnd));
+    // Models load lazily inside run(), so there is no separate init phase to report.
+    std::printf("total %lld ms\n", (long long)ms(t0, tEnd));
     std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(), result.grid.size(),
                 result.grid.empty() ? 0 : result.grid[0].size());
   } catch (const std::exception& e) {

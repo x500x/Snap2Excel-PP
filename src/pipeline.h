@@ -28,15 +28,16 @@ class ClsModel {
 
   // Returns the label of the argmax score.
   std::string classify(const cv::Mat& bgrIn) {
-    cv::Mat bgr;
-    cv::cvtColor(bgrIn, bgr, cv::COLOR_BGR2RGB);  // ReadImage(format="RGB")
     // ResizeImage resize_short=256, CropImage size=224 (center), Normalize, ToCHW.
-    int h = bgr.rows, w = bgr.cols;
+    // Resizing before the BGR->RGB swap avoids a full-resolution colour copy; resize is
+    // per-channel, so the two operations commute exactly.
+    int h = bgrIn.rows, w = bgrIn.cols;
     double scale = 256.0 / std::min(h, w);
     int hResize = (int)pyRound(h * scale);
     int wResize = (int)pyRound(w * scale);
-    cv::Mat resized;
-    cv::resize(bgr, resized, cv::Size(wResize, hResize));
+    cv::Mat resizedBgr, resized;
+    cv::resize(bgrIn, resizedBgr, cv::Size(wResize, hResize));
+    cv::cvtColor(resizedBgr, resized, cv::COLOR_BGR2RGB);  // ReadImage(format="RGB")
 
     int cw = 224, ch = 224;
     int x1 = std::max(0, (resized.cols - cw) / 2);
@@ -86,13 +87,14 @@ class CellDetModel {
 
   // Returns cell boxes [x1,y1,x2,y2] filtered by score, in original image coordinates.
   std::vector<Box> detect(const cv::Mat& bgrIn, double threshold) {
-    cv::Mat bgr;
-    cv::cvtColor(bgrIn, bgr, cv::COLOR_BGR2RGB);  // ReadImage(format="RGB")
-    int h = bgr.rows, w = bgr.cols;
+    int h = bgrIn.rows, w = bgrIn.cols;
     const int target = 640;
-    // Resize (keep_ratio=False) -> (640, 640); Normalize none; Permute.
-    cv::Mat resized;
-    cv::resize(bgr, resized, cv::Size(target, target), 0, 0, cv::INTER_CUBIC);
+    // Resize (keep_ratio=False) -> (640, 640); Normalize none; Permute. Resizing before
+    // the colour swap keeps a full-resolution copy of the image out of memory; resize is
+    // per-channel, so the result is identical.
+    cv::Mat resizedBgr, resized;
+    cv::resize(bgrIn, resizedBgr, cv::Size(target, target), 0, 0, cv::INTER_CUBIC);
+    cv::cvtColor(resizedBgr, resized, cv::COLOR_BGR2RGB);  // ReadImage(format="RGB")
 
     Tensor img;
     img.shape = {1, 3, target, target};
@@ -173,19 +175,25 @@ inline std::vector<std::vector<cv::Point>> sortQuadBoxes(std::vector<std::vector
 class OcrPipeline {
  public:
   OcrPipeline(const std::string& detDir, const std::string& recDir)
-      : det_(detDir), rec_(recDir) {
-    // Effective params from table_recognition_v2.yaml GeneralOCR TextDetection.
-    det_.config().limitSideLen = 960;
-    det_.config().limitType = "max";
-    det_.config().maxSideLimit = 4000;
-    det_.config().thresh = 0.3;
-    det_.config().boxThresh = 0.4;
-    det_.config().unclipRatio = 1.5;
-  }
+      : detDir_(detDir), recDir_(recDir) {}
 
   std::vector<OcrBox> run(const cv::Mat& bgr) {
-    std::vector<double> scores;
-    auto polys = det_.run(bgr, &scores);
+    // Detection and recognition models are constructed one after the other, never both
+    // alive at once: detection's activation tensors are the largest transient in the
+    // whole pipeline, so the recognizer's weights must not be resident while it runs.
+    std::vector<std::vector<cv::Point>> polys;
+    {
+      DetModel det(detDir_);
+      // Effective params from table_recognition_v2.yaml GeneralOCR TextDetection.
+      det.config().limitSideLen = 960;
+      det.config().limitType = "max";
+      det.config().maxSideLimit = 4000;
+      det.config().thresh = 0.3;
+      det.config().boxThresh = 0.4;
+      det.config().unclipRatio = 1.5;
+      std::vector<double> scores;
+      polys = det.run(bgr, &scores);
+    }
     polys = sortQuadBoxes(polys);
 
     // Crop every poly, sort crops by aspect ratio, recognize, then map back.
@@ -200,8 +208,9 @@ class OcrPipeline {
     std::stable_sort(order.begin(), order.end(),
                      [](const Item& a, const Item& b) { return a.ratio < b.ratio; });
 
+    RecModel rec(recDir_);
     std::vector<RecModel::Result> results(polys.size());
-    for (const auto& it : order) results[it.idx] = rec_.recognize(crops[it.idx]);
+    for (const auto& it : order) results[it.idx] = rec.recognize(crops[it.idx]);
 
     std::vector<OcrBox> out;
     for (int i = 0; i < (int)polys.size(); ++i) {
@@ -223,8 +232,8 @@ class OcrPipeline {
   }
 
  private:
-  DetModel det_;
-  RecModel rec_;
+  std::string detDir_;
+  std::string recDir_;
 };
 
 // ---------------------------------------------------------------------------

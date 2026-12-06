@@ -43,7 +43,9 @@ using ProgressFn = std::function<void(int percent, const std::wstring& stage)>;
 
 class Cancelled {};
 
-// Owns the loaded models; constructing is the expensive part (~1.5 s).
+// Loads each model only for the stage that uses it and frees it afterwards, so the
+// predictors never overlap (the cell detector alone is ~123 MB). Constructing is cheap;
+// the first run pays the model-load time.
 class Recognizer {
  public:
   // Optional: provision a model folder on demand. The GUI uses it to download the

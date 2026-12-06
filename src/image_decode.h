@@ -105,10 +105,12 @@ inline bool decodeWithWic(const std::string& bytes, cv::Mat* bgr) {
     return false;
 
   const UINT stride = w * 3;
-  std::vector<uchar> pixels((size_t)stride * h);
-  if (FAILED(converter->CopyPixels(nullptr, stride, (UINT)pixels.size(), pixels.data())))
+  // Decode straight into the destination Mat's buffer: a temporary pixel vector plus
+  // clone() would hold two full copies of the image at once.
+  cv::Mat decoded((int)h, (int)w, CV_8UC3);
+  if (FAILED(converter->CopyPixels(nullptr, stride, (UINT)((size_t)stride * h), decoded.data)))
     return false;
-  *bgr = cv::Mat((int)h, (int)w, CV_8UC3, pixels.data()).clone();
+  *bgr = decoded;
 
   // Orientation is optional metadata; a format that lacks it simply skips this. OpenCV's
   // imdecode applies the same tag by default, so both paths produce the same pixels.
@@ -134,7 +136,9 @@ inline cv::Mat decodeImageFile(const std::string& utf8Path, std::wstring* why) {
     if (why) *why = L"文件为空（0 字节）";
     return {};
   }
-  const std::vector<uchar> encoded(bytes.begin(), bytes.end());
+  // imdecode accepts a Mat header over the encoded bytes; copying them into a separate
+  // vector first would double the file's memory for the duration of the decode.
+  cv::Mat encoded(1, (int)bytes.size(), CV_8U, bytes.data());
   cv::Mat bgr = cv::imdecode(encoded, cv::IMREAD_COLOR);
   if (bgr.empty()) image_detail::decodeWithWic(bytes, &bgr);
   if (bgr.empty() && why) *why = L"格式不受支持或文件已损坏";
