@@ -77,6 +77,7 @@ constexpr UINT WM_APP_ERROR = WM_APP + 3;
 constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
 constexpr UINT WM_APP_TRAY = WM_APP + 5;
 constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 6;
+constexpr UINT WM_APP_ACTIVATE = WM_APP + 7;  // another launch asks this instance to show itself
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -4780,6 +4781,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       break;
 
+    case WM_APP_ACTIVATE:
+      // Another launch of the exe found us; surface the window (also when hidden in the tray).
+      showMainWindow();
+      return 0;
+
     case WM_APP_TRAY:
       switch (LOWORD(lParam)) {
         case WM_LBUTTONUP:
@@ -5929,6 +5935,35 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   OleInitialize(nullptr);
 
+  const std::wstring imageArg = argValue(lpCmdLine, L"--image");
+
+  // Single instance: a second launch activates the window of the running instance — including
+  // one hidden in the tray — instead of starting a duplicate process. Scripted runs (--image)
+  // are exempt so batch automation can run while the GUI stays open. The mutex is intentionally
+  // left open for the process lifetime; it is released by the OS when the process exits.
+  if (imageArg.empty()) {
+    HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\Snap2Excel-PP-SingleInstance");
+    if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+      HWND existing = nullptr;
+      for (int i = 0; i < 100 && !existing; ++i) {
+        existing = FindWindowW(kClassName, nullptr);
+        if (!existing) Sleep(20);  // first instance may still be creating its window
+      }
+      // No window means the other instance is on its way out; fall through and start normally
+      // rather than leaving the user with nothing.
+      if (existing) {
+        // This process was just launched by the user, so it holds the foreground right; pass
+        // that right to the running instance so it can raise itself out of the tray.
+        DWORD pid = 0;
+        GetWindowThreadProcessId(existing, &pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(existing, WM_APP_ACTIVATE, 0, 0);
+        CloseHandle(instanceMutex);
+        return 0;
+      }
+    }
+  }
+
   g = new AppState();
   loadHotkeySettings();  // persisted global-hotkey config (falls back to the defaults)
 
@@ -5966,7 +6001,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   UpdateWindow(hwnd);
 
   // Optional CLI automation: preload image, optionally run and export, then exit.
-  std::wstring imageArg = argValue(lpCmdLine, L"--image");
   if (!imageArg.empty()) {
     loadImageFromPath(imageArg);
     g->autoExportPath = argValue(lpCmdLine, L"--export");
