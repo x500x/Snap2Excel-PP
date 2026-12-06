@@ -2,21 +2,87 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.3.1%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-Apache%202.0-green)
 
-**Snap2Excel-PP** 是一款基于 Paddle Inference C++ 实现的离线表格图片识别工具。输入表格图片或剪贴板截图，即可输出与 PaddleX / PaddleOCR 逐单元格完全一致的 Excel（`.xlsx`）文件，同时支持一键写入 WPS 或复制为 TSV。项目提供原生 Win32 + Direct2D 图形界面（`Snap2Excel-PP.exe`）与命令行工具（`Snap2Excel-PP-cli.exe`），零 Python 运行时依赖。
+**Snap2Excel-PP** 是一款默认完全离线的 Windows 表格图片识别工具：把截图、照片或剪贴板里的表格，直接变成可编辑的 Excel。底层使用 Paddle Inference C++ 推理，前后处理与 PaddleX / PaddleOCR 逐行对齐，**逐单元格**还原文字、合并单元格、列宽与行高；提供原生 Win32 + Direct2D 图形界面与命令行工具，运行时零 Python 依赖。
 
 | 亮色模式 | 暗色模式 |
 | --- | --- |
 | ![Snap2Excel-PP 图形界面（亮色）](assets/screenshot-light.png) | ![Snap2Excel-PP 图形界面（暗色）](assets/screenshot-dark.png) |
 
-## 核心特性
+> 截图中的输入是一张带标题、双层表头、区域跨行与合计行合并的表格；右侧结果表完整保留了这些合并结构。
 
-- **与 Python 端逐单元格对齐**：基于 Paddle Inference 3.3.1 C++（FP32，无 ONNX 转换、无量化），前后处理与 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 逐行对齐，并采用同版本 OpenCV 5.0.0 保证轮廓、`minAreaRect` 与 `unclip` 数值一致。
-- **开箱即用的 Fluent 风格界面**：Mica / Acrylic 材质背景、自绘标题栏与圆角控件、进度环动画、Direct2D 可滚动结果表；自动跟随系统浅色/深色主题，支持每显示器 DPI 缩放与窗口置顶。
-- **高效输入与多种导出**：支持拖拽图片、文件打开或 `Ctrl+V` 直接粘贴截图（支持 PNG / JPG / BMP / WebP）；识别结果支持 **导出 XLSX**、**写入 WPS** 与 **复制表格 (TSV)**。
-- **保留合并单元格与版面比例**：结构模型预测的 `rowspan` / `colspan` 会写入 XLSX 的合并区域、WPS 的合并单元格以及复制时的 HTML 表格；列宽 / 行高按结构模型给出的单元格几何还原，导出结果与截图版式基本一致。
-- **全局快捷键 + 系统托盘**：在任意程序中按 `Ctrl+Win+V`，即可把剪贴板里最新的图片识别成表格并**自动复制到剪贴板**，直接粘贴进 Excel / WPS；关闭主窗口时可选择**最小化到托盘**在后台继续运行，或**完全退出**。
-- **默认完全离线，按需扩展云端**：本地默认离线运行；也可将文本检测与识别切换至百度 AI Studio 云端 PP-OCRv6 / PP-OCRv5 API，同时保留本地表格结构与单元格检测。
-- **支持命令行与自动化**：内置无依赖 XLSX 写出器，CLI 与 GUI 均支持脚本化批量调用。
+## 快 · 准 · 全 · 美观
+
+### 快：原生 C++，识别链路没有 Python 开销
+
+- **单张约 11–12 秒**：默认模型组合、CPU 推理、端到端（含约 1.4–2.2 秒的引擎初始化）。
+- **批量只加载一次模型**：一次传入多张图片时，模型常驻内存，省去每张 1.4–2.2 秒的初始化；本机实测 4 张 Golden 语料共 42 秒，约 10.5 秒/张。
+- **全局快捷键直达**：任意程序中按 `Ctrl+Win+V`，读取剪贴板最新图片，识别完成后自动把表格复制到剪贴板，直接在 Excel / WPS 里 `Ctrl+V`。
+- **默认离线**：推理运行时与解码器随包分发，模型首次使用时按需下载（也可离线预下载）；识别过程不依赖 Python、不依赖网络，也不需要安装 Visual C++ 运行库。
+
+| 场景 | 实测耗时（CPU，默认模型） |
+| --- | --- |
+| 单张识别（含引擎初始化） | 约 11–12 s |
+| 批量识别（模型常驻，每张） | 约 10.5 s |
+| 引擎初始化 | 1.4–2.2 s |
+
+### 准：与 PaddleX / PaddleOCR 逐单元格对齐
+
+- **同版本推理与图像处理**：Paddle Inference 3.3.1（FP32，无 ONNX 转换、无量化）+ OpenCV 5.0.0，保证轮廓、`minAreaRect`、`unclip` 等数值与 Python 端一致。
+- **逐行对齐前后处理**：以 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 为基准实现，包含文本检测、CTC 识别、表格结构、单元格检测与文本匹配。
+- **Golden Test 不是抽样**：`verify/` 语料逐单元格比对，当前 **4/4 图片、0 mismatched cell(s)**。任一格文字、合并区域或行列结构变化都会被判为回归。
+- **合并与网格异常有兜底**：结构模型漏判 `rowspan`、检测框误合并相邻行、检测框多出一行时，会按检测框与结构 token 的几何关系重建网格，而不是把错误直接写进 Excel。
+
+```text
+== Clipboard_20261206_145958.png
+6 rows x 4 cols, 0 mismatched cell(s)
+== Clipboard_20261206_150103.png
+11 rows x 4 cols, 0 mismatched cell(s)
+== Clipboard_20261206_155229.png
+12 rows x 8 cols, 0 mismatched cell(s)
+== Clipboard_20261206_204203.png
+12 rows x 6 cols, 0 mismatched cell(s)
+4/4 image(s) match, 0 failed
+```
+
+### 全：从截图到可编辑表格的完整链路
+
+| 环节 | 能力 |
+| --- | --- |
+| **输入** | 拖拽、打开文件、`Ctrl+V` 粘贴截图、全局快捷键读取剪贴板；支持 PNG / JPG / BMP / WebP / TIFF / HEIC（需系统已安装解码器），自动应用 EXIF 方向。 |
+| **识别** | 有线 / 无线表格自动分类；文本检测 + 识别；表格结构 `SLANet_plus`；RT-DETR 单元格检测；合并单元格 `rowspan` / `colspan`；列宽 / 行高还原。 |
+| **导出** | 导出 XLSX、一键写入 WPS、复制表格（TSV）、复制带合并信息的 HTML 表格；结果表可直接选中单元格复制。 |
+| **自动化** | CLI 支持单张、多张与路径清单批量识别；`--out-dir` 批量落盘；单张失败不中断整批；有失败时退出码为 `1`。 |
+| **部署** | 默认离线；可选云端 PP-OCRv6 / PP-OCRv5；模型按需自动下载、断点续传、SHA-256 校验；软件自动更新；系统托盘、单实例、卸载脚本。 |
+
+### 美观：原生 Fluent 界面，不套浏览器
+
+- **Win32 + Direct2D + DirectComposition**：Windows 11 上启用 Mica / Acrylic 材质背景，Windows 10 自动回退为不透明背景；自绘标题栏、圆角卡片与控件。
+- **亮色 / 暗色跟随系统**：也可手动切换；支持每显示器 DPI 缩放、窗口置顶。
+- **分阶段进度卡片**：模型加载、图片解码、表格分类、文本检测、文本识别、结构识别等阶段分别展示，不再是一个无反馈的等待条。
+- **图片预览**：适应窗口、1:1 原始尺寸、放大 / 缩小；结果表格支持滚动、单元格选中、双击复制、`Shift+滚轮` 横向滚动。
+- **桌面级细节**：系统托盘、单实例唤醒、快捷键自定义、关闭时选择最小化到托盘或完全退出。
+
+## 合并单元格识别效果
+
+![合并单元格识别效果：截图 → 可编辑 XLSX](assets/merged-cells-demo.png)
+
+上图上半部分是输入截图，下半部分是导出的 XLSX 在 Excel 视图下的实际单元格与合并区域渲染预览（蓝色为合并区域）。这张表覆盖了常见的合并形态：
+
+- **标题跨列**：`区域销售统计表·合并单元格示例` 跨 5 列。
+- **双层表头**：`一月` / `二月` 各跨 2 列；`区域` / `门店` / `销售额合计` 各跨 2 行。
+- **区域分组**：`华东区域` / `华南区域` 各跨 3 行。
+- **合计行**：`合计` 跨 2 列，其余金额落在各自列。
+- **结果**：11 行 × 7 列，11 处合并区域全部还原；列宽 / 行高按结构模型给出的单元格几何写入。
+
+### 为什么合并单元格能还原
+
+`rowspan` / `colspan` 取自结构模型的 `pred_html`；列宽 / 行高不直接使用 `pred_html`（匹配不到 OCR 文本的单元格会被整格丢弃，导致下标错位），而是遍历结构模型 token 流，按每个 `<td` 与 `bbox` 的一一对应关系统计边界坐标。结构模型与单元格检测不一致时，走以下修正：
+
+| 异常 | 修正方式 |
+| --- | --- |
+| 结构模型漏判 `rowspan`，某行少一列、后续单元格左移 | 行列数仍取自 token；把单元格检测框的边吸附到恰好这么多条网格线，由每个框覆盖的行列范围恢复 `rowspan` / `colspan`。 |
+| RT-DETR 把上下相邻两格检测成一个跨行框 | token 结构规整且每格为 1×1 时，若某个检测框与两个以上网格格大半重叠，判定为误合并，改用结构模型 bbox 重建网格。 |
+| RT-DETR 在表格范围外多检出一行 | token 各行等宽时，按行中心 y 过滤到结构 bbox 纵向范围内，使检测行与 token 行一一对应，避免整行文字被挤进上一行。 |
 
 ## 系统要求
 
@@ -26,15 +92,15 @@ Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`pad
 
 ### 1. 准备模型
 
-**图形界面（GUI）无需手动准备模型**：首次点击「开始识别」时，会按 `resources/models.json` **按需下载**——只取当前下拉所选的表格结构 / 检测 / 识别模型，以及必需的表格分类模型；单元格检测模型要等图片分类出「有线 / 无线」后，**只下载实际用到的那一个**，不会两个都下。每个包都校验文件大小与 SHA-256 后解包到可执行文件同级目录的 `models\<id>\`，界面顶部显示进度。下载失败会提示网络问题。
+**图形界面无需手动准备模型**：首次点击「开始识别」时，按 `resources/models.json` **按需下载**——只取当前下拉所选的表格结构 / 检测 / 识别模型，以及必需的表格分类模型；单元格检测模型要等图片分类出「有线 / 无线」后，**只下载实际用到的那一个**。每个包都校验文件大小与 SHA-256 后解包到可执行文件同级目录的 `models\<id>\`，界面顶部显示进度。下载失败会提示网络问题。
 
-如需离线、批量预下载，或给 CLI 使用，可运行脚本（按同一份清单下载、校验、解包至 `./models`）：
+如需离线、批量预下载，或给 CLI 使用，可运行：
 
 ```bat
 python tools\fetch_models.py
 ```
 
-**模型配置与自动更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。发布此类更新时：修改对应 JSON、递增 `version`，并在 GitHub Release 附件中附上 `config.json` / `models.json` 即可。
+**模型配置与自动更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。
 
 **软件本体自动更新**：当前应用版本 **1.0.1**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
 
@@ -42,11 +108,11 @@ python tools\fetch_models.py
 { "version": "1.0.1", "zip": "Snap2Excel-PP-win64.zip", "sha256": "<zip 的 sha256>" }
 ```
 
-若 `version` 高于当前版本，则下载该 zip、校验 SHA-256、解包到 `update\staging\`；**正常退出时**会自动生成的小脚本把 exe / dll 覆盖到程序目录，下次启动即为新版本（不中断当前使用，也无需手动替换运行中的 exe）。发布新版时：把 exe + dll 打成 zip（可含一层顶层文件夹，会被自动展平）、把 `version` 与 zip 的 `sha256` 写进 `update.json`，作为同一 Release 的附件上传即可。
+若 `version` 高于当前版本，则下载该 zip、校验 SHA-256、解包到 `update\staging\`；**正常退出时**由自动生成的小脚本把 exe / dll 覆盖到程序目录，下次启动即为新版本（不中断当前使用，也无需手动替换运行中的 exe）。
 
-**更新提醒**：发现新版本并暂存后会立即提示；之后只要窗口在托盘里，每次最小化到托盘（每次会话首次）会弹出「新版本 X 已就绪」的气泡，托盘右键菜单也会把该条显示为「新版本 X 已就绪（退出后更新）」，点击即可手动重新检查。窗口正常显示时不再弹气泡通知，只在窗口内顶部的信息条提示。
+**更新提醒**：发现新版本并暂存后会立即提示；之后只要窗口在托盘里，每次最小化到托盘（每次会话首次）会弹出「新版本 X 已就绪」的气泡，托盘右键菜单也会把该条显示为「新版本 X 已就绪（退出后更新）」。窗口正常显示时不再弹气泡通知，只在窗口内顶部的信息条提示。
 
-**断点续传**：模型包与更新 zip 的下载都支持中断续传——网络中断、取消或关闭程序后，已下载的部分会保留在磁盘上，下次（包括重启后）从断点继续，而不是从头再来。续传使用 HTTP `Range` 请求；若服务器不支持（返回 200 而非 206），会自动丢弃残缺文件从头下载。续传后仍会做完整的大小与 SHA-256 校验，校验不通过则删除并从头重下一次。
+**断点续传**：模型包与更新 zip 的下载都支持中断续传——网络中断、取消或关闭程序后，已下载的部分会保留在磁盘上，下次（包括重启后）从断点继续。续传使用 HTTP `Range` 请求；若服务器不支持（返回 200 而非 206），会自动丢弃残缺文件从头下载。续传后仍会做完整的大小与 SHA-256 校验，校验不通过则删除并从头重下一次。
 
 ### 2. 使用图形界面（GUI）
 
@@ -78,6 +144,7 @@ build\Snap2Excel-PP.exe --models models
 | 📌 置顶 | 切换窗口置顶（Always on Top），按钮点亮表示已置顶 |
 | ☀ / 🌙 主题 | 在亮色与暗色主题间切换；默认跟随系统主题，手动切换后不再跟随 |
 | ⚙ 设置 | 打开「快捷键设置」：自定义或清空所有全局与应用内快捷键，支持一键恢复默认（也可从托盘右键菜单进入） |
+| ⟳ 检查更新 | 立即检查 GitHub 最新 Release |
 | ⓘ 关于 | 打开项目的 GitHub 仓库页面 |
 
 **常用快捷键：**
@@ -172,7 +239,7 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 - **排队与超时**：`PP-OCRv6` 高峰时段可能长时间排队（返回 `10010` 或任务持续 `pending`）。客户端会短暂重试并展示排队状态，可随时取消；超过 10 分钟未完成时将提示切换至 `PP-OCRv5` 或本地模式。
 - **配额与限制**：每个模型每日 20,000 页配额，本地上传单文件不超过 50 MB，队列满或超配额返回 `429`。
 - **数据隐私**：云端模式会将图片上传至百度 AI Studio，请勿用于敏感数据。
-- **测试范围**：云端结果不保证与本地 Golden Test 逐格一致，`run_golden.bat` 仅针对本地模型。
+- **测试范围**：云端结果不保证与本地 Golden Test 逐格一致，`tools\verify_golden.py` 仅针对本地模型。
 
 ## 常见失败与原因
 
@@ -208,7 +275,7 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 | 无法连接云端服务 / 云端请求发送失败 | 无网络、代理或防火墙拦截 | 检查网络；确认可访问 `paddleocr.aistudio-app.com` |
 | 导出失败 / cannot write xlsx | 目标路径不可写、文件被 Excel/WPS 占用 | 关闭已打开的同名文件，或换保存位置 |
 
-> 提示：CLI 现在会把异常打印到 stderr 并返回 `1`。旧版本中这类异常未被捕获，进程会以 `0xC0000409` 直接终止且没有任何输出，排查时容易误以为是程序崩溃。
+> 提示：CLI 会把异常打印到 stderr 并返回 `1`。旧版本中这类异常未被捕获，进程会以 `0xC0000409` 直接终止且没有任何输出，排查时容易误以为是程序崩溃。
 
 ## 从源码构建
 
@@ -242,17 +309,29 @@ build_cmake.bat
 
 ## 验收与 Golden Test
 
+本项目是「逐单元格与 PaddleX / PaddleOCR 对齐」的识别工具，识别结果的任何一格变化都可能是回归。因此每次构建、修复或改动模型/前后处理后，都必须执行结果对比：
+
+```bat
+rem 1. 先完成构建，确保 build\Snap2Excel-PP-cli.exe 是最新产物
+rem 2. 在仓库根目录运行：
+python tools\verify_golden.py
+```
+
+脚本会对 `verify\` 下的每张图片运行 CLI，把实际结果写到 `out\verify_actual\`，再与 `verify\<图片名>.xlsx` 逐单元格比对。
+
+**通过标准：**
+
+- 每张图片都输出 `0 mismatched cell(s)`；
+- 脚本最后一行形如 `4/4 image(s) match, 0 failed`；
+- 脚本退出码为 `0`。
+
+单张图片也可用 `run_golden.bat` 快速比对：
+
 ```bat
 run_golden.bat <图片> <参考.xlsx>
 ```
 
-脚本用给定图片运行 CLI 完成识别，并调用 `tools/compare_xlsx.py` 与参考 XLSX 逐单元格比对，`EXITCODE=0` 表示完全一致：
-
-```text
-N rows x M cols, 0 mismatched cell(s)
-```
-
-CPU 单张端到端耗时约 **11 s**（引擎初始化约 **1.4–2.2 s**）。
+> `verify\<图片名>.xlsx` 是已验收版本生成的**参考结果**，测试时不得覆盖（实际输出只写 `out\verify_actual\`）。**不得为了让测试通过而修改参考结果**；若确认参考结果本身有误或需要更新基线，必须先说明哪些单元格发生变化、原因是什么，得到同意后再重新生成。`verify\` 下的图片与参考结果是本地测试语料（已在 `.gitignore` 中忽略）；新增图片时，必须同时生成对应的参考 `.xlsx`，并说明该文件是新基线。CLI 与 GUI 共用同一套识别流水线（`src/recognizer.cpp`），因此该对比同时覆盖 GUI 的识别结果。
 
 ## 项目结构
 
@@ -262,25 +341,34 @@ Snap2Excel-PP/
 │   ├── engine.h           # Paddle Inference RAII 封装（PIR / inference.json + inference.pdiparams）
 │   ├── yaml_lite.h        # 轻量 YAML 解析器（覆盖 inference.yml 所需子集）
 │   ├── image_decode.h     # 图片读取与解码（OpenCV 优先，WebP/TIFF 回退 WIC，含 EXIF 方向）
+│   ├── win_path.h         # 非 ASCII 路径的宽字符 Win32 I/O
 │   ├── models.h           # DB 文本检测、CTC 文本识别、SLANet 表格结构模型及前后处理
 │   ├── pipeline.h         # 表格分类、RT-DETR 单元格检测、OCR 流水线、单元格匹配与 HTML 生成
 │   ├── recognizer.h/.cpp  # 可复用的端到端识别流水线（CLI 与 GUI 共用）
 │   ├── cloud_ocr.h/.cpp   # 可选云端 OCR（PaddleOCR AI Studio 异步任务 API）
+│   ├── model_fetch.cpp/.h # 模型清单、下载、校验、解包与断点续传
 │   ├── xlsx.h             # 无依赖 XLSX 写出器（inline string + stored ZIP）
 │   ├── main.cpp           # CLI 入口（单张 / 批量）
 │   └── gui.cpp            # Win32 + Direct2D 图形界面
 ├── resources/
 │   ├── models.json        # 模型清单（URL 模板、size、sha256、默认配置）
 │   ├── pipeline.json      # 流水线生效参数
-│   ├── app.rc / app.ico   # 窗口与可执行文件图标（GUI 与 CLI 共用，由 tools/make_icon.py 生成）
+│   ├── config.json        # 模型下拉选项、OCR 来源、更新仓库配置
+│   ├── app_version.h      # 版本号唯一来源
+│   ├── app.manifest       # UTF-8 活动代码页 / 兼容性清单
+│   ├── app.rc / app.ico   # 窗口与可执行文件图标（GUI 与 CLI 共用）
 │   └── resource.h         # 资源 ID 定义
 ├── tools/
 │   ├── fetch_models.py    # 下载、校验并解包模型至 ./models
-│   ├── compare_xlsx.py    # 逐单元格比对两个 XLSX（Golden Test）
+│   ├── verify_golden.py   # 批量运行 verify/ 语料并逐单元格比对
+│   ├── compare_xlsx.py    # 逐单元格比对两个 XLSX
 │   ├── py_dump.py         # 导出 Python 参考实现的中间结果用于排查对齐
 │   └── make_icon.py       # 生成 resources/app.ico
-├── assets/                # README 展示截图
+├── assets/                # README 展示截图与效果图
 ├── third_party/           # Paddle Inference / OpenCV / Clipper / nlohmann_json / miniz / microtar
+├── verify/                # 本地 Golden 语料（图片 + 参考 xlsx，git 忽略）
+├── out/                   # 构建日志、临时结果与 verify_actual（git 忽略）
+├── build/                 # 可执行文件与运行时 DLL（git 忽略）
 └── models/                # 已解包的模型目录（由 fetch_models.py 生成）
 ```
 
