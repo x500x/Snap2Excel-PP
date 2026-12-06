@@ -86,6 +86,10 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
 // True when a verified update is staged and waiting to be applied.
 bool hasStagedSoftwareUpdate(const std::wstring& dir);
 
+// Version string of the staged update (empty when nothing is staged), so the UI can say
+// "v1.2.3 已就绪" instead of a generic "新版本".
+std::wstring stagedSoftwareVersion(const std::wstring& dir);
+
 // Spawn a detached helper that waits for `pid` to exit, copies the staged files over
 // `dir`, then removes the staging area. Call just before the app exits.
 bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid);

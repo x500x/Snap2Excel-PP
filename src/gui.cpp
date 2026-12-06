@@ -87,6 +87,7 @@ constexpr int kTrayMenuShow = 9001;
 constexpr int kTrayMenuHotkey = 9002;
 constexpr int kTrayMenuExit = 9003;
 constexpr int kTrayMenuSettings = 9004;
+constexpr int kTrayMenuUpdate = 9005;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -816,6 +817,7 @@ struct AppState {
   bool updateChecking = false;
   bool updateManualCheck = false;
   std::wstring stagedUpdateVersion;
+  bool stagedUpdateReminded = false;  // balloon about a staged update already shown
   float updateSpinPhase = 0.0f;
   int startupModelsVersion = 0;
 
@@ -4583,6 +4585,10 @@ void removeTrayIcon() {
 
 void showTrayBalloon(const std::wstring& title, const std::wstring& msg) {
   if (!g->trayAdded) return;
+  // Only notify in the tray state. While the window is on screen (including when merely
+  // minimized to the taskbar, where it still owns a taskbar button) the user can already see
+  // the app, so a balloon would only duplicate the info bar.
+  if (g->hwnd && IsWindowVisible(g->hwnd)) return;
   NOTIFYICONDATAW& nid = g->trayIcon;
   nid.uFlags = NIF_INFO;
   nid.dwInfoFlags = NIIF_INFO;
@@ -4597,6 +4603,14 @@ void showTrayMenu() {
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
   AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"快捷键设置…");
   AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  // Update entry doubles as the reminder: once a version is staged the label says so.
+  const std::wstring updateLabel =
+      g->stagedUpdateVersion.empty()
+          ? L"检查更新…"
+          : (L"新版本 " + g->stagedUpdateVersion + L" 已就绪（退出后更新）");
+  AppendMenuW(menu, MF_STRING | (g->updateChecking ? MF_GRAYED : 0), kTrayMenuUpdate,
+              updateLabel.c_str());
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kTrayMenuExit, L"完全退出");
   POINT pt{};
@@ -4616,6 +4630,14 @@ void requestExit() {
 void minimizeToTray() {
   g->closeDialogOpen = false;
   ShowWindow(g->hwnd, SW_HIDE);
+  // Remind once per session that a staged update waits for exit (the tray menu keeps
+  // showing it on every open, so repeating the balloon on each minimize would nag).
+  if (!g->stagedUpdateVersion.empty() && !g->stagedUpdateReminded) {
+    g->stagedUpdateReminded = true;
+    showTrayBalloon(L"新版本 " + g->stagedUpdateVersion + L" 已就绪",
+                    L"退出程序后会自动更新；也可在托盘右键菜单中查看。");
+    return;
+  }
   if (!g->firstTrayTipShown) {
     g->firstTrayTipShown = true;
     std::wstring balloon =
@@ -5324,6 +5346,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         case kTrayMenuHotkey:
           triggerClipboardToTable();
+          return 0;
+        case kTrayMenuUpdate:
+          startUpdateCheck(true);
           return 0;
         case kTrayMenuExit:
           requestExit();
@@ -6276,16 +6301,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         syncControlStates();
         setInfoBar(InfoSeverity::Success,
                    L"发现新版本 " + staged + L"，已下载并校验，退出后将自动更新。");
+        // Reminder for the tray case (the info bar is invisible while hidden): only shows
+        // when the window is out of sight.
+        showTrayBalloon(L"发现新版本 " + staged,
+                        L"已下载并校验，退出后自动更新；也可从托盘菜单查看。");
       } else if (cfgUpdated) {
         syncControlStates();
         setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
+        showTrayBalloon(L"模型配置已更新", L"新的模型清单已就绪，重启后生效。");
       } else if (manual) {
         syncControlStates();
         if (!g->stagedUpdateVersion.empty()) {
           setInfoBar(InfoSeverity::Success,
                      L"新版本 " + g->stagedUpdateVersion + L" 已准备就绪，退出后将自动更新。");
+          showTrayBalloon(L"新版本 " + g->stagedUpdateVersion + L" 已就绪",
+                          L"退出程序后会自动更新。");
         } else {
           setInfoBar(InfoSeverity::Success, L"当前已是最新版本（v" APP_VERSION_W L"）。");
+          showTrayBalloon(L"检查更新", L"当前已是最新版本（v" APP_VERSION_W L"）。");
         }
       } else {
         syncControlStates();
@@ -6469,8 +6502,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   if (imageArg.empty() && g_config.version > 0 && !g_config.githubOwner.empty() &&
       !g_config.githubRepo.empty()) {
     if (tr::hasStagedSoftwareUpdate(tr::exeDir())) {
-      g->stagedUpdateVersion = L"新版本";
+      g->stagedUpdateVersion = tr::stagedSoftwareVersion(tr::exeDir());
+      if (g->stagedUpdateVersion.empty()) g->stagedUpdateVersion = L"新版本";
       syncControlStates();
+      setInfoBar(InfoSeverity::Info,
+                 L"新版本 " + g->stagedUpdateVersion +
+                     L" 已下载并校验，退出程序后会自动更新。");
     }
     startUpdateCheck(false);
   }

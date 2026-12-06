@@ -113,10 +113,13 @@ bool iequalsAscii(const std::string& a, const std::string& b) {
   return true;
 }
 
-// GET `url` into `destPath`, reporting download progress. Cancellable.
+// GET `url` into `destPath`, reporting download progress. Cancellable. When `resumable`
+// is set and a partial file is already on disk, the transfer continues from where it
+// stopped via an HTTP Range request (a server that ignores Range restarts it instead);
+// on failure the partial file is kept so a later attempt can resume.
 bool httpDownload(const std::wstring& url, const std::wstring& destPath,
                   const std::atomic<bool>* cancel, const std::function<void(int)>& onPct,
-                  std::wstring& error, bool quick = false) {
+                  std::wstring& error, bool quick = false, bool resumable = false) {
   URL_COMPONENTS uc{};
   uc.dwStructSize = sizeof(uc);
   uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = (DWORD)-1;
@@ -140,18 +143,18 @@ bool httpDownload(const std::wstring& url, const std::wstring& destPath,
                      quick ? 5000 : 60000, quick ? 10000 : 120000);
 
   bool ok = false;
-  HINTERNET connect = nullptr, request = nullptr;
-  HANDLE file = INVALID_HANDLE_VALUE;
-  do {
-    connect = WinHttpConnect(session, host.c_str(), uc.nPort, 0);
+  for (;;) {
+    HINTERNET connect = WinHttpConnect(session, host.c_str(), uc.nPort, 0);
     if (!connect) {
       error = L"无法连接模型服务器";
       break;
     }
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    request = WinHttpOpenRequest(connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                 WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    HINTERNET request = WinHttpOpenRequest(connect, L"GET", path.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           flags);
     if (!request) {
+      WinHttpCloseHandle(connect);
       error = L"无法创建下载请求";
       break;
     }
@@ -159,18 +162,42 @@ bool httpDownload(const std::wstring& url, const std::wstring& destPath,
     // objects host), but never downgrade to plain HTTP.
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA,
-                            0, 0, 0) ||
-        !WinHttpReceiveResponse(request, nullptr)) {
-      error = L"模型下载请求失败（网络错误）";
-      break;
+
+    // Continue an interrupted transfer from the byte offset already on disk.
+    long long resumeFrom = 0;
+    if (resumable) fileSizeOf(destPath, resumeFrom);
+    if (resumeFrom > 0) {
+      const std::wstring range = L"Range: bytes=" + std::to_wstring(resumeFrom) + L"-\r\n";
+      WinHttpAddRequestHeaders(request, range.c_str(), (DWORD)-1L,
+                               WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
+    const bool sent = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                         WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                      WinHttpReceiveResponse(request, nullptr);
+
     DWORD status = 0, statusLen = sizeof(status);
-    WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen, WINHTTP_NO_HEADER_INDEX);
-    if (status != 200) {
-      error = L"模型下载失败（HTTP " + std::to_wstring(status) + L"）";
+    if (sent)
+      WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                          WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen,
+                          WINHTTP_NO_HEADER_INDEX);
+    // 206 means the server honoured the range; 200 means it ignored it and sent the whole
+    // file, so the partial copy must be discarded rather than appended to.
+    const bool partial = resumeFrom > 0 && status == 206;
+    if (sent && status == 416) {
+      // The partial file is already at least as long as the remote one. Report success and
+      // let the caller's size/SHA-256 check decide; a bad prefix is deleted and retried
+      // there, which avoids re-downloading a large file that may well be complete.
+      WinHttpCloseHandle(request);
+      WinHttpCloseHandle(connect);
+      ok = true;
+      break;
+    }
+    if (!sent || (status != 200 && !partial)) {
+      WinHttpCloseHandle(request);
+      WinHttpCloseHandle(connect);
+      error = sent ? L"模型下载失败（HTTP " + std::to_wstring(status) + L"）"
+                   : L"模型下载请求失败（网络错误）";
       break;
     }
 
@@ -178,17 +205,31 @@ bool httpDownload(const std::wstring& url, const std::wstring& destPath,
     DWORD clen = 0, clenLen = sizeof(clen);
     if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &clen, &clenLen, WINHTTP_NO_HEADER_INDEX))
-      total = clen;
+      total = partial ? (unsigned long long)resumeFrom + clen : clen;
 
-    file = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                       FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              partial ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
     if (file == INVALID_HANDLE_VALUE) {
+      WinHttpCloseHandle(request);
+      WinHttpCloseHandle(connect);
       error = L"无法写入模型文件（磁盘/权限？）";
       break;
     }
+    if (partial) {
+      LARGE_INTEGER off{};
+      off.QuadPart = resumeFrom;
+      if (!SetFilePointerEx(file, off, nullptr, FILE_BEGIN)) {
+        CloseHandle(file);
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        error = L"无法写入模型文件（磁盘/权限？）";
+        break;
+      }
+    }
 
     std::vector<BYTE> buf(1 << 16);
-    unsigned long long received = 0;
+    unsigned long long received = partial ? (unsigned long long)resumeFrom : 0;
     bool good = true;
     for (;;) {
       if (cancel && cancel->load()) {
@@ -212,15 +253,16 @@ bool httpDownload(const std::wstring& url, const std::wstring& destPath,
       received += read;
       if (onPct) onPct(total ? (int)(received * 100 / total) : -1);
     }
-    if (!good) break;
-    ok = true;
-  } while (false);
-
-  if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-  if (request) WinHttpCloseHandle(request);
-  if (connect) WinHttpCloseHandle(connect);
+    CloseHandle(file);
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connect);
+    if (good) ok = true;
+    break;
+  }
   WinHttpCloseHandle(session);
-  if (!ok) DeleteFileW(destPath.c_str());
+  // A resumable partial transfer is kept so the next attempt can continue it; anything
+  // else that failed is a corrupt or unwanted file and is removed.
+  if (!ok && !resumable) DeleteFileW(destPath.c_str());
   return ok;
 }
 
@@ -718,6 +760,16 @@ bool hasStagedSoftwareUpdate(const std::wstring& dir) {
              INVALID_FILE_ATTRIBUTES;
 }
 
+std::wstring stagedSoftwareVersion(const std::wstring& dir) {
+  if (!hasStagedSoftwareUpdate(dir)) return L"";
+  std::string text;
+  if (!readFileText(dir + L"\\update\\ready.txt", text)) return L"";
+  // ready.txt holds the version written by stageSoftwareUpdate (newline-terminated).
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' '))
+    text.pop_back();
+  return widen(text);
+}
+
 bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
                          const std::string& manifestAsset, const std::string& currentVersion,
                          const std::wstring& dir, const std::atomic<bool>* cancel,
@@ -744,18 +796,23 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   if (compareVersions(m.version, currentVersion) <= 0) return false;
   if (cancel && cancel->load()) return false;
 
-  // 2) Download the package and verify its SHA-256.
-  const std::wstring zipTmp = updateDir + L"\\package.zip";
-  if (!httpDownload(base + widen(m.zip), zipTmp, cancel, nullptr, error)) return false;
-  bool hashOk = false;
-  const std::string actual = sha256Hex(zipTmp, hashOk);
+  // 2) Download the package and verify its SHA-256. The transfer is resumable so an
+  // interrupted download continues from the bytes already on disk next time. The partial
+  // file is keyed by the expected hash, so a partial of an older release can never be
+  // resumed against a newer one (its prefix would not match).
   std::string expected;
   for (char ch : m.sha256) {
     if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
       expected.push_back(ch);
     if (expected.size() == 64) break;
   }
-  if (!hashOk || expected.size() != 64 || !iequalsAscii(expected, actual)) {
+  if (expected.size() != 64) return false;
+  const std::wstring zipTmp = updateDir + L"\\package-" + widen(expected.substr(0, 16)) + L".zip";
+  if (!httpDownload(base + widen(m.zip), zipTmp, cancel, nullptr, error, false, true))
+    return false;
+  bool hashOk = false;
+  const std::string actual = sha256Hex(zipTmp, hashOk);
+  if (!hashOk || !iequalsAscii(expected, actual)) {
     DeleteFileW(zipTmp.c_str());
     return false;
   }
@@ -783,6 +840,18 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     removeTree(staging);
     return false;
   }
+
+  // Drop any partial downloads left from other releases; they can never be resumed
+  // against this one. This release's own archive was already deleted after extraction.
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((updateDir + L"\\package-*.zip").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      DeleteFileW((updateDir + L"\\" + fd.cFileName).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+
   stagedVersion = widen(m.version);
   return true;
 }
@@ -872,30 +941,44 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
       std::string url = cat.urlTemplate;
       size_t pos = url.find("{name}");
       if (pos != std::string::npos) url.replace(pos, 6, spec->id);
-      if (progress) progress(0, L"正在下载模型 " + label + L" …");
-      bool ok = httpDownload(widen(url), tarPath, cancel,
-                             [&](int pct) {
-                               if (progress && pct >= 0)
-                                 progress(pct, L"正在下载模型 " + label + L"  " +
-                                                  std::to_wstring(pct) + L"%");
-                             },
-                             error);
-      if (!ok) return false;
+      // A leftover partial archive from an interrupted run is continued, not restarted.
+      // If the resumed result then fails verification (e.g. the manifest's model was
+      // replaced under the same id, so the old prefix is garbage), the partial file is
+      // dropped and the transfer is retried once from zero.
+      bool retriedFromZero = false;
+      for (;;) {
+        long long partialBytes = 0;
+        const bool resuming = fileSizeOf(tarPath, partialBytes) && partialBytes > 0;
+        const std::wstring verb = resuming ? L"继续下载模型 " : L"正在下载模型 ";
+        int startPct = 0;
+        if (resuming && spec->size > 0)
+          startPct = (int)std::min(99LL, partialBytes * 100 / spec->size);
+        if (progress) progress(startPct, verb + label + L" …");
+        bool ok = httpDownload(widen(url), tarPath, cancel,
+                               [&](int pct) {
+                                 if (progress && pct >= 0)
+                                   progress(pct, verb + label + L"  " +
+                                                    std::to_wstring(pct) + L"%");
+                               },
+                               error, false, true);
+        if (!ok) return false;
 
-      long long got = 0;
-      if (spec->size > 0 && (!fileSizeOf(tarPath, got) || got != spec->size)) {
+        long long got = 0;
+        const bool sizeOk = spec->size <= 0 || (fileSizeOf(tarPath, got) && got == spec->size);
+        bool hashOk = true;
+        if (sizeOk && !spec->sha256.empty()) {
+          bool hashed = false;
+          const std::string h = sha256Hex(tarPath, hashed);
+          hashOk = hashed && iequalsAscii(h, spec->sha256);
+        }
+        if (sizeOk && hashOk) break;
+
         DeleteFileW(tarPath.c_str());
-        error = L"模型大小校验失败：" + label;
-        return false;
-      }
-      if (!spec->sha256.empty()) {
-        bool ok2 = false;
-        std::string h = sha256Hex(tarPath, ok2);
-        if (!ok2 || !iequalsAscii(h, spec->sha256)) {
-          DeleteFileW(tarPath.c_str());
-          error = L"模型 SHA-256 校验失败：" + label;
+        if (retriedFromZero) {
+          error = std::wstring(sizeOk ? L"模型 SHA-256 校验失败：" : L"模型大小校验失败：") + label;
           return false;
         }
+        retriedFromZero = true;
       }
     }
 
