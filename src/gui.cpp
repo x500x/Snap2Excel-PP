@@ -78,6 +78,7 @@ constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
 constexpr UINT WM_APP_CONFIG_UPDATED = WM_APP + 5;
 constexpr UINT WM_APP_UPDATE_READY = WM_APP + 6;
 constexpr UINT WM_APP_TRAY = WM_APP + 7;
+constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 8;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -131,6 +132,13 @@ constexpr int kCtrlSendToWps = 116;
 constexpr int kCtrlPinToggle = 117;
 constexpr int kCtrlAbout = 122;
 constexpr int kCtrlSettings = 123;
+constexpr int kCtrlCheckUpdate = 124;
+
+// Unified Fluent UI design tokens
+constexpr float kRadiusCard = 10.0f;
+constexpr float kRadiusCtrl = 6.0f;
+constexpr float kRadiusInfoBar = 8.0f;
+constexpr float kRadiusModal = 10.0f;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -482,6 +490,8 @@ enum class IconKind {
   EyeOff,
   Check,
   Settings,
+  GitHub,
+  GitHubUpdate,
 };
 
 struct Ctrl {
@@ -492,6 +502,7 @@ struct Ctrl {
   D2D1_RECT_F rect{};
   std::wstring label;
   std::wstring captionLabel;
+  std::wstring tooltip;
   const ModelChoice* items = nullptr;
   int itemCount = 0;
   int sel = 0;
@@ -525,6 +536,7 @@ struct Layout {
   D2D1_RECT_F previewCard{};
   D2D1_RECT_F previewHeader{};
   D2D1_RECT_F previewCanvas{};
+  D2D1_RECT_F previewClickZone{};
   D2D1_RECT_F splitter{};
   D2D1_RECT_F tableCard{};
   D2D1_RECT_F tableHeader{};
@@ -591,9 +603,11 @@ struct AppState {
   POINT panStartPt{};
   float panStartX = 0.0f, panStartY = 0.0f;
 
-  // Drag & Drop
+  // Drag & Drop and centered empty-preview click zone hover state
   FluentDropTarget* dropTarget = nullptr;
   bool dragOver = false;
+  bool previewClickHot = false;
+  float previewClickAnim = 0.0f;
 
   // Vertical Splitter (between middle preview and right result table)
   float splitRatio = 0.46f;
@@ -621,17 +635,19 @@ struct AppState {
   bool autoCopyAfterRun = false;   // hotkey flow: copy the table to the clipboard on done
   bool firstTrayTipShown = false;
   bool closeDialogOpen = false;
-  int closeDialogHot = 0;          // 1 = 最小化到托盘, 2 = 完全退出, 0 = none
+  int closeDialogHot = 0;          // 1 = 最小化到托盘, 2 = 完全退出, 3 = 关闭按钮, 0 = none
   int closeDialogDown = 0;
   D2D1_RECT_F closeDialogRect{};
   D2D1_RECT_F closeDialogMinBtn{};
   D2D1_RECT_F closeDialogExitBtn{};
+  D2D1_RECT_F closeDialogCloseBtn{};
 
   // Settings (快捷键设置) modal.
   bool settingsOpen = false;
   bool capturingHotkey = false;    // armed: the next key combination is captured
+  UINT capturingMods = 0;          // live held modifiers while capturing
   std::wstring hotkeyError;        // inline validation message
-  int settingsHot = 0;             // 0 none, 1 field, 2 reset, 3 toggle, 4 done
+  int settingsHot = 0;             // 0 none, 1 field, 2 reset, 3 toggle, 4 done, 5 close
   int settingsDown = 0;
   D2D1_RECT_F settingsRect{};
   D2D1_RECT_F settingsHotkeyField{};
@@ -639,6 +655,7 @@ struct AppState {
   D2D1_RECT_F settingsToggleTrack{};
   D2D1_RECT_F settingsToggleRow{};  // clickable label + switch
   D2D1_RECT_F settingsDoneBtn{};
+  D2D1_RECT_F settingsCloseBtn{};
   D2D1_RECT_F settingsListTop{};    // top-left anchor of the in-app shortcut list
 
   // Result DataGrid
@@ -670,9 +687,14 @@ struct AppState {
   std::wstring modelsDir;
   std::wstring autoExportPath;
 
-  // Startup config-update worker (saves newer config.json/models.json next to the exe).
+  // GitHub config & software update worker (runs at startup and on demand via titlebar icon).
   std::thread updater;
   std::atomic<bool> updateCancel{false};
+  bool updateChecking = false;
+  bool updateManualCheck = false;
+  std::wstring stagedUpdateVersion;
+  float updateSpinPhase = 0.0f;
+  int startupModelsVersion = 0;
 
   Layout layout{};
 
@@ -730,6 +752,8 @@ void ensureAnimTimer();
 void setInfoBar(InfoSeverity sev, const std::wstring& msg);
 void syncControlStates();
 std::wstring hotkeyToString(UINT mods, UINT vk);
+void updateTrayTooltip();
+void startUpdateCheck(bool manual);
 
 // ---------------------------------------------------------------------------
 // OLE IDropTarget for Real-Time Fluent Drag-Over Feedback
@@ -1111,41 +1135,79 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       break;
     }
     case IconKind::Sun: {
-      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.42f, h * 0.42f), g->brush, sw);
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.40f, h * 0.40f), g->brush, sw,
+                         st);
       for (int i = 0; i < 8; ++i) {
         float ang = i * kPi * 0.25f;
-        g->dc->DrawLine(D2D1::Point2F(cx + std::cos(ang) * h * 0.66f, cy + std::sin(ang) * h * 0.66f),
-                        D2D1::Point2F(cx + std::cos(ang) * h * 0.90f, cy + std::sin(ang) * h * 0.90f),
-                        g->brush, sw, st);
+        g->dc->DrawLine(
+            D2D1::Point2F(cx + std::cos(ang) * h * 0.68f, cy + std::sin(ang) * h * 0.68f),
+            D2D1::Point2F(cx + std::cos(ang) * h * 0.92f, cy + std::sin(ang) * h * 0.92f),
+            g->brush, sw, st);
       }
       break;
     }
     case IconKind::Moon: {
-      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.68f, h * 0.68f), g->brush, sw);
-      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.1f, cy - h * 0.45f),
-                      D2D1::Point2F(cx + h * 0.1f, cy + h * 0.45f), g->brush, sw, st);
+      // Crisp Fluent crescent moon built from two intersecting circular arcs.
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          const float r = h * 0.78f;
+          const float rCut = h * 0.66f;
+          D2D1_POINT_2F pTop = D2D1::Point2F(cx + r * 0.10f, cy - r * 0.94f);
+          D2D1_POINT_2F pRight = D2D1::Point2F(cx + r * 0.94f, cy + r * 0.16f);
+          sink->BeginFigure(pTop, D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddArc(D2D1::ArcSegment(pRight, D2D1::SizeF(r, r), 0.0f,
+                                        D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                        D2D1_ARC_SIZE_LARGE));
+          sink->AddArc(D2D1::ArcSegment(pTop, D2D1::SizeF(rCut, rCut), 0.0f,
+                                        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                        D2D1_ARC_SIZE_SMALL));
+          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          sink->Close();
+          g->dc->DrawGeometry(geo, g->brush, sw, st);
+          release(sink);
+        }
+        release(geo);
+      }
       break;
     }
     case IconKind::Close: {
-      float d = h * 0.58f;
+      float d = h * 0.56f;
       g->dc->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), g->brush, sw, st);
       g->dc->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), g->brush, sw, st);
       break;
     }
     case IconKind::Pin: {
-      // Pushpin: head, tapered neck, needle. Filled head = pinned state.
-      D2D1_RECT_F head = D2D1::RectF(cx - h * 0.55f, cy - h * 0.85f, cx + h * 0.55f, cy - h * 0.32f);
-      if (filled) {
-        g->dc->FillRoundedRectangle(D2D1::RoundedRect(head, 1.4f, 1.4f), g->brush);
-      } else {
-        g->dc->DrawRoundedRectangle(D2D1::RoundedRect(head, 1.4f, 1.4f), g->brush, sw, st);
+      // Modern 45-degree tilted Fluent pushpin. Filled body when pinned.
+      D2D1_MATRIX_3X2_F prev;
+      g->dc->GetTransform(&prev);
+      g->dc->SetTransform(D2D1::Matrix3x2F::Rotation(45.0f, D2D1::Point2F(cx, cy)) * prev);
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          sink->BeginFigure(D2D1::Point2F(cx - h * 0.42f, cy - h * 0.84f),
+                            filled ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddLine(D2D1::Point2F(cx + h * 0.42f, cy - h * 0.84f));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.30f, cy - h * 0.14f));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.62f, cy + h * 0.16f));
+          sink->AddLine(D2D1::Point2F(cx - h * 0.62f, cy + h * 0.16f));
+          sink->AddLine(D2D1::Point2F(cx - h * 0.30f, cy - h * 0.14f));
+          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          sink->Close();
+          if (filled) {
+            g->dc->FillGeometry(geo, g->brush);
+          } else {
+            g->dc->DrawGeometry(geo, g->brush, sw, st);
+          }
+          release(sink);
+        }
+        release(geo);
       }
-      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.30f, cy - h * 0.30f),
-                      D2D1::Point2F(cx - h * 0.14f, cy + h * 0.12f), g->brush, sw, st);
-      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.30f, cy - h * 0.30f),
-                      D2D1::Point2F(cx + h * 0.14f, cy + h * 0.12f), g->brush, sw, st);
-      g->dc->DrawLine(D2D1::Point2F(cx, cy + h * 0.12f), D2D1::Point2F(cx, cy + h * 0.9f), g->brush,
-                      sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx, cy + h * 0.18f), D2D1::Point2F(cx, cy + h * 0.92f),
+                      g->brush, sw, st);
+      g->dc->SetTransform(prev);
       break;
     }
     case IconKind::Info: {
@@ -1176,18 +1238,102 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       break;
     }
     case IconKind::Settings: {
-      // Gear: outer ring + centre hole + eight short radial teeth.
-      float r = h * 0.60f;
-      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), g->brush, sw, st);
-      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.40f, r * 0.40f), g->brush, sw,
-                         st);
-      for (int i = 0; i < 8; ++i) {
-        float a = (float)i * kPi / 4.0f;
+      // Crisp 6-tooth Fluent cogwheel: smooth proportional ring + rounded teeth.
+      float rOuter = h * 0.62f;
+      float rInner = h * 0.27f;
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rOuter, rOuter), g->brush, sw, st);
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rInner, rInner), g->brush, sw, st);
+      for (int i = 0; i < 6; ++i) {
+        float a = (float)i * (kPi / 3.0f) - kPi * 0.5f;
         float c = std::cos(a), s = std::sin(a);
-        g->dc->DrawLine(D2D1::Point2F(cx + c * r, cy + s * r),
-                        D2D1::Point2F(cx + c * (r + h * 0.26f), cy + s * (r + h * 0.26f)),
-                        g->brush, sw, st);
+        g->dc->DrawLine(D2D1::Point2F(cx + c * (rOuter + 0.3f), cy + s * (rOuter + 0.3f)),
+                        D2D1::Point2F(cx + c * (h * 0.90f), cy + s * (h * 0.90f)),
+                        g->brush, sw * 1.25f, st);
       }
+      break;
+    }
+    case IconKind::GitHub: {
+      // Recognizable minimalist GitHub mark: circular badge with Octocat ear silhouette.
+      const float r = h * 0.86f;
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), g->brush, sw, st);
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          // Head with two cat ears + shoulders rising from bottom rim
+          sink->BeginFigure(D2D1::Point2F(cx - h * 0.26f, cy + h * 0.78f),
+                            D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddLine(D2D1::Point2F(cx - h * 0.26f, cy + h * 0.30f));
+          sink->AddBezier(D2D1::BezierSegment(
+              D2D1::Point2F(cx - h * 0.56f, cy + h * 0.22f),
+              D2D1::Point2F(cx - h * 0.56f, cy - h * 0.20f),
+              D2D1::Point2F(cx - h * 0.36f, cy - h * 0.34f)));
+          sink->AddLine(D2D1::Point2F(cx - h * 0.38f, cy - h * 0.56f));
+          sink->AddLine(D2D1::Point2F(cx - h * 0.16f, cy - h * 0.42f));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.16f, cy - h * 0.42f));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.38f, cy - h * 0.56f));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.36f, cy - h * 0.34f));
+          sink->AddBezier(D2D1::BezierSegment(
+              D2D1::Point2F(cx + h * 0.56f, cy - h * 0.20f),
+              D2D1::Point2F(cx + h * 0.56f, cy + h * 0.22f),
+              D2D1::Point2F(cx + h * 0.26f, cy + h * 0.30f)));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.26f, cy + h * 0.78f));
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          sink->Close();
+          g->dc->DrawGeometry(geo, g->brush, sw * 0.92f, st);
+          release(sink);
+        }
+        release(geo);
+      }
+      break;
+    }
+    case IconKind::GitHubUpdate: {
+      // Dual-arc update/sync icon (spins smoothly while checking GitHub releases).
+      D2D1_MATRIX_3X2_F prev;
+      g->dc->GetTransform(&prev);
+      if (g->updateChecking) {
+        g->dc->SetTransform(
+            D2D1::Matrix3x2F::Rotation(g->updateSpinPhase, D2D1::Point2F(cx, cy)) * prev);
+      }
+      const float r = h * 0.78f;
+      auto drawArcArrow = [&](float aStartDeg, float aEndDeg) {
+        float a1 = aStartDeg * kPi / 180.0f;
+        float a2 = aEndDeg * kPi / 180.0f;
+        ID2D1PathGeometry* geo = nullptr;
+        if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+          ID2D1GeometrySink* sink = nullptr;
+          if (SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx + r * std::cos(a1), cy + r * std::sin(a1)),
+                              D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(cx + r * std::cos(a2), cy + r * std::sin(a2)),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            g->dc->DrawGeometry(geo, g->brush, sw, st);
+            release(sink);
+          }
+          release(geo);
+        }
+        // Arrowhead at a2 tangent
+        float ex = cx + r * std::cos(a2);
+        float ey = cy + r * std::sin(a2);
+        float tx = -std::sin(a2), ty = std::cos(a2);  // clockwise tangent
+        float nx = std::cos(a2), ny = std::sin(a2);   // outward normal
+        float al = h * 0.34f;
+        g->dc->DrawLine(D2D1::Point2F(ex, ey),
+                        D2D1::Point2F(ex - tx * al + nx * al * 0.45f,
+                                      ey - ty * al + ny * al * 0.45f),
+                        g->brush, sw, st);
+        g->dc->DrawLine(D2D1::Point2F(ex, ey),
+                        D2D1::Point2F(ex - tx * al * 0.65f - nx * al * 0.72f,
+                                      ey - ty * al * 0.65f - ny * al * 0.72f),
+                        g->brush, sw, st);
+      };
+      drawArcArrow(-145.0f, -18.0f);
+      drawArcArrow(35.0f, 162.0f);
+      g->dc->SetTransform(prev);
       break;
     }
     default:
@@ -1257,12 +1403,23 @@ void initControls() {
     g->controls.push_back(std::move(c));
   };
 
+  auto setTip = [&](int id, const wchar_t* tip) {
+    if (Ctrl* c = findCtrl(id)) c->tooltip = tip;
+  };
   addBtn(kCtrlPinToggle, L"", BtnVariant::Subtle, IconKind::Pin);
   addBtn(kCtrlThemeToggle, L"", BtnVariant::Subtle, IconKind::Moon);
-  addBtn(kCtrlAbout, L"", BtnVariant::Subtle, IconKind::Info);
+  addBtn(kCtrlAbout, L"", BtnVariant::Subtle, IconKind::GitHub);
+  addBtn(kCtrlCheckUpdate, L"", BtnVariant::Subtle, IconKind::GitHubUpdate);
   addBtn(kCtrlSettings, L"", BtnVariant::Subtle, IconKind::Settings);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
+  setTip(kCtrlSettings, L"快捷键设置");
+  setTip(kCtrlCheckUpdate, L"检查 GitHub 更新 (v" APP_VERSION_W L")");
+  setTip(kCtrlAbout, L"打开 GitHub 仓库");
+  setTip(kCtrlPinToggle, L"窗口置顶");
+  setTip(kCtrlThemeToggle, L"切换深色/浅色主题");
+  setTip(kCtrlInfoClose, L"关闭提示");
+  setTip(kCtrlInfoCopy, L"复制错误信息");
   addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Standard, IconKind::Clipboard);
   addCombo(kCtrlComboSource, L"文本来源", g_config.ocrSources);
@@ -1279,6 +1436,9 @@ void initControls() {
   addBtn(kCtrlZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoomIn, L"", BtnVariant::Subtle, IconKind::ZoomIn);
+  setTip(kCtrlZoomOut, L"缩小预览");
+  setTip(kCtrlZoomFit, L"适应窗口大小");
+  setTip(kCtrlZoomIn, L"放大预览");
 }
 
 void syncControlStates() {
@@ -1315,9 +1475,22 @@ void syncControlStates() {
 
   if (Ctrl* themeBtn = findCtrl(kCtrlThemeToggle)) {
     themeBtn->icon = g->dark ? IconKind::Sun : IconKind::Moon;
+    themeBtn->tooltip = g->dark ? L"切换到浅色模式" : L"切换到深色模式";
   }
   if (Ctrl* pinBtn = findCtrl(kCtrlPinToggle)) {
     pinBtn->checked = g->alwaysOnTop;
+    pinBtn->tooltip = g->alwaysOnTop ? L"取消窗口置顶" : L"窗口置顶";
+  }
+  if (Ctrl* updBtn = findCtrl(kCtrlCheckUpdate)) {
+    updBtn->enabled = !g->updateChecking;
+    updBtn->checked = !g->stagedUpdateVersion.empty();
+    if (g->updateChecking) {
+      updBtn->tooltip = L"正在检查 GitHub 更新…";
+    } else if (!g->stagedUpdateVersion.empty()) {
+      updBtn->tooltip = L"新版本 " + g->stagedUpdateVersion + L" 已就绪（退出后更新）";
+    } else {
+      updBtn->tooltip = L"检查 GitHub 更新 (v" APP_VERSION_W L")";
+    }
   }
   if (Ctrl* runBtn = findCtrl(kCtrlRunOrCancel)) {
     if (g->busy) {
@@ -1357,21 +1530,17 @@ void layoutUI() {
   g->layout.capMax = D2D1::RectF(W - 2 * capBtnW, 0, W - capBtnW, titleH);
   g->layout.capMin = D2D1::RectF(W - 3 * capBtnW, 0, W - 2 * capBtnW, titleH);
 
-  if (Ctrl* c = findCtrl(kCtrlPinToggle)) {
-    c->rect = D2D1::RectF(g->layout.capMin.left - 76.0f, 6.0f, g->layout.capMin.left - 42.0f,
-                          titleH - 6.0f);
-  }
-  if (Ctrl* c = findCtrl(kCtrlThemeToggle)) {
-    c->rect = D2D1::RectF(g->layout.capMin.left - 42.0f, 6.0f, g->layout.capMin.left - 8.0f,
-                          titleH - 6.0f);
-  }
-  if (Ctrl* c = findCtrl(kCtrlAbout)) {
-    c->rect = D2D1::RectF(g->layout.capMin.left - 114.0f, 6.0f, g->layout.capMin.left - 80.0f,
-                          titleH - 6.0f);
-  }
-  if (Ctrl* c = findCtrl(kCtrlSettings)) {
-    c->rect = D2D1::RectF(g->layout.capMin.left - 152.0f, 6.0f, g->layout.capMin.left - 118.0f,
-                          titleH - 6.0f);
+  // Uniform titlebar utility icon row (right-to-left before the caption divider).
+  const float tbBtnW = 32.0f;
+  const float tbBtnGap = 4.0f;
+  const float tbTop = 7.0f;
+  const float tbBot = titleH - 7.0f;
+  float tbRight = g->layout.capMin.left - 12.0f;
+  for (int id : {kCtrlThemeToggle, kCtrlPinToggle, kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings}) {
+    if (Ctrl* c = findCtrl(id)) {
+      c->rect = D2D1::RectF(tbRight - tbBtnW, tbTop, tbRight, tbBot);
+      tbRight -= (tbBtnW + tbBtnGap);
+    }
   }
 
   // Column 1 (Left): Controls & Model Configuration (unchanged)
@@ -1469,6 +1638,17 @@ void layoutUI() {
   g->layout.previewCard = D2D1::RectF(midL, ry, midR, botY);
   g->layout.previewHeader = D2D1::RectF(midL, ry, midR, ry + cardHdrH);
   g->layout.previewCanvas = D2D1::RectF(midL + 1.0f, ry + cardHdrH, midR - 1.0f, botY - 1.0f);
+  {
+    // Compact centered clickable zone on the empty preview canvas (avoids accidental opens).
+    const float cW = std::max(0.0f, g->layout.previewCanvas.right - g->layout.previewCanvas.left);
+    const float cH = std::max(0.0f, g->layout.previewCanvas.bottom - g->layout.previewCanvas.top);
+    const float czW = std::min(std::clamp(cW * 0.56f, 180.0f, 248.0f), std::max(0.0f, cW - 28.0f));
+    const float czH = std::min(std::clamp(cH * 0.36f, 152.0f, 188.0f), std::max(0.0f, cH - 28.0f));
+    const float ccx = (g->layout.previewCanvas.left + g->layout.previewCanvas.right) * 0.5f;
+    const float ccy = (g->layout.previewCanvas.top + g->layout.previewCanvas.bottom) * 0.5f;
+    g->layout.previewClickZone =
+        D2D1::RectF(ccx - czW * 0.5f, ccy - czH * 0.5f, ccx + czW * 0.5f, ccy + czH * 0.5f);
+  }
 
   // Preview toolbar buttons (right-aligned inside previewHeader)
   float zx = midR - 10.0f;
@@ -1508,11 +1688,12 @@ void layoutModals() {
 
   // Close-confirmation dialog.
   {
-    const float dlgW = 430.0f, dlgH = 186.0f;
+    const float dlgW = 440.0f, dlgH = 192.0f;
     const float dcx = W * 0.5f, dcy = H * 0.5f;
     D2D1_RECT_F& d = g->closeDialogRect;
     d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
-    const float bH = 32.0f, bGap = 8.0f, bPadR = 20.0f, bPadB = 18.0f;
+    g->closeDialogCloseBtn = D2D1::RectF(d.right - 40.0f, d.top + 12.0f, d.right - 12.0f, d.top + 40.0f);
+    const float bH = 34.0f, bGap = 8.0f, bPadR = 24.0f, bPadB = 18.0f;
     const float btnBottom = d.bottom - bPadB, btnRight = d.right - bPadR;
     const float minW = 128.0f, exitW = 96.0f;
     g->closeDialogMinBtn = D2D1::RectF(btnRight - minW, btnBottom - bH, btnRight, btnBottom);
@@ -1522,19 +1703,23 @@ void layoutModals() {
 
   // Settings dialog: clamp to leave a margin so it always fits the window.
   {
-    const float setW = std::min(600.0f, W - 40.0f);
-    const float setH = std::min(470.0f, H - 40.0f);
+    const float setW = std::min(620.0f, W - 40.0f);
+    const float setH = std::min(498.0f, H - 40.0f);
     const float scx = W * 0.5f, scy = H * 0.5f;
     D2D1_RECT_F& sr = g->settingsRect;
     sr = D2D1::RectF(scx - setW * 0.5f, scy - setH * 0.5f, scx + setW * 0.5f, scy + setH * 0.5f);
     const float L = sr.left, T = sr.top, R = sr.right;
-    g->settingsHotkeyField = D2D1::RectF(L + 24.0f, T + 104.0f, L + 344.0f, T + 144.0f);
-    g->settingsResetBtn = D2D1::RectF(L + 356.0f, T + 104.0f, L + 452.0f, T + 144.0f);
-    g->settingsToggleTrack = D2D1::RectF(R - 66.0f, T + 114.0f, R - 24.0f, T + 134.0f);
-    g->settingsToggleRow = D2D1::RectF(R - 130.0f, T + 104.0f, R - 24.0f, T + 144.0f);
+    g->settingsCloseBtn = D2D1::RectF(R - 40.0f, T + 12.0f, R - 12.0f, T + 40.0f);
+    const float rowTop = T + 106.0f;
+    const float rowBot = rowTop + 40.0f;
+    g->settingsToggleTrack = D2D1::RectF(R - 66.0f, rowTop + 10.0f, R - 24.0f, rowTop + 30.0f);
+    g->settingsToggleRow = D2D1::RectF(R - 116.0f, rowTop, R - 24.0f, rowBot);
+    g->settingsResetBtn = D2D1::RectF(g->settingsToggleRow.left - 102.0f, rowTop,
+                                      g->settingsToggleRow.left - 12.0f, rowBot);
+    g->settingsHotkeyField = D2D1::RectF(L + 24.0f, rowTop, g->settingsResetBtn.left - 10.0f, rowBot);
     g->settingsDoneBtn =
-        D2D1::RectF(R - 120.0f, sr.bottom - 50.0f, R - 24.0f, sr.bottom - 18.0f);
-    g->settingsListTop = D2D1::RectF(L + 24.0f, T + 218.0f, R - 24.0f, T + 407.0f);
+        D2D1::RectF(R - 116.0f, sr.bottom - 52.0f, R - 24.0f, sr.bottom - 18.0f);
+    g->settingsListTop = D2D1::RectF(L + 24.0f, T + 224.0f, R - 24.0f, sr.bottom - 66.0f);
   }
 }
 
@@ -1580,8 +1765,22 @@ void tickAnimations() {
     }
   }
 
+  float dzTarget = g->previewClickHot ? 1.0f : 0.0f;
+  float dzDiff = dzTarget - g->previewClickAnim;
+  if (std::fabs(dzDiff) > 0.01f) {
+    g->previewClickAnim += dzDiff * 0.25f;
+    keepRunning = true;
+  } else {
+    g->previewClickAnim = dzTarget;
+  }
+
   if (g->busy) {
     g->ringPhase = std::fmod(g->ringPhase + 5.5f, 360.0f);
+    keepRunning = true;
+  }
+
+  if (g->updateChecking) {
+    g->updateSpinPhase = std::fmod(g->updateSpinPhase + 6.5f, 360.0f);
     keepRunning = true;
   }
 
@@ -2253,34 +2452,48 @@ void paintTitleBar() {
   const D2D1_RECT_F& bar = g->layout.titleBar;
   const float midY = (bar.top + bar.bottom) * 0.5f;
 
-  // App icon badge (rounded accent square with crisp 2x2 table grid)
-  D2D1_RECT_F badge = D2D1::RectF(16.0f, midY - 10.0f, 36.0f, midY + 10.0f);
-  fillRound(badge, 5.0f, g->theme.accent);
+  // App icon badge (matches resources/app.ico: squircle + table with filled header bar)
+  D2D1_RECT_F badge = D2D1::RectF(16.0f, midY - 11.0f, 38.0f, midY + 11.0f);
+  fillRound(badge, 6.0f, g->theme.accent);
+  strokeRound(D2D1::RectF(badge.left + 0.5f, badge.top + 0.5f, badge.right - 0.5f, badge.bottom - 0.5f),
+              5.5f, 0.8f, rgba(255, 255, 255, 0.20f));
   setBrush(g->theme.textOnAccent);
-  D2D1_RECT_F gridBox = D2D1::RectF(badge.left + 4.5f, badge.top + 4.5f, badge.right - 4.5f,
-                                    badge.bottom - 4.5f);
-  g->dc->DrawRoundedRectangle(D2D1::RoundedRect(gridBox, 1.2f, 1.2f), g->brush, 1.2f);
-  g->dc->DrawLine(D2D1::Point2F(gridBox.left, midY - 1.0f),
-                  D2D1::Point2F(gridBox.right, midY - 1.0f), g->brush, 1.1f);
-  g->dc->DrawLine(D2D1::Point2F(badge.left + 10.0f, gridBox.top),
-                  D2D1::Point2F(badge.left + 10.0f, gridBox.bottom), g->brush, 1.1f);
+  D2D1_RECT_F tbl = D2D1::RectF(badge.left + 4.8f, badge.top + 5.2f, badge.right - 4.8f,
+                                badge.bottom - 5.2f);
+  g->dc->DrawRoundedRectangle(D2D1::RoundedRect(tbl, 1.6f, 1.6f), g->brush, 1.25f);
+  const float tblHdrBot = tbl.top + (tbl.bottom - tbl.top) * 0.34f;
+  g->dc->FillRectangle(D2D1::RectF(tbl.left + 0.5f, tbl.top + 0.5f, tbl.right - 0.5f, tblHdrBot),
+                       g->brush);
+  const float tblMidY = tblHdrBot + (tbl.bottom - tblHdrBot) * 0.50f;
+  const float tblColX = tbl.left + (tbl.right - tbl.left) * 0.44f;
+  g->dc->DrawLine(D2D1::Point2F(tbl.left + 0.8f, tblMidY),
+                  D2D1::Point2F(tbl.right - 0.8f, tblMidY), g->brush, 1.05f);
+  g->dc->DrawLine(D2D1::Point2F(tblColX, tblHdrBot),
+                  D2D1::Point2F(tblColX, tbl.bottom - 0.8f), g->brush, 1.05f);
 
   const D2D1_COLOR_F titleCol = g->windowActive ? g->theme.textPrimary : g->theme.textTertiary;
-  drawText(L"表格识别工具", g->fmtTitle, D2D1::RectF(46.0f, bar.top, 165.0f, bar.bottom), titleCol);
+  drawText(L"表格识别工具", g->fmtTitle, D2D1::RectF(48.0f, bar.top, 166.0f, bar.bottom), titleCol);
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float pillMaxRight = g->layout.capMin.left - 160.0f;  // leave room for the About/Settings icons
-    if (pillMaxRight > 200.0f) {
-      float pillW = std::min(pillMaxRight - 166.0f, 24.0f + (float)fname.size() * 7.8f);
-      D2D1_RECT_F pill = D2D1::RectF(166.0f, midY - 11.0f, 166.0f + pillW, midY + 11.0f);
+    float leftEdgeOfIcons = g->layout.capMin.left - 196.0f;
+    if (Ctrl* sc = findCtrl(kCtrlSettings)) leftEdgeOfIcons = sc->rect.left - 12.0f;
+    if (leftEdgeOfIcons > 210.0f) {
+      float measured = textWidth(fname, g->fmtCaption);
+      float pillW = std::min(leftEdgeOfIcons - 168.0f, std::max(56.0f, measured + 22.0f));
+      D2D1_RECT_F pill = D2D1::RectF(168.0f, midY - 11.0f, 168.0f + pillW, midY + 11.0f);
       fillRound(pill, 11.0f, g->theme.cardFill);
       strokeRound(pill, 11.0f, 1.0f, g->theme.cardStroke);
       drawText(fname, g->fmtCaption,
-               D2D1::RectF(pill.left + 10.0f, pill.top, pill.right - 10.0f, pill.bottom),
+               D2D1::RectF(pill.left + 11.0f, pill.top, pill.right - 11.0f, pill.bottom),
                g->theme.textSecondary);
     }
   }
+
+  // Subtle vertical separator between utility icons and Windows caption buttons
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(g->layout.capMin.left - 5.5f, midY - 8.0f),
+                  D2D1::Point2F(g->layout.capMin.left - 5.5f, midY + 8.0f), g->brush, 1.0f);
 
   auto paintCapBtn = [&](const D2D1_RECT_F& r, int btnId, bool isClose) {
     bool hot = (g->hotCaptionBtn == btnId);
@@ -2320,8 +2533,8 @@ void paintTitleBar() {
 
 void paintSidebarSurface() {
   const D2D1_RECT_F& mc = g->layout.modelCard;
-  fillRound(mc, 8.0f, g->theme.cardFill);
-  strokeRound(mc, 8.0f, 1.0f, g->theme.cardStroke);
+  fillRound(mc, kRadiusCard, g->theme.cardFill);
+  strokeRound(mc, kRadiusCard, 1.0f, g->theme.cardStroke);
   drawText(L"模型配置", g->fmtSection,
            D2D1::RectF(mc.left + 12.0f, mc.top + 8.0f, mc.right - 12.0f, mc.top + 32.0f),
            g->theme.textPrimary);
@@ -2355,8 +2568,8 @@ void paintInfoBar() {
       break;
   }
 
-  fillRound(r, 6.0f, bg);
-  strokeRound(r, 6.0f, 1.0f, g->theme.cardStroke);
+  fillRound(r, kRadiusInfoBar, bg);
+  strokeRound(r, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
   float cy = (r.top + r.bottom) * 0.5f;
   float cx = r.left + 20.0f;
@@ -2379,8 +2592,8 @@ void paintPreviewCard() {
   const D2D1_RECT_F& hdr = g->layout.previewHeader;
   const D2D1_RECT_F& canvas = g->layout.previewCanvas;
 
-  fillRound(card, 8.0f, g->theme.cardFill);
-  strokeRound(card, 8.0f, 1.0f, g->theme.cardStroke);
+  fillRound(card, kRadiusCard, g->theme.cardFill);
+  strokeRound(card, kRadiusCard, 1.0f, g->theme.cardStroke);
 
   drawText(L"图片预览", g->fmtSection,
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
@@ -2423,30 +2636,40 @@ void paintPreviewCard() {
               rgba(0, 0, 0, g->dark ? 0.35f : 0.08f));
     g->dc->DrawBitmap(g->previewBmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
   } else {
-    D2D1_RECT_F dz = D2D1::RectF(canvas.left + 18.0f, canvas.top + 18.0f, canvas.right - 18.0f,
-                                 canvas.bottom - 18.0f);
-    strokeRound(dz, 8.0f, 1.25f, g->theme.cardStroke, g->dashStroke);
+    const D2D1_RECT_F& dz = g->layout.previewClickZone;
+    const float t = g->previewClickAnim;
+    D2D1_COLOR_F dzFill = lerpColor(g->theme.cardFillSecondary, g->theme.accentSubtle, t * 0.75f);
+    D2D1_COLOR_F dzStroke = lerpColor(g->theme.cardStroke, g->theme.accent, t * 0.85f);
+    fillRound(dz, 12.0f, dzFill);
+    strokeRound(dz, 12.0f, 1.25f + t * 0.35f, dzStroke, g->dashStroke);
 
     float cx = (dz.left + dz.right) * 0.5f;
     float cy = (dz.top + dz.bottom) * 0.5f;
-    fillRound(D2D1::RectF(cx - 24.0f, cy - 52.0f, cx + 24.0f, cy - 4.0f), 24.0f,
+    fillRound(D2D1::RectF(cx - 22.0f, cy - 54.0f, cx + 22.0f, cy - 10.0f), 22.0f,
               g->theme.accentSubtle);
-    drawIcon(IconKind::OpenFolder, cx, cy - 28.0f, 22.0f, g->theme.accent);
+    drawIcon(IconKind::OpenFolder, cx, cy - 32.0f, 20.0f, g->theme.accent);
 
-    drawText(L"拖入表格图片到此处", g->fmtBodyCenter,
-             D2D1::RectF(dz.left + 12.0f, cy + 6.0f, dz.right - 12.0f, cy + 28.0f),
+    drawText(L"点击选择或拖入表格图片", g->fmtBodyCenter,
+             D2D1::RectF(dz.left + 10.0f, cy - 2.0f, dz.right - 10.0f, cy + 20.0f),
              g->theme.textPrimary);
-    drawText(L"点击打开图片，或按 Ctrl+V 粘贴截图\n支持 PNG · JPG · BMP · WebP",
-             g->fmtCaptionWrapCenter,
-             D2D1::RectF(dz.left + 16.0f, cy + 32.0f, dz.right - 16.0f, cy + 72.0f),
+    drawText(L"支持 PNG · JPG · BMP · WebP", g->fmtCaptionWrapCenter,
+             D2D1::RectF(dz.left + 10.0f, cy + 22.0f, dz.right - 10.0f, cy + 40.0f),
              g->theme.textTertiary);
+
+    // Subtle shortcut hint pill below the caption
+    const std::wstring hint = L"Ctrl + V 粘贴截图";
+    float hw = std::min(dz.right - dz.left - 24.0f, textWidth(hint, g->fmtMicro) + 18.0f);
+    D2D1_RECT_F hp = D2D1::RectF(cx - hw * 0.5f, cy + 46.0f, cx + hw * 0.5f, cy + 66.0f);
+    fillRound(hp, 10.0f, g->theme.ctrlFill);
+    strokeRound(hp, 10.0f, 0.9f, g->theme.ctrlStroke);
+    drawText(hint, g->fmtMicro, hp, g->theme.textSecondary);
   }
   g->dc->PopAxisAlignedClip();
 
   if (g->dragOver) {
-    fillRound(card, 8.0f, g->theme.accentSubtle);
+    fillRound(card, kRadiusCard, g->theme.accentSubtle);
     strokeRound(D2D1::RectF(card.left + 1.0f, card.top + 1.0f, card.right - 1.0f, card.bottom - 1.0f),
-                8.0f, 2.0f, g->theme.accent, g->dashStroke);
+                kRadiusCard, 2.0f, g->theme.accent, g->dashStroke);
     float cx = (card.left + card.right) * 0.5f;
     float cy = (card.top + card.bottom) * 0.5f;
     D2D1_RECT_F badge = D2D1::RectF(cx - 88.0f, cy - 20.0f, cx + 88.0f, cy + 20.0f);
@@ -2506,8 +2729,8 @@ void paintTableCard() {
   const D2D1_RECT_F& hdr = g->layout.tableHeader;
   const D2D1_RECT_F& body = g->layout.tableBody;
 
-  fillRound(card, 8.0f, g->theme.cardFill);
-  strokeRound(card, 8.0f, 1.0f, g->theme.cardStroke);
+  fillRound(card, kRadiusCard, g->theme.cardFill);
+  strokeRound(card, kRadiusCard, 1.0f, g->theme.cardStroke);
 
   drawText(L"识别结果", g->fmtSection,
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
@@ -2525,7 +2748,7 @@ void paintTableCard() {
     size_t rows = g->grid.size();
     size_t cols = g->colWidths.size();
     std::wstring badgeText = std::to_wstring(rows) + L" 行 × " + std::to_wstring(cols) + L" 列";
-    float bw = 20.0f + (float)badgeText.size() * 6.8f;
+    float bw = textWidth(badgeText, g->fmtMicro) + 18.0f;
     D2D1_RECT_F badge = D2D1::RectF(statusX, midY - 10.0f, statusX + bw, midY + 10.0f);
     fillRound(badge, 10.0f, g->theme.accentSubtle);
     drawText(badgeText, g->fmtMicro, badge, g->theme.accent);
@@ -2735,8 +2958,8 @@ void paintControls() {
       D2D1_COLOR_F fill = !c.enabled
                               ? g->theme.ctrlDisabled
                               : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim);
-      fillRound(r, 5.0f, fill);
-      strokeRound(r, 5.0f, 1.0f, c.focused ? g->theme.accent : g->theme.ctrlStroke);
+      fillRound(r, kRadiusCtrl, fill);
+      strokeRound(r, kRadiusCtrl, 1.0f, c.focused ? g->theme.accent : g->theme.ctrlStroke);
       if (c.enabled && !c.focused) {
         setBrush(g->theme.ctrlStrokeBottom);
         g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
@@ -2796,8 +3019,8 @@ void paintControls() {
                               ? g->theme.ctrlDisabled
                               : (c.down ? g->theme.ctrlPressed
                                         : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim));
-      fillRound(r, 5.0f, fill);
-      strokeRound(r, 5.0f, 1.0f, (g->openCombo == i) ? g->theme.accent : g->theme.ctrlStroke);
+      fillRound(r, kRadiusCtrl, fill);
+      strokeRound(r, kRadiusCtrl, 1.0f, (g->openCombo == i) ? g->theme.accent : g->theme.ctrlStroke);
 
       if (c.enabled && g->openCombo != i) {
         setBrush(g->theme.ctrlStrokeBottom);
@@ -2857,25 +3080,36 @@ void paintControls() {
       drawBottomBevel = c.enabled;
     }
 
-    if (fill.a > 0.005f) fillRound(r, 5.0f, fill);
-    if (drawStroke) strokeRound(r, 5.0f, 1.0f, stroke);
+    if (fill.a > 0.005f) fillRound(r, kRadiusCtrl, fill);
+    if (drawStroke) strokeRound(r, kRadiusCtrl, 1.0f, stroke);
     if (drawBottomBevel) {
       setBrush(g->theme.ctrlStrokeBottom);
-      g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
-                      D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
+      g->dc->DrawLine(D2D1::Point2F(r.left + 5.0f, r.bottom - 0.5f),
+                      D2D1::Point2F(r.right - 5.0f, r.bottom - 0.5f), g->brush, 1.0f);
     }
 
     float cx = (r.left + r.right) * 0.5f;
     float cy = (r.top + r.bottom) * 0.5f;
     if (c.label.empty()) {
-      drawIcon(c.icon, cx, cy, 14.0f, fg, c.checked);
+      drawIcon(c.icon, cx, cy, 14.5f, fg, c.checked);
+      if (c.id == kCtrlCheckUpdate && !g->stagedUpdateVersion.empty()) {
+        // Notification badge dot when a verified GitHub update is staged
+        setBrush(g->theme.successAccent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 7.0f, r.top + 7.0f), 3.2f, 3.2f),
+                           g->brush);
+      }
     } else if (c.icon != IconKind::None) {
-      float estTextW = (float)c.label.size() * 12.0f;
-      float groupW = std::min(r.right - r.left - 14.0f, 18.0f + estTextW);
+      IDWriteTextFormat* lblFmt =
+          (c.variant == BtnVariant::Accent) ? g->fmtBodyStrong : g->fmtBody;
+      const float iconSz = 13.5f;
+      const float gap = 6.5f;
+      float tw = textWidth(c.label, lblFmt);
+      float maxGroupW = std::max(0.0f, (r.right - r.left) - 16.0f);
+      float groupW = std::min(maxGroupW, iconSz + gap + tw);
       float startX = cx - groupW * 0.5f;
-      drawIcon(c.icon, startX + 7.0f, cy, 13.5f, fg);
-      drawText(c.label, (c.variant == BtnVariant::Accent) ? g->fmtBodyStrong : g->fmtBody,
-               D2D1::RectF(startX + 20.0f, r.top, r.right - 6.0f, r.bottom), fg);
+      drawIcon(c.icon, startX + iconSz * 0.5f, cy, iconSz, fg);
+      drawText(c.label, lblFmt,
+               D2D1::RectF(startX + iconSz + gap, r.top, r.right - 8.0f, r.bottom), fg);
     } else {
       drawText(c.label, g->fmtBodyCenter, r, fg);
     }
@@ -2903,8 +3137,8 @@ void paintComboPopup() {
               9.0f, rgba(0, 0, 0, g->dark ? 0.10f : 0.045f));
   }
 
-  fillRound(pop, 8.0f, g->theme.flyoutFill);
-  strokeRound(pop, 8.0f, 1.0f, g->theme.flyoutStroke);
+  fillRound(pop, kRadiusCard, g->theme.flyoutFill);
+  strokeRound(pop, kRadiusCard, 1.0f, g->theme.flyoutStroke);
 
   for (int i = 0; i < c.itemCount; ++i) {
     D2D1_RECT_F item = D2D1::RectF(pop.left + 5.0f, pop.top + 5.0f + i * itemH, pop.right - 5.0f,
@@ -2924,67 +3158,129 @@ void paintComboPopup() {
   }
 }
 
+void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool closeHot,
+                       bool closeDown) {
+  const bool dark = g->dark;
+  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
+            rgba(0, 0, 0, dark ? 0.55f : 0.42f));
+  for (int k = 14; k >= 1; --k) {
+    float s = (float)k * 1.6f;
+    fillRound(D2D1::RectF(d.left - s, d.top - s + 4.0f, d.right + s, d.bottom + s + 4.0f),
+              kRadiusModal + s, rgba(0, 0, 0, dark ? 0.022f : 0.016f));
+  }
+  D2D1_COLOR_F card = dark ? rgba(44, 44, 44, 1.0f) : rgba(252, 252, 252, 1.0f);
+  fillRound(d, kRadiusModal, card);
+  strokeRound(d, kRadiusModal, 1.0f, g->theme.flyoutStroke);
+
+  if (closeHot) {
+    fillRound(closeBtn, kRadiusCtrl,
+              closeDown ? g->theme.subtlePressed : g->theme.subtleHover);
+  }
+  drawIcon(IconKind::Close, (closeBtn.left + closeBtn.right) * 0.5f,
+           (closeBtn.top + closeBtn.bottom) * 0.5f, 11.5f,
+           closeHot ? g->theme.textPrimary : g->theme.textSecondary);
+}
+
+void paintModalButton(const D2D1_RECT_F& r, const wchar_t* label, bool accent, bool hot,
+                      bool down) {
+  D2D1_COLOR_F fill, stroke, fg;
+  if (accent) {
+    fill = down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
+    stroke = rgba(0, 0, 0, 0.10f);
+    fg = g->theme.textOnAccent;
+  } else {
+    fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
+    stroke = g->theme.ctrlStroke;
+    fg = g->theme.textPrimary;
+  }
+  fillRound(r, kRadiusCtrl, fill);
+  strokeRound(r, kRadiusCtrl, 1.0f, stroke);
+  if (!accent) {
+    setBrush(g->theme.ctrlStrokeBottom);
+    g->dc->DrawLine(D2D1::Point2F(r.left + 5.0f, r.bottom - 0.5f),
+                    D2D1::Point2F(r.right - 5.0f, r.bottom - 0.5f), g->brush, 1.0f);
+  }
+  drawText(label, g->fmtBodyCenter, r, fg);
+}
+
+float paintKeycapRow(const std::vector<std::wstring>& keys, float startX, float midY,
+                     float maxRight, bool accentStyle, bool dimmed) {
+  float x = startX;
+  const float capH = 22.0f;
+  const float top = midY - capH * 0.5f;
+  const float bot = midY + capH * 0.5f;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i > 0) {
+      const float plusW = 14.0f;
+      if (x + plusW > maxRight) break;
+      drawText(L"+", g->fmtMicro, D2D1::RectF(x, top, x + plusW, bot), g->theme.textTertiary);
+      x += plusW;
+    }
+    const std::wstring& k = keys[i];
+    float kw = std::max(24.0f, textWidth(k, g->fmtMicro) + 14.0f);
+    if (x + kw > maxRight) break;
+    D2D1_RECT_F kr = D2D1::RectF(x, top, x + kw, bot);
+    D2D1_COLOR_F bg = accentStyle ? g->theme.accentSubtle
+                                  : (dimmed ? g->theme.ctrlDisabled : g->theme.ctrlFill);
+    D2D1_COLOR_F bd = accentStyle ? g->theme.accent : g->theme.ctrlStroke;
+    D2D1_COLOR_F fg = accentStyle ? g->theme.accent
+                                  : (dimmed ? g->theme.textDisabled : g->theme.textPrimary);
+    fillRound(kr, 4.5f, bg);
+    strokeRound(kr, 4.5f, 1.0f, bd);
+    if (!accentStyle && !dimmed) {
+      setBrush(g->theme.ctrlStrokeBottom);
+      g->dc->DrawLine(D2D1::Point2F(kr.left + 3.0f, kr.bottom - 0.5f),
+                      D2D1::Point2F(kr.right - 3.0f, kr.bottom - 0.5f), g->brush, 1.0f);
+    }
+    drawText(k, g->fmtMicro, kr, fg);
+    x += kw;
+  }
+  return x;
+}
+
+std::vector<std::wstring> hotkeyTokens(UINT mods, UINT vk) {
+  std::vector<std::wstring> out;
+  if (mods & MOD_CONTROL) out.push_back(L"Ctrl");
+  if (mods & MOD_ALT) out.push_back(L"Alt");
+  if (mods & MOD_SHIFT) out.push_back(L"Shift");
+  if (mods & MOD_WIN) out.push_back(L"Win");
+  if (vk != 0) {
+    std::wstring key = hotkeyToString(0, vk);
+    if (!key.empty()) out.push_back(key);
+  }
+  return out;
+}
+
 void paintCloseDialog() {
   if (!g->closeDialogOpen) return;
   const D2D1_RECT_F& dlg = g->closeDialogRect;
 
-  // Dim scrim: strong enough to clearly separate the modal from the window behind.
-  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-            rgba(0, 0, 0, g->dark ? 0.55f : 0.42f));
-
-  // Soft drop shadow built from stacked, very-low-alpha rounded rects.
-  for (int k = 14; k >= 1; --k) {
-    float s = (float)k * 1.6f;
-    fillRound(D2D1::RectF(dlg.left - s, dlg.top - s + 4.0f, dlg.right + s, dlg.bottom + s + 4.0f),
-              10.0f + s, rgba(0, 0, 0, g->dark ? 0.022f : 0.016f));
-  }
-
-  // Opaque dialog surface (matching the flyout hue so it reads as the same material).
-  D2D1_COLOR_F card = g->dark ? rgba(44, 44, 44, 1.0f) : rgba(252, 252, 252, 1.0f);
-  fillRound(dlg, 8.0f, card);
-  strokeRound(dlg, 8.0f, 1.0f, g->theme.flyoutStroke);
+  paintModalSurface(dlg, g->closeDialogCloseBtn, g->closeDialogHot == 3,
+                    g->closeDialogDown == 3 && g->closeDialogHot == 3);
 
   drawText(L"关闭表格识别工具", g->fmtDialogTitle,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 18.0f, dlg.right - 24.0f, dlg.top + 46.0f),
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 18.0f, dlg.right - 48.0f, dlg.top + 46.0f),
            g->theme.textPrimary);
   drawText(L"是否将程序最小化到系统托盘，在后台继续运行？", g->fmtBody,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 52.0f, dlg.right - 24.0f, dlg.top + 74.0f),
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 54.0f, dlg.right - 24.0f, dlg.top + 76.0f),
            g->theme.textSecondary);
-  drawText(L"最小化后按 Ctrl + Win + V 可随时识别剪贴板图片。", g->fmtCaption,
-           D2D1::RectF(dlg.left + 24.0f, dlg.top + 76.0f, dlg.right - 24.0f, dlg.top + 96.0f),
+  std::wstring tipLine =
+      g->hotkeyEnabled
+          ? (L"最小化后按 " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) +
+             L" 可随时识别剪贴板图片。")
+          : L"最小化后可在系统托盘右键随时唤起或识别剪贴板图片。";
+  drawText(tipLine, g->fmtCaption,
+           D2D1::RectF(dlg.left + 24.0f, dlg.top + 78.0f, dlg.right - 24.0f, dlg.top + 98.0f),
            g->theme.textTertiary);
 
-  // Command-bar divider (WinUI ContentDialog separates content from its commands).
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(dlg.left + 24.0f, dlg.top + 118.0f),
-                  D2D1::Point2F(dlg.right - 24.0f, dlg.top + 118.0f), g->brush, 1.0f);
+  g->dc->DrawLine(D2D1::Point2F(dlg.left + 24.0f, dlg.bottom - 66.0f),
+                  D2D1::Point2F(dlg.right - 24.0f, dlg.bottom - 66.0f), g->brush, 1.0f);
 
-  auto paintDlgBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool accent, bool hot,
-                         bool down) {
-    D2D1_COLOR_F fill, stroke, fg;
-    if (accent) {
-      fill = down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
-      stroke = rgba(0, 0, 0, 0.10f);
-      fg = g->theme.textOnAccent;
-    } else {
-      fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
-      stroke = g->theme.ctrlStroke;
-      fg = g->theme.textPrimary;
-    }
-    fillRound(r, 5.0f, fill);
-    strokeRound(r, 5.0f, 1.0f, stroke);
-    if (!accent) {
-      setBrush(g->theme.ctrlStrokeBottom);
-      g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
-                      D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
-    }
-    drawText(label, g->fmtBodyCenter, r, fg);
-  };
-  // Left: secondary "完全退出"; right: accent primary "最小化到托盘" (recommended default).
-  paintDlgBtn(g->closeDialogExitBtn, L"完全退出", false, g->closeDialogHot == 2,
-              g->closeDialogDown == 2 && g->closeDialogHot == 2);
-  paintDlgBtn(g->closeDialogMinBtn, L"最小化到托盘", true, g->closeDialogHot == 1,
-              g->closeDialogDown == 1 && g->closeDialogHot == 1);
+  paintModalButton(g->closeDialogExitBtn, L"完全退出", false, g->closeDialogHot == 2,
+                   g->closeDialogDown == 2 && g->closeDialogHot == 2);
+  paintModalButton(g->closeDialogMinBtn, L"最小化到托盘", true, g->closeDialogHot == 1,
+                   g->closeDialogDown == 1 && g->closeDialogHot == 1);
 }
 
 void paintSettings() {
@@ -2993,114 +3289,136 @@ void paintSettings() {
   const float L = d.left, T = d.top, R = d.right;
   const bool dark = g->dark;
 
-  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-            rgba(0, 0, 0, dark ? 0.55f : 0.42f));
-  for (int k = 14; k >= 1; --k) {
-    float s = (float)k * 1.6f;
-    fillRound(D2D1::RectF(d.left - s, d.top - s + 4.0f, d.right + s, d.bottom + s + 4.0f),
-              10.0f + s, rgba(0, 0, 0, dark ? 0.022f : 0.016f));
-  }
-  D2D1_COLOR_F card = dark ? rgba(44, 44, 44, 1.0f) : rgba(252, 252, 252, 1.0f);
-  fillRound(d, 8.0f, card);
-  strokeRound(d, 8.0f, 1.0f, g->theme.flyoutStroke);
+  paintModalSurface(d, g->settingsCloseBtn, g->settingsHot == 5,
+                    g->settingsDown == 5 && g->settingsHot == 5);
 
   drawText(L"快捷键设置", g->fmtDialogTitle,
-           D2D1::RectF(L + 24.0f, T + 16.0f, R - 24.0f, T + 46.0f), g->theme.textPrimary);
+           D2D1::RectF(L + 24.0f, T + 16.0f, R - 48.0f, T + 46.0f), g->theme.textPrimary);
 
   // --- Global hotkey ---
-  drawText(L"全局快捷键", g->fmtSection, D2D1::RectF(L + 24.0f, T + 56.0f, R - 24.0f, T + 80.0f),
+  drawText(L"全局快捷键", g->fmtSection, D2D1::RectF(L + 24.0f, T + 58.0f, R - 24.0f, T + 80.0f),
            g->theme.textPrimary);
-  drawText(L"在任意程序中唤起「识别剪贴板图片」。点击输入框后按下新的组合键。", g->fmtCaption,
-           D2D1::RectF(L + 24.0f, T + 80.0f, R - 24.0f, T + 98.0f), g->theme.textTertiary);
+  drawText(L"在任意窗口中直接识别剪贴板表格图片，点击输入框即可录制新组合键。", g->fmtCaption,
+           D2D1::RectF(L + 24.0f, T + 81.0f, R - 24.0f, T + 99.0f), g->theme.textTertiary);
 
   const D2D1_RECT_F& fld = g->settingsHotkeyField;
   {
     bool hot = (g->settingsHot == 1) || g->capturingHotkey;
-    D2D1_COLOR_F fill = !g->hotkeyEnabled
-                            ? g->theme.ctrlDisabled
-                            : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
-    fillRound(fld, 5.0f, fill);
-    strokeRound(fld, 5.0f, g->capturingHotkey ? 1.6f : 1.0f,
+    D2D1_COLOR_F fill = g->capturingHotkey
+                            ? g->theme.accentSubtle
+                            : (!g->hotkeyEnabled ? g->theme.ctrlDisabled
+                                                 : (hot ? g->theme.ctrlHover : g->theme.ctrlFill));
+    fillRound(fld, kRadiusCtrl, fill);
+    strokeRound(fld, kRadiusCtrl, g->capturingHotkey ? 1.6f : 1.0f,
                 g->capturingHotkey ? g->theme.accent : g->theme.ctrlStroke);
-    std::wstring text = g->capturingHotkey ? L"请按下新的组合键…  (Esc 取消)"
-                                           : hotkeyToString(g->hotkeyMods, g->hotkeyVk);
-    D2D1_COLOR_F col = g->capturingHotkey ? g->theme.accent
-                                          : (g->hotkeyEnabled ? g->theme.textPrimary
-                                                              : g->theme.textDisabled);
-    drawText(text, g->fmtBody,
-             D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 12.0f, fld.bottom), col);
+    if (!g->capturingHotkey && g->hotkeyEnabled) {
+      setBrush(g->theme.ctrlStrokeBottom);
+      g->dc->DrawLine(D2D1::Point2F(fld.left + 5.0f, fld.bottom - 0.5f),
+                      D2D1::Point2F(fld.right - 5.0f, fld.bottom - 0.5f), g->brush, 1.0f);
+    }
+
+    const float fldMidY = (fld.top + fld.bottom) * 0.5f;
+    if (g->capturingHotkey) {
+      std::vector<std::wstring> held = hotkeyTokens(g->capturingMods, 0);
+      if (!held.empty()) {
+        float endX = paintKeycapRow(held, fld.left + 10.0f, fldMidY, fld.right - 84.0f, true, false);
+        drawText(L"+ 按主键…", g->fmtCaption,
+                 D2D1::RectF(endX + 6.0f, fld.top, fld.right - 10.0f, fld.bottom),
+                 g->theme.accent);
+      } else {
+        drawText(L"请按下组合键（如 Ctrl + Alt + V）…", g->fmtBody,
+                 D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 12.0f, fld.bottom),
+                 g->theme.accent);
+      }
+    } else {
+      std::vector<std::wstring> tokens = hotkeyTokens(g->hotkeyMods, g->hotkeyVk);
+      float endX = paintKeycapRow(tokens, fld.left + 10.0f, fldMidY, fld.right - 68.0f, false,
+                                  !g->hotkeyEnabled);
+      if (g->settingsHot == 1 && fld.right - endX > 66.0f) {
+        drawText(L"点击录制", g->fmtCaption,
+                 D2D1::RectF(fld.right - 64.0f, fld.top, fld.right - 10.0f, fld.bottom),
+                 g->theme.accent);
+      }
+    }
   }
 
-  auto paintBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool accent, bool hot, bool down) {
-    D2D1_COLOR_F fill, stroke, fg;
-    if (accent) {
-      fill = down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
-      stroke = rgba(0, 0, 0, 0.10f);
-      fg = g->theme.textOnAccent;
-    } else {
-      fill = down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
-      stroke = g->theme.ctrlStroke;
-      fg = g->theme.textPrimary;
-    }
-    fillRound(r, 5.0f, fill);
-    strokeRound(r, 5.0f, 1.0f, stroke);
-    if (!accent) {
-      setBrush(g->theme.ctrlStrokeBottom);
-      g->dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.bottom - 0.5f),
-                      D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
-    }
-    drawText(label, g->fmtBodyCenter, r, fg);
-  };
-  paintBtn(g->settingsResetBtn, L"恢复默认", false, g->settingsHot == 2,
-           g->settingsDown == 2 && g->settingsHot == 2);
+  paintModalButton(g->settingsResetBtn, L"恢复默认", false, g->settingsHot == 2,
+                   g->settingsDown == 2 && g->settingsHot == 2);
 
-  // Enable toggle (label + switch).
+  // Enable toggle (label + Fluent switch with hover polish).
   const D2D1_RECT_F& trk = g->settingsToggleTrack;
   drawText(L"启用", g->fmtBody,
-           D2D1::RectF(g->settingsToggleRow.left, g->settingsToggleRow.top, trk.left - 10.0f,
+           D2D1::RectF(g->settingsToggleRow.left + 4.0f, g->settingsToggleRow.top, trk.left - 8.0f,
                        g->settingsToggleRow.bottom),
-           g->theme.textSecondary);
+           g->settingsHot == 3 ? g->theme.textPrimary : g->theme.textSecondary);
   {
-    D2D1_COLOR_F on = g->theme.accent;
-    D2D1_COLOR_F off = dark ? rgba(255, 255, 255, 0.20f) : rgba(0, 0, 0, 0.22f);
+    D2D1_COLOR_F on = (g->settingsHot == 3) ? g->theme.accentHover : g->theme.accent;
+    D2D1_COLOR_F off = dark ? rgba(255, 255, 255, g->settingsHot == 3 ? 0.28f : 0.20f)
+                            : rgba(0, 0, 0, g->settingsHot == 3 ? 0.28f : 0.20f);
     fillRound(trk, 10.0f, g->hotkeyEnabled ? on : off);
     float cy = (trk.top + trk.bottom) * 0.5f;
     float kx = g->hotkeyEnabled ? trk.right - 10.0f : trk.left + 10.0f;
+    float kr = (g->settingsHot == 3) ? 7.6f : 7.0f;
     setBrush(rgba(255, 255, 255));
-    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 8.0f, 8.0f), g->brush);
+    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), kr, kr), g->brush);
   }
 
-  if (!g->hotkeyError.empty()) {
-    drawText(g->hotkeyError, g->fmtCaption,
-             D2D1::RectF(L + 24.0f, T + 150.0f, R - 24.0f, T + 172.0f), g->theme.errorAccent);
+  // Status indicator line below the hotkey field
+  {
+    D2D1_COLOR_F dotCol = g->theme.textTertiary;
+    D2D1_COLOR_F txtCol = g->theme.textTertiary;
+    std::wstring statusMsg;
+    if (!g->hotkeyError.empty()) {
+      dotCol = txtCol = g->theme.errorAccent;
+      statusMsg = g->hotkeyError;
+    } else if (g->capturingHotkey) {
+      dotCol = txtCol = g->theme.accent;
+      statusMsg = L"正在录制：支持 Ctrl / Alt / Shift / Win 组合，Esc 取消，Backspace 禁用";
+    } else if (!g->hotkeyEnabled) {
+      dotCol = txtCol = g->theme.textTertiary;
+      statusMsg = L"全局快捷键已禁用";
+    } else if (g->hotkeyRegistered) {
+      dotCol = g->theme.successAccent;
+      txtCol = g->theme.textSecondary;
+      statusMsg = L"已生效 — 后台运行时也可一键识别剪贴板表格";
+    } else {
+      dotCol = txtCol = g->theme.warnAccent;
+      statusMsg = L"未注册（可能与其他程序冲突），请点击输入框更换";
+    }
+    const float sy = T + 162.0f;
+    setBrush(dotCol);
+    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(L + 29.0f, sy), 3.5f, 3.5f), g->brush);
+    drawText(statusMsg, g->fmtCaption, D2D1::RectF(L + 40.0f, sy - 10.0f, R - 24.0f, sy + 10.0f),
+             txtCol);
   }
 
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 180.0f), D2D1::Point2F(R - 24.0f, T + 180.0f),
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 184.0f), D2D1::Point2F(R - 24.0f, T + 184.0f),
                   g->brush, 1.0f);
 
-  // --- Built-in in-app shortcuts (reference) ---
+  // --- Built-in in-app shortcuts (with matching keycap badges) ---
   drawText(L"应用内快捷键", g->fmtSection,
-           D2D1::RectF(L + 24.0f, T + 190.0f, R - 24.0f, T + 214.0f), g->theme.textPrimary);
+           D2D1::RectF(L + 24.0f, T + 194.0f, R - 24.0f, T + 216.0f), g->theme.textPrimary);
   struct RefRow {
-    const wchar_t* keys;
+    std::vector<std::wstring> keys;
     const wchar_t* action;
   };
   static const RefRow refs[] = {
-      {L"Ctrl + O", L"打开图片"},
-      {L"Ctrl + V", L"粘贴剪贴板截图"},
-      {L"F5 / Ctrl + Enter", L"开始识别"},
-      {L"Esc", L"取消识别 / 关闭弹层"},
-      {L"Ctrl + S / Ctrl + E", L"导出 XLSX"},
-      {L"Ctrl + C", L"复制选中单元格 / 整张表格"},
-      {L"Ctrl + T", L"聚焦云端 Token 输入框"},
+      {{L"Ctrl", L"O"}, L"打开图片"},
+      {{L"Ctrl", L"V"}, L"粘贴剪贴板截图"},
+      {{L"F5"}, L"开始识别（或 Ctrl + Enter）"},
+      {{L"Esc"}, L"取消识别 / 关闭弹层"},
+      {{L"Ctrl", L"S"}, L"导出 XLSX（或 Ctrl + E）"},
+      {{L"Ctrl", L"C"}, L"复制选中单元格 / 整张表格"},
+      {{L"Ctrl", L"T"}, L"聚焦云端 Token 输入框"},
   };
-  const float rowH = 27.0f;
+  const float rowH = 29.0f;
   float y = g->settingsListTop.top;
+  const float listMaxY = g->settingsListTop.bottom;
   for (const RefRow& rr : refs) {
-    drawText(rr.keys, g->fmtBodyStrong, D2D1::RectF(L + 24.0f, y, L + 214.0f, y + rowH),
-             g->theme.textPrimary);
-    drawText(rr.action, g->fmtBody, D2D1::RectF(L + 218.0f, y, R - 24.0f, y + rowH),
+    if (y + rowH > listMaxY + 2.0f) break;
+    paintKeycapRow(rr.keys, L + 24.0f, y + rowH * 0.5f, L + 210.0f, false, false);
+    drawText(rr.action, g->fmtBody, D2D1::RectF(L + 214.0f, y, R - 24.0f, y + rowH),
              g->theme.textSecondary);
     setBrush(g->theme.divider);
     g->dc->DrawLine(D2D1::Point2F(L + 24.0f, y + rowH - 0.5f),
@@ -3109,11 +3427,34 @@ void paintSettings() {
   }
 
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 414.0f), D2D1::Point2F(R - 24.0f, T + 414.0f),
-                  g->brush, 1.0f);
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, d.bottom - 64.0f),
+                  D2D1::Point2F(R - 24.0f, d.bottom - 64.0f), g->brush, 1.0f);
 
-  paintBtn(g->settingsDoneBtn, L"完成", true, g->settingsHot == 4,
-           g->settingsDown == 4 && g->settingsHot == 4);
+  paintModalButton(g->settingsDoneBtn, L"完成", true, g->settingsHot == 4,
+                   g->settingsDown == 4 && g->settingsHot == 4);
+}
+
+void paintTooltip() {
+  if (g->closeDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
+  if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
+  const Ctrl& c = g->controls[g->hotCtrl];
+  if (!c.visible || c.tooltip.empty()) return;
+
+  const float tw = textWidth(c.tooltip, g->fmtCaption);
+  const float tipW = tw + 18.0f;
+  const float tipH = 26.0f;
+  float cx = (c.rect.left + c.rect.right) * 0.5f;
+  float left = std::clamp(cx - tipW * 0.5f, 8.0f, std::max(8.0f, g->clientDip.width - tipW - 8.0f));
+  float top = c.rect.bottom + 6.0f;
+  if (top + tipH > g->clientDip.height - 8.0f) top = c.rect.top - tipH - 6.0f;
+  D2D1_RECT_F tr = D2D1::RectF(left, top, left + tipW, top + tipH);
+
+  fillRound(D2D1::RectF(tr.left - 1.0f, tr.top + 2.0f, tr.right + 1.0f, tr.bottom + 3.0f), 7.0f,
+            rgba(0, 0, 0, g->dark ? 0.28f : 0.10f));
+  fillRound(tr, kRadiusCtrl, g->theme.flyoutFill);
+  strokeRound(tr, kRadiusCtrl, 1.0f, g->theme.flyoutStroke);
+  drawText(c.tooltip, g->fmtCaption,
+           D2D1::RectF(tr.left + 9.0f, tr.top, tr.right - 9.0f, tr.bottom), g->theme.textPrimary);
 }
 
 void paint() {
@@ -3147,6 +3488,7 @@ void paint() {
   paintTableCard();
   paintControls();
   paintComboPopup();
+  paintTooltip();
   paintCloseDialog();
   paintSettings();
 
@@ -3198,6 +3540,7 @@ int hitCaptionButton(float x, float y) {
 
 int hitCloseDialogButton(float x, float y) {
   if (!g->closeDialogOpen) return 0;
+  if (ptInRect(g->closeDialogCloseBtn, x, y)) return 3;
   if (ptInRect(g->closeDialogExitBtn, x, y)) return 2;
   if (ptInRect(g->closeDialogMinBtn, x, y)) return 1;
   return 0;
@@ -3205,6 +3548,7 @@ int hitCloseDialogButton(float x, float y) {
 
 int hitSettingsElement(float x, float y) {
   if (!g->settingsOpen) return 0;
+  if (ptInRect(g->settingsCloseBtn, x, y)) return 5;
   if (ptInRect(g->settingsHotkeyField, x, y)) return 1;
   if (ptInRect(g->settingsResetBtn, x, y)) return 2;
   if (ptInRect(g->settingsToggleRow, x, y)) return 3;
@@ -3391,6 +3735,7 @@ void openSettings() {
   if (g->settingsOpen) return;
   g->settingsOpen = true;
   g->capturingHotkey = false;
+  g->capturingMods = 0;
   g->hotkeyError.clear();
   g->settingsHot = 0;
   g->settingsDown = 0;
@@ -3409,6 +3754,7 @@ void openSettings() {
 void closeSettings() {
   g->settingsOpen = false;
   g->capturingHotkey = false;
+  g->capturingMods = 0;
   g->settingsHot = 0;
   g->settingsDown = 0;
   // If we were mid-capture the hotkey is unregistered; restore the current configuration.
@@ -3432,6 +3778,7 @@ void resetHotkeyToDefault() {
     g->hotkeyError = L"默认快捷键 Ctrl + Win + V 已被其他程序占用。";
   } else {
     saveHotkeySettings();
+    updateTrayTooltip();
   }
 }
 
@@ -3446,6 +3793,7 @@ void toggleHotkeyEnabled() {
     g->hotkeyError = L"无法启用：该快捷键已被其他程序占用。";
   } else {
     saveHotkeySettings();
+    updateTrayTooltip();
   }
 }
 
@@ -3458,7 +3806,9 @@ void commitCapturedHotkey(UINT mods, UINT vk) {
   if (applyGlobalHotkey()) {
     g->hotkeyError.clear();
     g->capturingHotkey = false;
+    g->capturingMods = 0;
     saveHotkeySettings();
+    updateTrayTooltip();
   } else {
     g->hotkeyMods = oldM;
     g->hotkeyVk = oldV;
@@ -3486,9 +3836,80 @@ void addTrayIcon() {
                                 IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                 GetSystemMetrics(SM_CYSMICON), 0);
   if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-  lstrcpynW(nid.szTip, L"表格识别工具 — Ctrl+Win+V 识别剪贴板图片",
-            ARRAYSIZE(nid.szTip));
+  std::wstring tip =
+      g->hotkeyEnabled
+          ? (L"表格识别工具 — " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) + L" 识别剪贴板图片")
+          : L"表格识别工具";
+  lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
   g->trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+}
+
+void updateTrayTooltip() {
+  if (!g->trayAdded) return;
+  NOTIFYICONDATAW& nid = g->trayIcon;
+  nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+  std::wstring tip =
+      g->hotkeyEnabled
+          ? (L"表格识别工具 — " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) + L" 识别剪贴板图片")
+          : L"表格识别工具";
+  lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
+  Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+struct UpdateCheckOutcome {
+  bool manual = false;
+  bool configUpdated = false;
+  std::wstring stagedVersion;
+};
+
+void startUpdateCheck(bool manual) {
+  if (g->updateChecking) return;
+  if (g_config.githubOwner.empty() || g_config.githubRepo.empty()) {
+    if (manual) setInfoBar(InfoSeverity::Warning, L"未配置 GitHub 更新源。");
+    return;
+  }
+  if (g->updater.joinable()) g->updater.join();
+
+  g->updateCancel = false;
+  g->updateChecking = true;
+  g->updateManualCheck = manual;
+  syncControlStates();
+  ensureAnimTimer();
+  if (manual) {
+    setInfoBar(InfoSeverity::Info, L"正在检查 GitHub 更新…");
+  }
+
+  const std::string owner = g_config.githubOwner;
+  const std::string repo = g_config.githubRepo;
+  const std::vector<std::string> assets = g_config.updateAssets;
+  const int configVersion = g_config.version;
+  const int modelsVersion = g->startupModelsVersion;
+  const std::wstring appDir = tr::exeDir();
+  const std::string softwareManifest = g_config.softwareManifest;
+  const std::string appVersion = APP_VERSION_STRING;
+
+  g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, softwareManifest,
+                            appVersion, appDir, manual]() {
+    auto* outcome = new UpdateCheckOutcome();
+    outcome->manual = manual;
+    bool updated = false;
+    if (tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
+                                    &g->updateCancel, updated) &&
+        updated) {
+      outcome->configUpdated = true;
+    }
+
+    if (!g->updateCancel.load() && !tr::hasStagedSoftwareUpdate(appDir)) {
+      std::wstring staged;
+      if (tr::stageSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
+                                  &g->updateCancel, staged)) {
+        outcome->stagedVersion = std::move(staged);
+      }
+    }
+    if (!g->hwnd || !PostMessageW(g->hwnd, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)outcome)) {
+      delete outcome;
+    }
+  });
 }
 
 void removeTrayIcon() {
@@ -3535,7 +3956,12 @@ void minimizeToTray() {
   ShowWindow(g->hwnd, SW_HIDE);
   if (!g->firstTrayTipShown) {
     g->firstTrayTipShown = true;
-    showTrayBalloon(L"表格识别工具", L"已最小化到托盘。按 Ctrl+Win+V 可识别剪贴板图片。");
+    std::wstring balloon =
+        g->hotkeyEnabled
+            ? (L"已最小化到托盘。按 " + hotkeyToString(g->hotkeyMods, g->hotkeyVk) +
+               L" 可识别剪贴板图片。")
+            : L"已最小化到托盘，右键托盘图标可随时唤起。";
+    showTrayBalloon(L"表格识别工具", balloon);
   }
 }
 
@@ -3649,6 +4075,15 @@ void onCommand(int id) {
         const std::wstring url = L"https://github.com/" + utf8ToWide(g_config.githubOwner) +
                                  L"/" + utf8ToWide(g_config.githubRepo);
         ShellExecuteW(g->hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      }
+      break;
+    case kCtrlCheckUpdate:
+      if (!g->stagedUpdateVersion.empty()) {
+        setInfoBar(InfoSeverity::Success,
+                   L"新版本 " + g->stagedUpdateVersion +
+                       L" 已下载并校验，完全退出程序后将自动完成更新。");
+      } else {
+        startUpdateCheck(true);
       }
       break;
     case kCtrlSettings:
@@ -3875,7 +4310,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (cap == 2) return HTMAXBUTTON;
       if (cap != 0) return HTCLIENT;
 
-      for (int id : {kCtrlAbout, kCtrlSettings, kCtrlPinToggle, kCtrlThemeToggle}) {
+      for (int id : {kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings, kCtrlPinToggle, kCtrlThemeToggle}) {
         if (Ctrl* c = findCtrl(id)) {
           if (ptInRect(c->rect, dp.x, dp.y)) return HTCLIENT;
         }
@@ -4058,6 +4493,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         dirty = true;
       }
 
+      bool dzHot =
+          !g->previewBmp && !g->busy && ptInRect(g->layout.previewClickZone, dp.x, dp.y);
+      if (dzHot != g->previewClickHot) {
+        g->previewClickHot = dzHot;
+        ensureAnimTimer();
+        dirty = true;
+      }
+
       int hRow = -1, hCol = -1;
       int newHoverRow = hitTableCell(dp.x, dp.y, hRow, hCol) && hRow > 0 ? hRow : -1;
       if (newHoverRow != g->hoverRow) {
@@ -4083,6 +4526,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           e.eyeHot = false;
           dirty = true;
         }
+      }
+      if (g->previewClickHot) {
+        g->previewClickHot = false;
+        ensureAnimTimer();
+        dirty = true;
       }
       if (g->hotCaptionBtn != 0 || g->splitterHot || g->vThumbHot || g->hThumbHot || g->hoverRow >= 0) {
         g->hotCaptionBtn = 0;
@@ -4122,6 +4570,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int b = hitSettingsElement(dp.x, dp.y);
         if (b == 1) {
           g->capturingHotkey = true;
+          g->capturingMods = 0;
           g->hotkeyError.clear();
           // Release the current hotkey so the combo we are about to press arrives as a
           // normal key event instead of firing the registered hotkey.
@@ -4132,6 +4581,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           SetFocus(hwnd);
         } else if (g->capturingHotkey) {
           g->capturingHotkey = false;
+          g->capturingMods = 0;
           if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
         }
         g->settingsDown = b;
@@ -4232,7 +4682,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           g->panStartPt = pt;
           g->panStartX = g->previewPanX;
           g->panStartY = g->previewPanY;
-        } else if (!g->busy) {
+        } else if (!g->busy && ptInRect(g->layout.previewClickZone, dp.x, dp.y)) {
           ReleaseCapture();
           openImageDialog();
         }
@@ -4279,6 +4729,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           } else if (b == 2) {
             requestExit();
             return 0;
+          } else if (b == 3) {
+            g->closeDialogOpen = false;
           }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -4296,7 +4748,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             resetHotkeyToDefault();
           } else if (b == 3) {
             toggleHotkeyEnabled();
-          } else if (b == 4) {
+          } else if (b == 4 || b == 5) {
             closeSettings();
             return 0;
           }
@@ -4395,11 +4847,31 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       return 0;
 
+    case WM_KEYUP:
+    case WM_SYSKEYUP: {
+      if (g->settingsOpen && g->capturingHotkey) {
+        UINT mods = 0;
+        if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+        if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+        if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+        if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+        if (mods != g->capturingMods) {
+          g->capturingMods = mods;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_SYSKEYDOWN:
     case WM_KEYDOWN: {
       if (g->closeDialogOpen) {
         if (wParam == VK_ESCAPE) {
           g->closeDialogOpen = false;
           InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == VK_RETURN) {
+          minimizeToTray();
         }
         return 0;
       }
@@ -4409,18 +4881,38 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           bool isMod = vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
                        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_SHIFT ||
                        vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LWIN || vk == VK_RWIN;
-          if (vk == VK_ESCAPE) {
-            g->capturingHotkey = false;
-            if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-          }
-          if (isMod) return 0;  // wait until a real (non-modifier) key is pressed
           UINT mods = 0;
           if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
           if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
           if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
           if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+          if (vk == VK_ESCAPE && mods == 0) {
+            g->capturingHotkey = false;
+            g->capturingMods = 0;
+            g->hotkeyError.clear();
+            if (g->hotkeyEnabled && !g->hotkeyRegistered) applyGlobalHotkey();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if ((vk == VK_BACK || vk == VK_DELETE) && mods == 0) {
+            // Backspace/Delete disables the global hotkey cleanly while recording.
+            g->capturingHotkey = false;
+            g->capturingMods = 0;
+            g->hotkeyError.clear();
+            g->hotkeyEnabled = false;
+            applyGlobalHotkey();
+            saveHotkeySettings();
+            updateTrayTooltip();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (isMod) {
+            if (mods != g->capturingMods) {
+              g->capturingMods = mods;
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;  // live modifier preview while waiting for the primary key
+          }
           if (mods == 0) {
             g->hotkeyError = L"请使用至少一个修饰键（Ctrl / Alt / Shift / Win）。";
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -4430,12 +4922,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
-        if (wParam == VK_ESCAPE) {
+        if (wParam == VK_ESCAPE || wParam == VK_RETURN) {
           closeSettings();
           return 0;
         }
         return 0;
       }
+      if (msg == WM_SYSKEYDOWN) break;
       bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
       if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
           g->controls[g->focusEdit].enabled) {
@@ -4589,7 +5082,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         int ctrl = hitControl(dp.x, dp.y);
         if ((ctrl >= 0 && g->controls[ctrl].enabled) ||
-            (!g->previewBmp && !g->busy && ptInRect(g->layout.previewCanvas, dp.x, dp.y))) {
+            (!g->previewBmp && !g->busy && ptInRect(g->layout.previewClickZone, dp.x, dp.y)) ||
+            (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y))) {
           SetCursor(LoadCursorW(nullptr, IDC_HAND));
           return TRUE;
         }
@@ -4669,8 +5163,40 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       auto* ver = reinterpret_cast<std::wstring*>(lParam);
       std::wstring version = ver ? *ver : L"";
       delete ver;
-      setInfoBar(InfoSeverity::Info,
+      g->stagedUpdateVersion = version;
+      syncControlStates();
+      setInfoBar(InfoSeverity::Success,
                  L"发现新版本 " + version + L"，已下载并校验，退出后将自动更新。");
+      return 0;
+    }
+
+    case WM_APP_UPDATE_CHECK_DONE: {
+      auto* outcome = reinterpret_cast<UpdateCheckOutcome*>(lParam);
+      g->updateChecking = false;
+      bool manual = outcome ? outcome->manual : false;
+      bool cfgUpdated = outcome ? outcome->configUpdated : false;
+      std::wstring staged = outcome ? outcome->stagedVersion : L"";
+      delete outcome;
+      if (!staged.empty()) {
+        g->stagedUpdateVersion = staged;
+        syncControlStates();
+        setInfoBar(InfoSeverity::Success,
+                   L"发现新版本 " + staged + L"，已下载并校验，退出后将自动更新。");
+      } else if (cfgUpdated) {
+        syncControlStates();
+        setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
+      } else if (manual) {
+        syncControlStates();
+        if (!g->stagedUpdateVersion.empty()) {
+          setInfoBar(InfoSeverity::Success,
+                     L"新版本 " + g->stagedUpdateVersion + L" 已准备就绪，退出后将自动更新。");
+        } else {
+          setInfoBar(InfoSeverity::Success, L"当前已是最新版本（v" APP_VERSION_W L"）。");
+        }
+      } else {
+        syncControlStates();
+      }
+      InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
 
@@ -4762,7 +5288,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
   tr::ModelCatalog startupCatalog;
-  const int modelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;
+  g->startupModelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
@@ -4812,33 +5338,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     if (argValue(lpCmdLine, L"--run") == L"1") startRecognition();
   }
 
-  // Startup-only auto update: pull newer config.json/models.json from the latest GitHub
-  // Release into the exe directory (takes effect next launch). Skipped during CLI automation.
+  // Startup auto update check (also re-triggerable via the titlebar GitHub update icon).
   if (imageArg.empty() && g_config.version > 0 && !g_config.githubOwner.empty() &&
       !g_config.githubRepo.empty()) {
-    const std::string owner = g_config.githubOwner;
-    const std::string repo = g_config.githubRepo;
-    const std::vector<std::string> assets = g_config.updateAssets;
-    const int configVersion = g_config.version;
-    const std::wstring appDir = tr::exeDir();
-    const std::string softwareManifest = g_config.softwareManifest;
-    const std::string appVersion = APP_VERSION_STRING;
-    g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, softwareManifest,
-                              appVersion, appDir]() {
-      bool updated = false;
-      if (tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
-                                      &g->updateCancel, updated) &&
-          updated)
-        PostMessageW(g->hwnd, WM_APP_CONFIG_UPDATED, 0, 0);
-
-      if (g->updateCancel.load() || tr::hasStagedSoftwareUpdate(appDir)) return;
-      std::wstring staged;
-      if (tr::stageSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
-                                  &g->updateCancel, staged)) {
-        auto* msg = new std::wstring(staged);
-        if (!PostMessageW(g->hwnd, WM_APP_UPDATE_READY, 0, (LPARAM)msg)) delete msg;
-      }
-    });
+    if (tr::hasStagedSoftwareUpdate(tr::exeDir())) {
+      g->stagedUpdateVersion = L"新版本";
+      syncControlStates();
+    }
+    startUpdateCheck(false);
   }
 
   MSG msg{};
