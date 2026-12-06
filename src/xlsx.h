@@ -312,8 +312,10 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
   put32(out, centralStart);
   put16(out, 0);
 
-  if (!writeFileBytes(path, out.data(), out.size()))
-    throw std::runtime_error("cannot write xlsx: " + path);
+  std::wstring why;
+  if (!writeFileBytes(path, out.data(), out.size(), &why))
+    throw std::runtime_error("无法写入 xlsx：" + path + "（" +
+                             narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
 }
 
 }  // namespace tr

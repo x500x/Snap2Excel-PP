@@ -85,11 +85,25 @@ inline bool readFileBytes(const std::wstring& path, std::string& out,
   return true;
 }
 
-// Writes `size` bytes to `path`, replacing any existing file.
-inline bool writeFileBytes(const std::wstring& path, const void* data, size_t size) {
+// Writes `size` bytes to `path`, replacing any existing file. `why`, when given,
+// receives a short Chinese reason suitable for an error message.
+inline bool writeFileBytes(const std::wstring& path, const void* data, size_t size,
+                           std::wstring* why = nullptr) {
+  auto fail = [&](const wchar_t* reason) {
+    if (why) *why = reason;
+    return false;
+  };
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) return false;
+  if (h == INVALID_HANDLE_VALUE) {
+    const DWORD e = GetLastError();
+    if (e == ERROR_ACCESS_DENIED) return fail(L"没有写入权限");
+    if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) return fail(L"路径不存在");
+    if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
+      return fail(L"文件正被其他程序占用");
+    if (e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL) return fail(L"磁盘空间不足");
+    return fail(L"无法创建文件");
+  }
   const char* p = (const char*)data;
   size_t done = 0;
   while (done < size) {
@@ -99,7 +113,8 @@ inline bool writeFileBytes(const std::wstring& path, const void* data, size_t si
     done += written;
   }
   CloseHandle(h);
-  return done == size;
+  if (done != size) return fail(L"写入中断（磁盘已满或设备错误）");
+  return true;
 }
 
 // UTF-8 path overloads: everything outside model_fetch.cpp keeps paths as std::string.
@@ -107,8 +122,9 @@ inline bool readFileBytes(const std::string& utf8Path, std::string& out,
                           std::wstring* why = nullptr) {
   return readFileBytes(widenUtf8(utf8Path), out, why);
 }
-inline bool writeFileBytes(const std::string& utf8Path, const void* data, size_t size) {
-  return writeFileBytes(widenUtf8(utf8Path), data, size);
+inline bool writeFileBytes(const std::string& utf8Path, const void* data, size_t size,
+                           std::wstring* why = nullptr) {
+  return writeFileBytes(widenUtf8(utf8Path), data, size, why);
 }
 
 // Narrow form for third-party APIs that open paths with the process code page (Paddle's

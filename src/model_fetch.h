@@ -67,21 +67,24 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
                   const std::atomic<bool>* cancel, std::wstring& error);
 
 // Check the repo's latest GitHub Release for config.json / models.json assets newer than
-// the given versions and save them next to the exe. Network/validation failures are
-// silent. Returns whether anything was written.
+// the given versions and save them next to the exe. `error` receives a short Chinese
+// reason when a download/validation/write fails; it stays empty when everything is simply
+// up to date (or when `cancel` stopped the check). Returns whether anything was written.
 bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
                              const std::vector<std::string>& assets,
                              int currentConfigVersion, int currentModelsVersion,
                              const std::wstring& dir, const std::atomic<bool>* cancel,
-                             bool& updated);
+                             bool& updated, std::wstring& error);
 
 // Stage a newer exe+DLL package from the latest release. `<manifestAsset>` is a JSON
 // file next to the release assets with {version, zip, sha256}; the zip is downloaded,
-// SHA-256 verified, and extracted under dir\update\staging. Returns true if staged.
+// SHA-256 verified, and extracted under dir\update\staging. `error` receives the reason
+// when staging fails; it stays empty when the running version is already the latest or
+// the check was cancelled. Returns true if staged.
 bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
                          const std::string& manifestAsset, const std::string& currentVersion,
                          const std::wstring& dir, const std::atomic<bool>* cancel,
-                         std::wstring& stagedVersion);
+                         std::wstring& stagedVersion, std::wstring& error);
 
 // True when a verified update is staged and waiting to be applied.
 bool hasStagedSoftwareUpdate(const std::wstring& dir);

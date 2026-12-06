@@ -435,10 +435,15 @@ bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
     }
     createParents(full);
     std::string data((size_t)st.m_uncomp_size, '\0');
-    if ((st.m_uncomp_size > 0 &&
-         !mz_zip_reader_extract_to_mem(&zip, i, data.data(), data.size(), 0)) ||
-        !writeFileBytes(full, data.data(), data.size())) {
-      error = L"解包更新文件失败（磁盘/权限？）";
+    if (st.m_uncomp_size > 0 &&
+        !mz_zip_reader_extract_to_mem(&zip, i, data.data(), data.size(), 0)) {
+      error = L"解包更新文件失败（压缩包已损坏）";
+      ok = false;
+      break;
+    }
+    std::wstring why;
+    if (!writeFileBytes(full, data.data(), data.size(), &why)) {
+      error = L"写入更新文件失败：" + (why.empty() ? L"磁盘/权限？" : why);
       ok = false;
       break;
     }
@@ -690,8 +695,10 @@ bool loadModelCatalog(ModelCatalog& out) {
 bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
                              const std::vector<std::string>& assets, int currentConfigVersion,
                              int currentModelsVersion, const std::wstring& dir,
-                             const std::atomic<bool>* cancel, bool& updated) {
+                             const std::atomic<bool>* cancel, bool& updated,
+                             std::wstring& error) {
   updated = false;
+  error.clear();
   if (owner.empty() || repo.empty()) return false;
 
   for (const std::string& asset : assets) {
@@ -701,14 +708,18 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
                              L"/releases/latest/download/" + wAsset;
     const std::wstring tmp = dir + L"\\" + wAsset + L".tmp";
 
-    std::wstring error;
-    if (!httpDownload(url, tmp, cancel, nullptr, error, /*quick=*/true)) {
+    std::wstring dlError;
+    if (!httpDownload(url, tmp, cancel, nullptr, dlError, /*quick=*/true)) {
       DeleteFileW(tmp.c_str());
+      if (cancel && cancel->load()) break;
+      error = L"下载 " + wAsset + L" 失败：" + (dlError.empty() ? L"网络错误" : dlError);
       continue;
     }
     std::string text;
-    if (!readFileText(tmp, text)) {
-      DeleteFileW(tmp.c_str());
+    const bool readOk = readFileText(tmp, text);
+    DeleteFileW(tmp.c_str());  // the temp copy is only an intermediate
+    if (!readOk) {
+      error = L"读取 " + wAsset + L" 失败";
       continue;
     }
 
@@ -724,15 +735,17 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
       valid = parseModelCatalogJson(text, c);
       remoteVersion = c.version;
     } else {
-      valid = false;
+      continue;  // not a config asset; nothing to validate or install
     }
     const int current = (asset == "config.json") ? currentConfigVersion : currentModelsVersion;
 
-    if (valid && remoteVersion > current &&
-        writeFileAtomic(dir + L"\\" + wAsset, text)) {
-      updated = true;
-    } else {
-      DeleteFileW(tmp.c_str());
+    if (!valid) {
+      error = L"更新清单格式无效：" + wAsset;
+    } else if (remoteVersion > current) {
+      if (writeFileAtomic(dir + L"\\" + wAsset, text))
+        updated = true;
+      else
+        error = L"写入 " + wAsset + L" 失败（磁盘/权限？）";
     }
   }
   return updated;
@@ -757,8 +770,12 @@ std::wstring stagedSoftwareVersion(const std::wstring& dir) {
 bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
                          const std::string& manifestAsset, const std::string& currentVersion,
                          const std::wstring& dir, const std::atomic<bool>* cancel,
-                         std::wstring& stagedVersion) {
-  if (owner.empty() || repo.empty() || manifestAsset.empty()) return false;
+                         std::wstring& stagedVersion, std::wstring& error) {
+  error.clear();
+  if (owner.empty() || repo.empty() || manifestAsset.empty()) {
+    error = L"未配置更新源";
+    return false;
+  }
 
   const std::wstring base = L"https://github.com/" + widen(owner) + L"/" + widen(repo) +
                             L"/releases/latest/download/";
@@ -767,17 +784,26 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
 
   // 1) Fetch and parse the software manifest (version + zip asset + sha256).
   const std::wstring manifestTmp = updateDir + L"\\" + widen(manifestAsset) + L".tmp";
-  std::wstring error;
-  if (!httpDownload(base + widen(manifestAsset), manifestTmp, cancel, nullptr, error, true)) {
+  std::wstring dlError;
+  if (!httpDownload(base + widen(manifestAsset), manifestTmp, cancel, nullptr, dlError, true)) {
     DeleteFileW(manifestTmp.c_str());
+    if (cancel && cancel->load()) return false;
+    error = L"无法下载更新清单：" + (dlError.empty() ? L"网络错误" : dlError);
     return false;
   }
   std::string text;
   const bool haveText = readFileText(manifestTmp, text);
   DeleteFileW(manifestTmp.c_str());
   SoftwareManifest m;
-  if (!haveText || !parseSoftwareManifest(text, m)) return false;
-  if (compareVersions(m.version, currentVersion) <= 0) return false;
+  if (!haveText) {
+    error = L"无法读取更新清单";
+    return false;
+  }
+  if (!parseSoftwareManifest(text, m)) {
+    error = L"更新清单格式无效";
+    return false;
+  }
+  if (compareVersions(m.version, currentVersion) <= 0) return false;  // already latest
   if (cancel && cancel->load()) return false;
 
   // 2) Download the package and verify its SHA-256. The transfer is resumable so an
@@ -790,14 +816,26 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
       expected.push_back(ch);
     if (expected.size() == 64) break;
   }
-  if (expected.size() != 64) return false;
-  const std::wstring zipTmp = updateDir + L"\\package-" + widen(expected.substr(0, 16)) + L".zip";
-  if (!httpDownload(base + widen(m.zip), zipTmp, cancel, nullptr, error, false, true))
+  if (expected.size() != 64) {
+    error = L"更新清单缺少有效的 SHA-256";
     return false;
+  }
+  const std::wstring zipTmp = updateDir + L"\\package-" + widen(expected.substr(0, 16)) + L".zip";
+  if (!httpDownload(base + widen(m.zip), zipTmp, cancel, nullptr, dlError, false, true)) {
+    if (cancel && cancel->load()) return false;
+    error = L"更新包下载失败：" + (dlError.empty() ? L"网络错误" : dlError);
+    return false;
+  }
   bool hashOk = false;
   const std::string actual = sha256Hex(zipTmp, hashOk);
-  if (!hashOk || !iequalsAscii(expected, actual)) {
+  if (!hashOk) {
     DeleteFileW(zipTmp.c_str());
+    error = L"无法计算更新包校验值";
+    return false;
+  }
+  if (!iequalsAscii(expected, actual)) {
+    DeleteFileW(zipTmp.c_str());
+    error = L"更新包 SHA-256 校验失败";
     return false;
   }
 
@@ -814,14 +852,20 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     removeTree(extractDir);
   }
   DeleteFileW(zipTmp.c_str());
-  if (!staged ||
-      GetFileAttributesW((staging + L"\\Snap2Excel-PP.exe").c_str()) == INVALID_FILE_ATTRIBUTES) {
+  if (!staged) {
     removeTree(staging);
+    if (error.empty()) error = L"更新文件移动失败（磁盘/权限？）";
+    return false;
+  }
+  if (GetFileAttributesW((staging + L"\\Snap2Excel-PP.exe").c_str()) == INVALID_FILE_ATTRIBUTES) {
+    removeTree(staging);
+    error = L"更新包缺少主程序 Snap2Excel-PP.exe";
     return false;
   }
 
   if (!writeFileAtomic(updateDir + L"\\ready.txt", m.version)) {
     removeTree(staging);
+    error = L"更新状态写入失败（磁盘/权限？）";
     return false;
   }
 

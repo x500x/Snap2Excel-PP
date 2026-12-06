@@ -2038,18 +2038,29 @@ void recomputeColumnWidths() {
     g->colWidths[c] = (float)g->sheetLayout.colWidth[c] * 7.0f;
 }
 
-void copyTextToClipboard(const std::wstring& text, const std::string& html = {}) {
-  if (text.empty() || !OpenClipboard(g->hwnd)) return;
-  EmptyClipboard();
-  auto put = [](UINT format, const void* data, size_t bytes) {
+bool copyTextToClipboard(const std::wstring& text, const std::string& html = {}) {
+  if (text.empty() || !OpenClipboard(g->hwnd)) return false;
+  if (!EmptyClipboard()) {
+    CloseClipboard();
+    return false;
+  }
+  bool ok = true;
+  auto put = [&](UINT format, const void* data, size_t bytes) {
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!hMem) return;
+    if (!hMem) {
+      ok = false;
+      return;
+    }
     if (void* ptr = GlobalLock(hMem)) {
       memcpy(ptr, data, bytes);
       GlobalUnlock(hMem);
-      if (!SetClipboardData(format, hMem)) GlobalFree(hMem);
+      if (!SetClipboardData(format, hMem)) {
+        GlobalFree(hMem);
+        ok = false;
+      }
     } else {
       GlobalFree(hMem);
+      ok = false;
     }
   };
   put(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
@@ -2057,10 +2068,11 @@ void copyTextToClipboard(const std::wstring& text, const std::string& html = {})
     put(RegisterClipboardFormatW(L"HTML Format"), html.c_str(), html.size() + 1);
   }
   CloseClipboard();
+  return ok;
 }
 
-void copyTableAsTsv() {
-  if (g->grid.empty()) return;
+bool copyTableAsTsv() {
+  if (g->grid.empty()) return false;
   std::wstring out;
   std::string body = "<table>";
   auto escapeHtml = [](const std::string& s) {
@@ -2124,8 +2136,12 @@ void copyTableAsTsv() {
                      "\r\nStartFragment:" + pad8(startFrag) +
                      "\r\nEndFragment:" + pad8(endFrag) + "\r\n" + doc;
 
-  copyTextToClipboard(out, html);
+  if (!copyTextToClipboard(out, html)) {
+    setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+    return false;
+  }
   setInfoBar(InfoSeverity::Success, L"已复制整张表格（TSV），可直接粘贴到 Excel / WPS。");
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2191,17 +2207,25 @@ bool wpsPut(IDispatch* d, const wchar_t* name, const _variant_t& value) {
                              nullptr));
 }
 
-bool sendTableToWps() {
-  if (g->grid.empty()) return false;
+bool sendTableToWps(std::wstring& error) {
+  error.clear();
+  if (g->grid.empty()) {
+    error = L"没有可写入的表格内容。";
+    return false;
+  }
 
   CLSID clsid;
-  if (FAILED(CLSIDFromProgID(L"KET.Application", &clsid))) return false;
+  if (FAILED(CLSIDFromProgID(L"KET.Application", &clsid))) {
+    error = L"未安装 WPS 表格。";
+    return false;
+  }
 
   IUnknown* unknown = nullptr;
   bool created = false;
   if (FAILED(GetActiveObject(clsid, nullptr, &unknown))) {
     if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
                                 IID_IUnknown, (void**)&unknown))) {
+      error = L"无法启动 WPS 表格，请先打开 WPS 并新建或打开一个工作表。";
       return false;
     }
     created = true;
@@ -2210,7 +2234,10 @@ bool sendTableToWps() {
   IDispatch* app = nullptr;
   unknown->QueryInterface(IID_IDispatch, (void**)&app);
   unknown->Release();
-  if (!app) return false;
+  if (!app) {
+    error = L"无法连接 WPS 自动化接口。";
+    return false;
+  }
 
   // WPS may already be running headless (for example after a COM automation
   // run). Make sure the instance we write into is actually visible.
@@ -2228,12 +2255,14 @@ bool sendTableToWps() {
   }
   if (!sheet.pdispVal) {
     app->Release();
+    error = L"WPS 中没有可用的工作表，请新建或打开一个工作表。";
     return false;
   }
 
   _variant_t active = wpsGet(app, L"ActiveCell");
   if (!active.pdispVal) {
     app->Release();
+    error = L"无法获取 WPS 的当前单元格。";
     return false;
   }
   long row = (long)wpsGet(active.pdispVal, L"Row");
@@ -2244,6 +2273,7 @@ bool sendTableToWps() {
   for (const auto& r : g->grid) cols = std::max(cols, r.size());
   if (cols == 0) {
     app->Release();
+    error = L"表格没有可写入的列。";
     return false;
   }
 
@@ -2324,6 +2354,7 @@ bool sendTableToWps() {
     SetForegroundWindow((HWND)(INT_PTR)wpsHwnd);
   }
 
+  if (!ok) error = L"写入 WPS 单元格时出错，部分内容可能未写入。";
   app->Release();
   return ok;
 }
@@ -2517,6 +2548,7 @@ void openImageDialog() {
   IFileOpenDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&dlg)))) {
+    setInfoBar(InfoSeverity::Error, L"无法打开文件选择对话框。");
     return;
   }
   COMDLG_FILTERSPEC filters[] = {
@@ -2528,9 +2560,13 @@ void openImageDialog() {
   dlg->SetFileTypes(ARRAYSIZE(filters), filters);
   if (SUCCEEDED(dlg->Show(g->hwnd))) {
     IShellItem* item = nullptr;
-    if (SUCCEEDED(dlg->GetResult(&item))) {
+    if (FAILED(dlg->GetResult(&item))) {
+      setInfoBar(InfoSeverity::Error, L"无法读取所选文件。");
+    } else {
       PWSTR path = nullptr;
-      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+      if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        setInfoBar(InfoSeverity::Error, L"无法读取所选文件的路径。");
+      } else {
         std::wstring wpath = path;
         CoTaskMemFree(path);
         loadImageFromPath(wpath);
@@ -2546,6 +2582,7 @@ bool exportXlsxDialog() {
   IFileSaveDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&dlg)))) {
+    setInfoBar(InfoSeverity::Error, L"无法打开保存对话框。");
     return false;
   }
   COMDLG_FILTERSPEC filters[] = {{L"Excel 工作簿 (*.xlsx)", L"*.xlsx"}};
@@ -2565,9 +2602,13 @@ bool exportXlsxDialog() {
   bool exported = false;
   if (SUCCEEDED(dlg->Show(g->hwnd))) {
     IShellItem* item = nullptr;
-    if (SUCCEEDED(dlg->GetResult(&item))) {
+    if (FAILED(dlg->GetResult(&item))) {
+      setInfoBar(InfoSeverity::Error, L"无法读取保存位置。");
+    } else {
       PWSTR path = nullptr;
-      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+      if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        setInfoBar(InfoSeverity::Error, L"无法读取保存路径。");
+      } else {
         std::wstring outPath = path;
         CoTaskMemFree(path);
         try {
@@ -4547,6 +4588,7 @@ struct UpdateCheckOutcome {
   bool manual = false;
   bool configUpdated = false;
   std::wstring stagedVersion;
+  std::wstring error;  // why the check failed (empty = genuinely up to date)
 };
 
 void startUpdateCheck(bool manual) {
@@ -4580,19 +4622,25 @@ void startUpdateCheck(bool manual) {
     auto* outcome = new UpdateCheckOutcome();
     outcome->manual = manual;
     bool updated = false;
+    std::wstring configError;
     if (tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
-                                    &g->updateCancel, updated) &&
+                                    &g->updateCancel, updated, configError) &&
         updated) {
       outcome->configUpdated = true;
     }
 
+    std::wstring stageError;
     if (!g->updateCancel.load() && !tr::hasStagedSoftwareUpdate(appDir)) {
       std::wstring staged;
       if (tr::stageSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
-                                  &g->updateCancel, staged)) {
+                                  &g->updateCancel, staged, stageError)) {
         outcome->stagedVersion = std::move(staged);
       }
     }
+    // Only surface a failure when nothing was actually updated; a config download that
+    // failed while the software check succeeded is not worth a dialog.
+    if (outcome->stagedVersion.empty() && !outcome->configUpdated)
+      outcome->error = stageError.empty() ? configError : stageError;
     if (!g->hwnd || !PostMessageW(g->hwnd, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)outcome)) {
       delete outcome;
     }
@@ -5074,7 +5122,10 @@ void openResultPopup(bool returnToTray) {
     KillTimer(g->hwnd, kCaretTimerId);
   }
   createResultPopupWindow();
-  if (!g->popupHwnd) return;
+  if (!g->popupHwnd) {
+    setInfoBar(InfoSeverity::Error, L"无法创建导出选项窗口，请使用工具栏中的导出按钮。");
+    return;
+  }
   g->resultPopupOpen = true;
   showResultPopupWindow();
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -5085,24 +5136,31 @@ void executeExportDialogOption(int idx) {
   const bool returnToTray = g->popupReturnToTray;
   closeResultPopup();
   switch (idx) {
-    case kExportCopyTsv:
-      copyTableAsTsv();
+    case kExportCopyTsv: {
+      const bool copied = copyTableAsTsv();
       if (returnToTray) {
         ShowWindow(g->hwnd, SW_HIDE);
-        showTrayBalloon(L"表格已复制", L"已复制到剪贴板，可直接在 Excel / WPS 中粘贴。");
+        if (copied)
+          showTrayBalloon(L"表格已复制", L"已复制到剪贴板，可直接在 Excel / WPS 中粘贴。");
+        else
+          showTrayBalloon(L"复制失败", L"无法访问剪贴板。");
       }
       break;
-    case kExportSendWps:
-      if (sendTableToWps()) {
+    }
+    case kExportSendWps: {
+      std::wstring error;
+      if (sendTableToWps(error)) {
         setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
         if (returnToTray) {
           ShowWindow(g->hwnd, SW_HIDE);
           showTrayBalloon(L"已写入 WPS", L"表格已写入当前 WPS 工作表（含列宽）。");
         }
       } else {
-        setInfoBar(InfoSeverity::Error, L"未找到 WPS 表格，请先打开 WPS 并新建或打开一个工作表。");
+        setInfoBar(InfoSeverity::Error, L"写入 WPS 失败：" + error);
+        if (returnToTray) showTrayBalloon(L"写入 WPS 失败", error);
       }
       break;
+    }
     case kExportSaveXlsx:
       if (exportXlsxDialog() && returnToTray) {
         ShowWindow(g->hwnd, SW_HIDE);
@@ -5186,13 +5244,15 @@ void onCommand(int id) {
     case kCtrlCopyTable:
       copyTableAsTsv();
       break;
-    case kCtrlSendToWps:
-      if (sendTableToWps()) {
+    case kCtrlSendToWps: {
+      std::wstring error;
+      if (sendTableToWps(error)) {
         setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
       } else {
-        setInfoBar(InfoSeverity::Error, L"未找到 WPS 表格，请先打开 WPS 并新建或打开一个工作表。");
+        setInfoBar(InfoSeverity::Error, L"写入 WPS 失败：" + error);
       }
       break;
+    }
     case kCtrlZoomIn:
       g->previewFitMode = false;
       g->previewZoom = std::clamp(g->previewZoom * 1.25f, 0.25f, 6.0f);
@@ -5240,8 +5300,10 @@ void onCommand(int id) {
       clearInfoBar();
       break;
     case kCtrlInfoCopy:
-      copyTextToClipboard(g->infoBar.message);
-      setInfoBar(InfoSeverity::Success, L"错误信息已复制到剪贴板。");
+      if (copyTextToClipboard(g->infoBar.message))
+        setInfoBar(InfoSeverity::Success, L"错误信息已复制到剪贴板。");
+      else
+        setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
       break;
   }
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -5298,7 +5360,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       applyBackdrop();
 
       g->dropTarget = new FluentDropTarget();
-      RegisterDragDrop(hwnd, g->dropTarget);
+      if (FAILED(RegisterDragDrop(hwnd, g->dropTarget))) {
+        setInfoBar(InfoSeverity::Warning, L"拖放功能初始化失败，请改用「打开图片」按钮。");
+      }
 
       RECT rc{};
       GetClientRect(hwnd, &rc);
@@ -5865,8 +5929,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       int r = -1, c = -1;
       if (hitTableCell(dp.x, dp.y, r, c) && c < (int)g->grid[r].size()) {
         std::wstring cellText = utf8ToWide(g->grid[r][c]);
-        copyTextToClipboard(cellText);
-        setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + cellText);
+        if (cellText.empty())
+          setInfoBar(InfoSeverity::Info, L"该单元格为空。");
+        else if (copyTextToClipboard(cellText))
+          setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + cellText);
+        else
+          setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
         return 0;
       }
       return 0;
@@ -6121,7 +6189,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
           }
         } else if (ctrlDown && wParam == 'C') {
-          copyTextToClipboard(e.text);
+          if (!e.text.empty() && !copyTextToClipboard(e.text))
+            setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
         } else {
           handled = false;
         }
@@ -6185,8 +6254,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           if (g->selRow >= 0 && g->selRow < (int)g->grid.size() && g->selCol >= 0 &&
               g->selCol < (int)g->grid[g->selRow].size()) {
             std::wstring text = utf8ToWide(g->grid[g->selRow][g->selCol]);
-            copyTextToClipboard(text);
-            setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
+            if (text.empty())
+              setInfoBar(InfoSeverity::Info, L"该单元格为空。");
+            else if (copyTextToClipboard(text))
+              setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
+            else
+              setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
           } else {
             copyTableAsTsv();
           }
@@ -6267,13 +6340,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressPct = 100;
       g->animProgressPct = 100.0f;
       g->indeterminate = false;
-      g->progressStage = L"识别完成";
+      g->progressStage = g->grid.empty() ? L"未识别出表格" : L"识别完成";
       if (g->worker.joinable()) g->worker.join();
       g->busy = false;
       syncControlStates();
-      setInfoBar(InfoSeverity::Success,
-                 L"识别完成，共提取 " + std::to_wstring(g->grid.size()) + L" 行 × " +
-                     std::to_wstring(g->colWidths.size()) + L" 列。");
+      if (g->grid.empty()) {
+        setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
+      } else {
+        setInfoBar(InfoSeverity::Success,
+                   L"识别完成，共提取 " + std::to_wstring(g->grid.size()) + L" 行 × " +
+                       std::to_wstring(g->colWidths.size()) + L" 列。");
+      }
       if (!g->autoExportPath.empty()) {
         try {
           tr::writeXlsx(wideToUtf8(g->autoExportPath), g->grid, "Sheet1", &g->spans,
@@ -6318,6 +6395,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       bool manual = outcome ? outcome->manual : false;
       bool cfgUpdated = outcome ? outcome->configUpdated : false;
       std::wstring staged = outcome ? outcome->stagedVersion : L"";
+      std::wstring checkError = outcome ? outcome->error : L"";
       delete outcome;
       if (!staged.empty()) {
         g->stagedUpdateVersion = staged;
@@ -6339,6 +6417,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                      L"新版本 " + g->stagedUpdateVersion + L" 已准备就绪，退出后将自动更新。");
           showTrayBalloon(L"新版本 " + g->stagedUpdateVersion + L" 已就绪",
                           L"退出程序后会自动更新。");
+        } else if (!checkError.empty()) {
+          setInfoBar(InfoSeverity::Error, L"检查更新失败：" + checkError);
+          showTrayBalloon(L"检查更新失败", checkError);
         } else {
           setInfoBar(InfoSeverity::Success, L"当前已是最新版本（v" APP_VERSION_W L"）。");
           showTrayBalloon(L"检查更新", L"当前已是最新版本（v" APP_VERSION_W L"）。");
@@ -6469,7 +6550,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
   // before the window is created, since creation builds the combo controls from it.
-  tr::loadAppConfig(g_config);
+  const bool configLoaded = tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
   tr::ModelCatalog startupCatalog;
   g->startupModelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;
@@ -6499,6 +6580,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
                               nullptr);
   ShowWindow(hwnd, nCmdShow);
   UpdateWindow(hwnd);
+  if (!configLoaded) {
+    setInfoBar(InfoSeverity::Error,
+               L"内置配置读取失败，模型选项可能不可用。请重新安装，或检查程序目录下的 config.json。");
+  }
 
   // Optional CLI automation: preload image, optionally run and export, then exit.
   if (!imageArg.empty()) {
@@ -6548,7 +6633,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   // Stop the update download, then let a helper swap in a verified update after we exit.
   g->updateCancel = true;
   if (g->updater.joinable()) g->updater.join();
-  tr::applyStagedUpdateOnExit(tr::exeDir(), GetCurrentProcessId());
+  if (imageArg.empty() && tr::hasStagedSoftwareUpdate(tr::exeDir()) &&
+      !tr::applyStagedUpdateOnExit(tr::exeDir(), GetCurrentProcessId())) {
+    MessageBoxW(nullptr,
+                L"已下载的更新无法自动安装（无法启动更新程序）。\n"
+                L"请重新启动本程序，更新会在下次退出时再次尝试。",
+                L"更新失败", MB_ICONERROR | MB_OK);
+  }
   delete g;
   g = nullptr;
   OleUninitialize();

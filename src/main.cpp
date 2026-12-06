@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
     std::printf("total %lld ms\n", (long long)ms(t0, tEnd));
     std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(), result.grid.size(),
                 result.grid.empty() ? 0 : result.grid[0].size());
+    if (result.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     rc = 1;

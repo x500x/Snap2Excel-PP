@@ -62,6 +62,11 @@ class Engine {
     cfg.SetOptimizationLevel(3);
     cfg.DisableGlogInfo();
     pred_ = paddle_infer::CreatePredictor(cfg);
+    // Paddle reports an unloadable model by returning nullptr (and logging), not by
+    // throwing; without this check the next run() dereferences a null predictor.
+    if (!pred_)
+      throw std::runtime_error("模型加载失败：" + modelDir +
+                               "（模型文件可能已损坏或与当前程序不兼容）");
   }
 
   // Runs the model. Output tensors are returned in GetOutputNames() order.
