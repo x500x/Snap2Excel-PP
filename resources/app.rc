@@ -3,3 +3,6 @@
 #include "resource.h"
 
 IDI_APP_ICON ICON "app.ico"
+
+// Embedded model manifest used by the GUI's on-demand model downloader.
+IDR_MODELS_JSON RCDATA "models.json"

@@ -39,9 +39,9 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /ut
   /I"third_party\paddle\include" ^
   /I"third_party\opencv5_install\include" ^
   /Fo:build\ /Fd:build\vc_gui.pdb ^
-  /c src\gui.cpp src\recognizer.cpp src\cloud_ocr.cpp
+  /c src\gui.cpp src\model_fetch.cpp src\recognizer.cpp src\cloud_ocr.cpp
 cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
-  build\gui.obj build\recognizer.obj build\cloud_ocr.obj build\clipper.obj ^
+  build\gui.obj build\model_fetch.obj build\recognizer.obj build\cloud_ocr.obj build\clipper.obj ^
   build\app.res ^
   /link /SUBSYSTEM:WINDOWS /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^

@@ -49,6 +49,7 @@
 #include <thread>
 #include <vector>
 
+#include "model_fetch.h"
 #include "recognizer.h"
 #include "xlsx.h"
 
@@ -1967,10 +1968,13 @@ void startRecognition() {
     return choices[0].dir;
   };
 
+  const std::string structId = wideToUtf8(selDir(kCtrlComboStruct, kStructure, ARRAYSIZE(kStructure)));
+  const std::string detId = wideToUtf8(selDir(kCtrlComboDet, kDet, ARRAYSIZE(kDet)));
+  const std::string recId = wideToUtf8(selDir(kCtrlComboRec, kRec, ARRAYSIZE(kRec)));
   tr::ModelDirs dirs;
-  dirs.structure = join(wideToUtf8(selDir(kCtrlComboStruct, kStructure, ARRAYSIZE(kStructure))));
-  dirs.det = join(wideToUtf8(selDir(kCtrlComboDet, kDet, ARRAYSIZE(kDet))));
-  dirs.rec = join(wideToUtf8(selDir(kCtrlComboRec, kRec, ARRAYSIZE(kRec))));
+  dirs.structure = join(structId);
+  dirs.det = join(detId);
+  dirs.rec = join(recId);
   dirs.tableCls = join("PP-LCNet_x1_0_table_cls");
   dirs.wiredCell = join("RT-DETR-L_wired_table_cell_det");
   dirs.wirelessCell = join("RT-DETR-L_wireless_table_cell_det");
@@ -1993,6 +1997,22 @@ void startRecognition() {
     dirs.cloudModel = wideToUtf8(source);
   }
 
+  // Model folders this run needs on disk. Cell detection + table classification are
+  // always loaded; det/rec are only used for local OCR (cloud mode fetches OCR remotely).
+  // Anything missing is downloaded on demand inside the worker thread.
+  std::vector<std::string> missingModels;
+  {
+    std::vector<std::string> required = {structId, "PP-LCNet_x1_0_table_cls",
+                                         "RT-DETR-L_wired_table_cell_det",
+                                         "RT-DETR-L_wireless_table_cell_det"};
+    if (!dirs.useCloudOcr) {
+      required.push_back(detId);
+      required.push_back(recId);
+    }
+    for (const auto& id : required)
+      if (!tr::modelDirReady(g->modelsDir, id)) missingModels.push_back(id);
+  }
+
   std::string image8 = wideToUtf8(g->imagePath);
 
   g->busy = true;
@@ -2013,8 +2033,24 @@ void startRecognition() {
   InvalidateRect(g->hwnd, nullptr, FALSE);
 
   if (g->worker.joinable()) g->worker.join();
-  g->worker = std::thread([dirs, image8]() {
+  const std::wstring modelsDir = g->modelsDir;
+  g->worker = std::thread([dirs, image8, missingModels, modelsDir]() {
     try {
+      if (!missingModels.empty()) {
+        tr::ModelCatalog catalog;
+        if (!tr::loadEmbeddedModelCatalog(catalog)) {
+          throw std::runtime_error("内置模型清单读取失败");
+        }
+        std::wstring err;
+        auto onFetch = [](int pct, const std::wstring& stage) {
+          auto* copy = new std::wstring(stage);
+          if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, (WPARAM)pct, (LPARAM)copy)) delete copy;
+        };
+        if (!tr::ensureModels(catalog, modelsDir, missingModels, onFetch, &g->cancel, err)) {
+          if (g->cancel) throw tr::Cancelled();
+          throw std::runtime_error(wideToUtf8(err));
+        }
+      }
       tr::Recognizer rec(dirs);
       tr::TableResult result = rec.run(
           image8,

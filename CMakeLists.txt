@@ -46,8 +46,9 @@ add_executable(table_rec src/main.cpp resources/app.rc)
 set_target_properties(table_rec PROPERTIES OUTPUT_NAME "Snap2Excel-PP-cli")
 target_link_libraries(table_rec PRIVATE table_rec_core)
 
-# Win32 + Direct2D GUI. app.rc embeds resources/app.ico as the window/exe icon.
-add_executable(table_rec_gui WIN32 src/gui.cpp resources/app.rc)
+# Win32 + Direct2D GUI. app.rc embeds resources/app.ico (icon) and resources/models.json
+# (the on-demand model downloader manifest).
+add_executable(table_rec_gui WIN32 src/gui.cpp src/model_fetch.cpp resources/app.rc)
 set_target_properties(table_rec_gui PROPERTIES OUTPUT_NAME "Snap2Excel-PP")
 target_compile_definitions(table_rec_gui PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(table_rec_gui PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)

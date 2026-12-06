@@ -1,4 +1,7 @@
 #pragma once
 
-// Icon IDs shared by resources/app.rc and src/gui.cpp.
+// Resource IDs shared by resources/app.rc and src/gui.cpp / src/model_fetch.cpp.
 #define IDI_APP_ICON 1
+// Embedded copy of resources/models.json (model URLs/sizes/sha256) for the on-demand
+// model downloader.
+#define IDR_MODELS_JSON 2
