@@ -48,3 +48,19 @@ cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
   opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib opencv_flann500.lib opencv_features500.lib opencv_core500.lib ^
   libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib
+
+rem --- Ship the VC++ OpenMP runtime app-local -----------------------------------
+rem mkldnn.dll (pulled in by paddle_inference.dll) imports VCOMP140.DLL from the VC++
+rem Redistributable, which is not part of Windows. A missing or mismatched copy on the
+rem user's machine makes the process fail at load with 0xC0000142
+rem (STATUS_DLL_INIT_FAILED, "应用程序无法正常启动"). Copying the redistributable DLL
+rem next to the exe makes the app self-contained and takes precedence over a broken
+rem System32 copy. This file may be redistributed with the app.
+set "VC_OMP="
+if defined VCToolsRedistDir for /d %%d in ("%VCToolsRedistDir%x64\*OpenMP*") do set "VC_OMP=%%~d\vcomp140.dll"
+if defined VC_OMP (
+  copy /y "%VC_OMP%" build\ >nul
+  echo [OK] vcomp140.dll copied next to the exe
+) else (
+  echo [!] vcomp140.dll not found under the VC++ Redistributable; mkldnn.dll needs it at runtime.
+)

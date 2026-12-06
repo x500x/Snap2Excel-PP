@@ -81,6 +81,21 @@ if (MSVC)
   set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "/MANIFEST:NO")
 endif()
 
+# mkldnn.dll imports VCOMP140.DLL (the MSVC OpenMP runtime) from the VC++ Redistributable,
+# which is not part of Windows. Ship it app-local so a missing or mismatched system copy
+# does not fail process startup with 0xC0000142 (STATUS_DLL_INIT_FAILED). The file is
+# redistributable with the app. VCToolsRedistDir is set by vcvars64.bat (see build_cmake.bat).
+set(_copy_vcomp_cmd "")
+if (MSVC AND DEFINED ENV{VCToolsRedistDir})
+  file(GLOB _vc_omp_dirs "$ENV{VCToolsRedistDir}x64/*OpenMP*")
+  foreach(_vc_omp_dir ${_vc_omp_dirs})
+    if (EXISTS "${_vc_omp_dir}/vcomp140.dll")
+      set(_copy_vcomp_cmd COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_vc_omp_dir}/vcomp140.dll" "${CMAKE_BINARY_DIR}/vcomp140.dll")
+    endif()
+  endforeach()
+endif()
+
 # Runtime DLLs from Paddle Inference must sit next to each exe. Copy once after both
 # targets are linked; per-target POST_BUILD copies race when Ninja builds in parallel.
 add_custom_target(copy_runtime_dlls ALL
@@ -92,5 +107,6 @@ add_custom_target(copy_runtime_dlls ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib"
     "${CMAKE_BINARY_DIR}"
+  ${_copy_vcomp_cmd}
   DEPENDS table_rec table_rec_gui
   COMMENT "Copying Paddle runtime DLLs")

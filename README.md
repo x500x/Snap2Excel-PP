@@ -18,6 +18,10 @@
 - **默认完全离线，按需扩展云端**：本地默认离线运行；也可将文本检测与识别切换至百度 AI Studio 云端 PP-OCRv6 / PP-OCRv5 API，同时保留本地表格结构与单元格检测。
 - **支持命令行与自动化**：内置无依赖 XLSX 写出器，CLI 与 GUI 均支持脚本化批量调用。
 
+## 系统要求
+
+Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`paddle_inference.dll`、`phi.dll`、`mkldnn.dll`、`common.dll`、`mklml.dll`、`libiomp5md.dll`、`vcomp140.dll`），解压即用，**无需安装 Visual C++ 运行库**。其中 `vcomp140.dll` 是 `mkldnn.dll` 依赖的 OpenMP 运行时，随包分发可避免系统运行库缺失或版本不符时启动失败（`0xc0000142`，`STATUS_DLL_INIT_FAILED`）。
+
 ## 快速开始
 
 ### 1. 准备模型
@@ -163,7 +167,7 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 
 ### 编译命令
 
-任选以下方式之一（均会自动将 `paddle_inference.dll`、`phi.dll`、`common.dll`、`mkldnn.dll`、`mklml.dll`、`libiomp5md.dll` 复制至可执行文件同级目录）：
+任选以下方式之一（均会自动将 `paddle_inference.dll`、`phi.dll`、`common.dll`、`mkldnn.dll`、`mklml.dll`、`libiomp5md.dll` 以及从 VC++ Redistributable 取得的 `vcomp140.dll` 复制至可执行文件同级目录）：
 
 ```bat
 rem 方式 1：直接使用 MSVC 命令行脚本
