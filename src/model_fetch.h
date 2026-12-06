@@ -38,6 +38,7 @@ struct AppConfig {
   std::string githubOwner;
   std::string githubRepo;
   std::vector<std::string> updateAssets;
+  std::string softwareManifest;  // release asset describing the exe/dll package
   std::vector<Choice> structure, det, rec, ocrSources;
   std::string auxTableCls, auxCellWired, auxCellWireless;
 };
@@ -73,5 +74,20 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
                              int currentConfigVersion, int currentModelsVersion,
                              const std::wstring& dir, const std::atomic<bool>* cancel,
                              bool& updated);
+
+// Stage a newer exe+DLL package from the latest release. `<manifestAsset>` is a JSON
+// file next to the release assets with {version, zip, sha256}; the zip is downloaded,
+// SHA-256 verified, and extracted under dir\update\staging. Returns true if staged.
+bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
+                         const std::string& manifestAsset, const std::string& currentVersion,
+                         const std::wstring& dir, const std::atomic<bool>* cancel,
+                         std::wstring& stagedVersion);
+
+// True when a verified update is staged and waiting to be applied.
+bool hasStagedSoftwareUpdate(const std::wstring& dir);
+
+// Spawn a detached helper that waits for `pid` to exit, copies the staged files over
+// `dir`, then removes the staging area. Call just before the app exits.
+bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid);
 
 }  // namespace tr

@@ -242,13 +242,10 @@ bool flattenMove(const std::wstring& srcDir, const std::wstring& dstDir) {
   return ok;
 }
 
-// Extract a model tar into targetDir, flattening away any leading directory.
-bool extractTar(const std::wstring& tarPath, const std::wstring& targetDir, std::wstring& error) {
-  const std::wstring stage = targetDir + L".extract";
-  removeTree(stage);
-  CreateDirectoryW(stage.c_str(), nullptr);
-
-  std::wstring cmd = L"tar.exe -xf \"" + tarPath + L"\" -C \"" + stage + L"\"";
+// Run `tar.exe -xf <archive> -C <dest>` and wait for it.
+bool runTarExtract(const std::wstring& archive, const std::wstring& dest, std::wstring& error) {
+  CreateDirectoryW(dest.c_str(), nullptr);
+  std::wstring cmd = L"tar.exe -xf \"" + archive + L"\" -C \"" + dest + L"\"";
   std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
   cmdline.push_back(0);
 
@@ -257,7 +254,6 @@ bool extractTar(const std::wstring& tarPath, const std::wstring& targetDir, std:
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                       nullptr, &si, &pi)) {
-    removeTree(stage);
     error = L"无法启动解包程序 tar.exe";
     return false;
   }
@@ -267,8 +263,18 @@ bool extractTar(const std::wstring& tarPath, const std::wstring& targetDir, std:
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   if (code != 0) {
+    error = L"解包失败（tar 退出码 " + std::to_wstring(code) + L"）";
+    return false;
+  }
+  return true;
+}
+
+// Extract a model tar into targetDir, flattening away any leading directory.
+bool extractTar(const std::wstring& tarPath, const std::wstring& targetDir, std::wstring& error) {
+  const std::wstring stage = targetDir + L".extract";
+  removeTree(stage);
+  if (!runTarExtract(tarPath, stage, error)) {
     removeTree(stage);
-    error = L"模型解包失败（tar 退出码 " + std::to_wstring(code) + L"）";
     return false;
   }
 
@@ -331,6 +337,61 @@ bool writeFileAtomic(const std::wstring& dest, const std::string& bytes) {
   return true;
 }
 
+std::vector<int> parseVersion(const std::string& v) {
+  std::vector<int> parts;
+  size_t i = 0;
+  while (i < v.size() && (v[i] < '0' || v[i] > '9')) ++i;  // skip a leading "v"
+  while (i < v.size() && parts.size() < 4) {
+    int n = 0;
+    bool any = false;
+    while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
+      n = n * 10 + (v[i] - '0');
+      ++i;
+      any = true;
+    }
+    if (!any) break;
+    parts.push_back(n);
+    if (i < v.size() && v[i] == '.') ++i;
+    else break;
+  }
+  return parts;
+}
+
+// Returns <0, 0, >0 comparing dotted numeric versions.
+int compareVersions(const std::string& a, const std::string& b) {
+  const std::vector<int> va = parseVersion(a), vb = parseVersion(b);
+  for (size_t i = 0; i < 4; ++i) {
+    const int x = i < va.size() ? va[i] : 0;
+    const int y = i < vb.size() ? vb[i] : 0;
+    if (x != y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+struct SoftwareManifest {
+  std::string version, zip, sha256;
+};
+
+bool parseSoftwareManifest(const std::string& text, SoftwareManifest& out) {
+  try {
+    auto j = nlohmann::json::parse(withoutBom(text));
+    if (!j.is_object()) return false;
+    SoftwareManifest m;
+    m.version = j.value("version", std::string());
+    m.zip = j.value("zip", std::string());
+    m.sha256 = j.value("sha256", std::string());
+    // The zip name becomes a URL segment and a local file name: keep it a plain basename.
+    if (m.version.empty() || m.zip.empty() || m.sha256.size() < 64 ||
+        m.zip.find_first_of("\\/:") != std::string::npos ||
+        m.zip.find("..") != std::string::npos)
+      return false;
+    out = std::move(m);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 bool parseChoiceList(const nlohmann::json& arr, std::vector<Choice>& out, bool valueField) {
   if (!arr.is_array() || arr.empty()) return false;
   out.clear();
@@ -359,6 +420,11 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
     if (!gh.contains("assets") || !gh["assets"].is_array()) return false;
     for (const auto& a : gh["assets"])
       if (a.is_string()) c.updateAssets.push_back(a.get<std::string>());
+    c.softwareManifest = "update.json";
+    if (gh.contains("software") && gh["software"].is_object()) {
+      const std::string m = gh["software"].value("manifest", std::string());
+      if (!m.empty()) c.softwareManifest = m;
+    }
     if (c.version <= 0 || c.githubOwner.empty() || c.githubRepo.empty() ||
         c.updateAssets.empty())
       return false;
@@ -505,6 +571,117 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
     }
   }
   return updated;
+}
+
+bool hasStagedSoftwareUpdate(const std::wstring& dir) {
+  return GetFileAttributesW((dir + L"\\update\\ready.txt").c_str()) != INVALID_FILE_ATTRIBUTES &&
+         GetFileAttributesW((dir + L"\\update\\staging\\Snap2Excel-PP.exe").c_str()) !=
+             INVALID_FILE_ATTRIBUTES;
+}
+
+bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
+                         const std::string& manifestAsset, const std::string& currentVersion,
+                         const std::wstring& dir, const std::atomic<bool>* cancel,
+                         std::wstring& stagedVersion) {
+  if (owner.empty() || repo.empty() || manifestAsset.empty()) return false;
+
+  const std::wstring base = L"https://github.com/" + widen(owner) + L"/" + widen(repo) +
+                            L"/releases/latest/download/";
+  const std::wstring updateDir = dir + L"\\update";
+  CreateDirectoryW(updateDir.c_str(), nullptr);
+
+  // 1) Fetch and parse the software manifest (version + zip asset + sha256).
+  const std::wstring manifestTmp = updateDir + L"\\" + widen(manifestAsset) + L".tmp";
+  std::wstring error;
+  if (!httpDownload(base + widen(manifestAsset), manifestTmp, cancel, nullptr, error, true)) {
+    DeleteFileW(manifestTmp.c_str());
+    return false;
+  }
+  std::string text;
+  const bool haveText = readFileText(manifestTmp, text);
+  DeleteFileW(manifestTmp.c_str());
+  SoftwareManifest m;
+  if (!haveText || !parseSoftwareManifest(text, m)) return false;
+  if (compareVersions(m.version, currentVersion) <= 0) return false;
+  if (cancel && cancel->load()) return false;
+
+  // 2) Download the package and verify its SHA-256.
+  const std::wstring zipTmp = updateDir + L"\\package.zip";
+  if (!httpDownload(base + widen(m.zip), zipTmp, cancel, nullptr, error)) return false;
+  bool hashOk = false;
+  const std::string actual = sha256Hex(zipTmp, hashOk);
+  std::string expected;
+  for (char ch : m.sha256) {
+    if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
+      expected.push_back(ch);
+    if (expected.size() == 64) break;
+  }
+  if (!hashOk || expected.size() != 64 || !iequalsAscii(expected, actual)) {
+    DeleteFileW(zipTmp.c_str());
+    return false;
+  }
+
+  // 3) Extract and flatten (the zip may wrap files in a top-level folder).
+  const std::wstring extractDir = updateDir + L"\\extract";
+  const std::wstring staging = updateDir + L"\\staging";
+  removeTree(extractDir);
+  removeTree(staging);
+  const bool extracted = runTarExtract(zipTmp, extractDir, error);
+  bool staged = false;
+  if (extracted) {
+    staged = flattenMove(extractDir, staging);
+    removeTree(extractDir);
+  }
+  DeleteFileW(zipTmp.c_str());
+  if (!staged ||
+      GetFileAttributesW((staging + L"\\Snap2Excel-PP.exe").c_str()) == INVALID_FILE_ATTRIBUTES) {
+    removeTree(staging);
+    return false;
+  }
+
+  if (!writeFileAtomic(updateDir + L"\\ready.txt", m.version)) {
+    removeTree(staging);
+    return false;
+  }
+  stagedVersion = widen(m.version);
+  return true;
+}
+
+bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid) {
+  if (!hasStagedSoftwareUpdate(dir)) return false;
+  const std::wstring updateDir = dir + L"\\update";
+  const std::wstring script = updateDir + L"\\apply.cmd";
+
+  // The helper waits for this process to release the exe/DLLs, then copies the staged
+  // files over the app directory. Paths are relative to the script (%~dp0), and the
+  // ready marker is only cleared after a successful copy so a retry is possible.
+  std::string body;
+  body += "@echo off\r\n";
+  body += ":wait\r\n";
+  body += "tasklist /FI \"PID eq %1\" 2>nul | findstr /C:\"%1\" >nul\r\n";
+  body += "if not errorlevel 1 (\r\n";
+  body += "  ping -n 2 127.0.0.1 >nul\r\n";
+  body += "  goto wait\r\n";
+  body += ")\r\n";
+  body += "xcopy /E /I /Y \"%~dp0staging\\*\" \"%~dp0..\\\" >nul\r\n";
+  body += "if errorlevel 1 exit /b 1\r\n";
+  body += "del /Q \"%~dp0ready.txt\" 2>nul\r\n";
+  body += "rmdir /S /Q \"%~dp0staging\" 2>nul\r\n";
+  body += "(goto) 2>nul & del \"%~f0\" >nul 2>&1\r\n";
+  if (!writeFileAtomic(script, body)) return false;
+
+  std::wstring cmd = L"cmd.exe /c \"" + script + L"\" " + std::to_wstring(pid);
+  std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
+  cmdline.push_back(0);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                      nullptr, &si, &pi))
+    return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
 }
 
 const ModelSpec* findModelSpec(const ModelCatalog& cat, const std::string& id) {

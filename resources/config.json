@@ -3,7 +3,8 @@
   "github": {
     "owner": "x500x",
     "repo": "Snap2Excel-PP",
-    "assets": ["config.json", "models.json"]
+    "assets": ["config.json", "models.json"],
+    "software": { "manifest": "update.json" }
   },
   "ocr_sources": [
     { "label": "本地模型（默认）", "value": "local", "default": true },

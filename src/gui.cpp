@@ -53,6 +53,7 @@
 #include "recognizer.h"
 #include "xlsx.h"
 
+#include "../resources/app_version.h"
 #include "../resources/resource.h"
 
 #pragma comment(lib, "d2d1.lib")
@@ -75,6 +76,7 @@ constexpr UINT WM_APP_DONE = WM_APP + 2;
 constexpr UINT WM_APP_ERROR = WM_APP + 3;
 constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
 constexpr UINT WM_APP_CONFIG_UPDATED = WM_APP + 5;
+constexpr UINT WM_APP_UPDATE_READY = WM_APP + 6;
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
@@ -3780,6 +3782,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
       return 0;
 
+    case WM_APP_UPDATE_READY: {
+      auto* ver = reinterpret_cast<std::wstring*>(lParam);
+      std::wstring version = ver ? *ver : L"";
+      delete ver;
+      setInfoBar(InfoSeverity::Info,
+                 L"发现新版本 " + version + L"，已下载并校验，退出后将自动更新。");
+      return 0;
+    }
+
     case WM_APP_ERROR: {
       auto* msgText = reinterpret_cast<std::string*>(lParam);
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
@@ -3881,7 +3892,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   // WS_EX_NOREDIRECTIONBITMAP: the window is composed solely from the DirectComposition
   // visual. Without it DWM keeps a GDI redirection surface that goes stale and ghosts
   // previous frames through the transparent (Mica) areas after a resize.
-  HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kClassName, L"表格识别工具",
+  HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kClassName,
+                              L"表格识别工具 " APP_VERSION_W,
                               WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, 1360, 820, nullptr, nullptr, hInstance,
                               nullptr);
@@ -3919,12 +3931,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     const std::vector<std::string> assets = g_config.updateAssets;
     const int configVersion = g_config.version;
     const std::wstring appDir = tr::exeDir();
-    g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, appDir]() {
+    const std::string softwareManifest = g_config.softwareManifest;
+    const std::string appVersion = APP_VERSION_STRING;
+    g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, softwareManifest,
+                              appVersion, appDir]() {
       bool updated = false;
       if (tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
                                       &g->updateCancel, updated) &&
           updated)
         PostMessageW(g->hwnd, WM_APP_CONFIG_UPDATED, 0, 0);
+
+      if (g->updateCancel.load() || tr::hasStagedSoftwareUpdate(appDir)) return;
+      std::wstring staged;
+      if (tr::stageSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
+                                  &g->updateCancel, staged)) {
+        auto* msg = new std::wstring(staged);
+        if (!PostMessageW(g->hwnd, WM_APP_UPDATE_READY, 0, (LPARAM)msg)) delete msg;
+      }
     });
   }
 
@@ -3938,6 +3961,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     g->cancel = true;
     g->worker.join();
   }
+  // Stop the update download, then let a helper swap in a verified update after we exit.
+  g->updateCancel = true;
+  if (g->updater.joinable()) g->updater.join();
+  tr::applyStagedUpdateOnExit(tr::exeDir(), GetCurrentProcessId());
   delete g;
   g = nullptr;
   OleUninitialize();
