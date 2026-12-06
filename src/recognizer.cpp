@@ -47,6 +47,14 @@ inline std::vector<int> structureRowWidths(const std::vector<std::string>& struc
 inline bool detectorMergedCells(const std::vector<CellBox>& detected,
                                 const std::vector<CellBox>& structure, int rows, int cols);
 
+// Axis-aligned bounds of a structure model cell quad.
+inline CellBox quadBounds(const std::array<int, 8>& q) {
+  return {(double)std::min({q[0], q[2], q[4], q[6]}),
+          (double)std::min({q[1], q[3], q[5], q[7]}),
+          (double)std::max({q[0], q[2], q[4], q[6]}),
+          (double)std::max({q[1], q[3], q[5], q[7]})};
+}
+
 // Measures column widths / row heights in pixels from the structure model's cell boxes.
 // Walks the token stream directly rather than pred_html: every `<td` token consumes
 // exactly one bbox entry, whereas pred_html drops cells that matched no OCR text and
@@ -235,12 +243,57 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
 
   report(90, L"生成表格");
   std::vector<CellBox> sortedCells;
-  std::vector<int> tableCellsFlag;
-  sortTableCellsBoxes(finalCells, &sortedCells, &tableCellsFlag);
+  std::vector<int> detRowFlag;
+  sortTableCellsBoxes(finalCells, &sortedCells, &detRowFlag);
   std::vector<int> rowStartIndex = findRowStartIndex(structure.structure);
-  tableCellsFlag = mapAndGetMax(tableCellsFlag, rowStartIndex);
+  std::vector<int> tableCellsFlag = mapAndGetMax(detRowFlag, rowStartIndex);
   tableCellsFlag.push_back((int)sortedCells.size());
   rowStartIndex.push_back((int)sortedCells.size());
+
+  // The cell detector sometimes returns a spurious extra row outside the table (the
+  // border band below the last row, or a fragment above the title). Row grouping then
+  // has one more row than the structure tokens, so mapAndGetMax pushes a whole extra
+  // row's cells into the last token row and that row's text is lost — on this sales
+  // table it dropped "5 / 蓝牙耳机 / 199.00 / 30 / 5970.00" and glued its "5" into the
+  // row above. When the token grid is rectangular and the detected rows reduce to
+  // exactly one per token row after dropping those whose centre lies outside the
+  // table's y extent, pair them 1:1 instead of letting mapAndGetMax realign them.
+  std::vector<int> rowWidths = structureRowWidths(structure.structure);
+  int structRows = (int)rowWidths.size();
+  int structCols = rowWidths.empty() ? 0 : rowWidths.front();
+  bool rectangular = structureIsRectangular(structure.structure);
+  std::vector<CellBox> structCells;
+  if (!structure.bbox.empty())
+    for (const auto& q : structure.bbox) structCells.push_back(quadBounds(q));
+  bool merged = rectangular && structRows > 1 &&
+                (int)structCells.size() == structRows * structCols &&
+                detectorMergedCells(finalCells, structCells, structRows, structCols);
+  if (rectangular && !merged && structRows > 1 &&
+      structRows == (int)rowStartIndex.size() - 1 &&
+      (int)detRowFlag.size() - 1 != structRows) {
+    double yMin = 1e18, yMax = -1e18;
+    for (const auto& b : structCells) {
+      yMin = std::min(yMin, b.y1);
+      yMax = std::max(yMax, b.y2);
+    }
+    std::vector<CellBox> kept;
+    std::vector<int> strictFlag{0};
+    for (int r = 0; r + 1 < (int)detRowFlag.size(); ++r) {
+      int b = detRowFlag[r], e = detRowFlag[r + 1];
+      if (b >= e) continue;
+      double cy = 0.0;
+      for (int i = b; i < e; ++i) cy += (sortedCells[i].y1 + sortedCells[i].y2) * 0.5;
+      cy /= (e - b);
+      if (cy < yMin || cy > yMax) continue;  // detected row outside the table
+      kept.insert(kept.end(), sortedCells.begin() + b, sortedCells.begin() + e);
+      strictFlag.push_back((int)kept.size());
+    }
+    if ((int)strictFlag.size() - 1 == structRows) {
+      sortedCells = std::move(kept);
+      tableCellsFlag = std::move(strictFlag);
+      rowStartIndex.back() = (int)sortedCells.size();
+    }
+  }
 
   std::vector<CellBox> ocrBoxesForMatch;
   std::vector<std::string> ocrTexts;
@@ -287,30 +340,17 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
       result.grid = std::move(geoGrid);
       result.spans = std::move(geoSpans);
     }
-  } else if (droppedRows.empty() && !structure.bbox.empty()) {
+  } else if (droppedRows.empty() && merged) {
     // The opposite failure: the cell detector merges two stacked cells into one tall
     // box (seen on a 6x4 file list, where the detector's last-column box spanned rows 1
     // and 2). Both rows' text then matches that one box and lands in a single cell.
     // When the token stream is rectangular and every token is one 1x1 cell, the
     // structure model's per-token boxes are a clean rows x cols grid to fall back on.
-    std::vector<int> rowWidth = structureRowWidths(structure.structure);
-    int rows = (int)rowWidth.size();
-    int cols = rowWidth.empty() ? 0 : rowWidth.front();
-    if (rows > 0 && cols > 0 && (int)structure.bbox.size() == rows * cols) {
-      std::vector<CellBox> structCells;
-      for (const auto& q : structure.bbox)
-        structCells.push_back({(double)std::min({q[0], q[2], q[4], q[6]}),
-                               (double)std::min({q[1], q[3], q[5], q[7]}),
-                               (double)std::max({q[0], q[2], q[4], q[6]}),
-                               (double)std::max({q[1], q[3], q[5], q[7]})});
-      if (detectorMergedCells(finalCells, structCells, rows, cols)) {
-        std::vector<std::vector<std::string>> geoGrid;
-        std::vector<std::vector<CellSpan>> geoSpans;
-        if (buildGeometryGrid(structCells, ocrBoxes, rows, cols, &geoGrid, &geoSpans)) {
-          result.grid = std::move(geoGrid);
-          result.spans = std::move(geoSpans);
-        }
-      }
+    std::vector<std::vector<std::string>> geoGrid;
+    std::vector<std::vector<CellSpan>> geoSpans;
+    if (buildGeometryGrid(structCells, ocrBoxes, structRows, structCols, &geoGrid, &geoSpans)) {
+      result.grid = std::move(geoGrid);
+      result.spans = std::move(geoSpans);
     }
   }
 
