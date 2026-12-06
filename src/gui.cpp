@@ -145,10 +145,11 @@ constexpr int kSetHitResetAll = 3;
 constexpr int kSetHitFieldBase = 100;
 constexpr int kSetHitClearBase = 200;
 
-// Hit-test target IDs inside the Quick Export Chooser (快捷键识别完成导出) modal.
+// Hit-test target IDs inside the Quick Export Chooser (快捷键识别完成导出) popup.
 constexpr int kExpHitNone = 0;
 constexpr int kExpHitClose = 1;
 constexpr int kExpHitViewResult = 2;
+constexpr int kExpHitConfirm = 3;
 constexpr int kExpHitOptionBase = 100;
 
 enum ExportActionId {
@@ -161,7 +162,7 @@ enum ExportActionId {
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
 constexpr wchar_t kClassName[] = L"TableRecFluentWindow";
-// Result popup: its own top-level (layered) window so it never drags the main window along.
+// Result popup: its own top-level Fluent window so it never drags the main window along.
 constexpr wchar_t kPopupClassName[] = L"TableRecResultPopup";
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -169,14 +170,9 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
 constexpr DWORD kDwmSystemBackdropType = 38;
-constexpr DWORD kDwmBorderColor = 34;       // DWMWA_BORDER_COLOR
-constexpr DWORD kDwmNonClientRenderingPolicy = 2;  // DWMWA_NCRENDERING_POLICY
 constexpr int kCornerRound = 2;          // DWMWCP_ROUND
-constexpr int kCornerDoNotRound = 1;     // DWMWCP_DONOTROUND
 constexpr int kBackdropMica = 2;         // DWMSBT_MAINWINDOW
 constexpr int kBackdropAcrylic = 3;      // DWMSBT_TRANSIENTWINDOW
-constexpr DWORD kDwmColorNone = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
-constexpr int kNcRenderingDisabled = 2;      // DWMNCRP_DISABLED
 
 // Control IDs
 constexpr int kCtrlOpenImage = 101;
@@ -767,9 +763,11 @@ struct AppState {
   D2D1_RECT_F closeDialogExitBtn{};
   D2D1_RECT_F closeDialogCloseBtn{};
 
-  // Independent result popup (its own top-level window, never the main window).
+  // Independent result popup (its own top-level Fluent window, never the main window).
   bool resultPopupOpen = false;
   bool popupReturnToTray = false;
+  bool popupMicaActive = false;
+  bool popupActive = true;
   HWND popupHwnd = nullptr;
   CompSurface popupSurface{};
   bool popupTrackingMouse = false;
@@ -777,8 +775,11 @@ struct AppState {
   int popupDown = kExpHitNone;
   int popupSelected = 0;
   D2D1_RECT_F popupRect{};
+  D2D1_RECT_F popupInfoBarRect{};
+  D2D1_RECT_F popupCardRect{};
   D2D1_RECT_F popupCloseBtn{};
   D2D1_RECT_F popupViewBtn{};
+  D2D1_RECT_F popupConfirmBtn{};
   D2D1_RECT_F popupOptionRects[kExportOptionCount]{};
 
   // Settings (快捷键设置) modal.
@@ -907,6 +908,7 @@ void closeResultPopup();
 void openResultPopup(bool returnToTray);
 void executeExportDialogOption(int idx);
 void showTrayBalloon(const std::wstring& title, const std::wstring& msg);
+void applyPopupBackdrop();
 void createResultPopupWindow();
 
 // ---------------------------------------------------------------------------
@@ -2912,12 +2914,8 @@ void cancelRecognition() {
 // ---------------------------------------------------------------------------
 // Painting: Title Bar, Sidebar, InfoBar, Preview, Splitter, DataGrid, Controls
 // ---------------------------------------------------------------------------
-void paintTitleBar() {
-  const D2D1_RECT_F& bar = g->layout.titleBar;
-  const float midY = (bar.top + bar.bottom) * 0.5f;
-
+void paintAppIconBadge(const D2D1_RECT_F& badge) {
   // App icon badge (matches resources/app.ico: squircle + table with filled header bar)
-  D2D1_RECT_F badge = D2D1::RectF(16.0f, midY - 11.0f, 38.0f, midY + 11.0f);
   fillRound(badge, 6.0f, g->theme.accent);
   strokeRound(D2D1::RectF(badge.left + 0.5f, badge.top + 0.5f, badge.right - 0.5f, badge.bottom - 0.5f),
               5.5f, 0.8f, rgba(255, 255, 255, 0.20f));
@@ -2934,6 +2932,13 @@ void paintTitleBar() {
                   D2D1::Point2F(tbl.right - 0.8f, tblMidY), g->brush, 1.05f);
   g->dc->DrawLine(D2D1::Point2F(tblColX, tblHdrBot),
                   D2D1::Point2F(tblColX, tbl.bottom - 0.8f), g->brush, 1.05f);
+}
+
+void paintTitleBar() {
+  const D2D1_RECT_F& bar = g->layout.titleBar;
+  const float midY = (bar.top + bar.bottom) * 0.5f;
+
+  paintAppIconBadge(D2D1::RectF(16.0f, midY - 11.0f, 38.0f, midY + 11.0f));
 
   const D2D1_COLOR_F titleCol = g->windowActive ? g->theme.textPrimary : g->theme.textTertiary;
   drawText(L"表格识别工具", g->fmtTitle, D2D1::RectF(48.0f, bar.top, 166.0f, bar.bottom), titleCol);
@@ -3945,14 +3950,11 @@ void paintComboPopup() {
 }
 
 void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool closeHot,
-                       bool closeDown, float footerH = 0.0f, bool scrim = true) {
+                       bool closeDown, float footerH = 0.0f) {
   const bool dark = g->dark;
   // Soft calibrated scrim so the Mica window & table remain subtly legible underneath.
-  // Omitted for the standalone result popup, whose window is only as large as the card.
-  if (scrim) {
-    fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-              rgba(0, 0, 0, dark ? 0.52f : 0.34f));
-  }
+  fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
+            rgba(0, 0, 0, dark ? 0.52f : 0.34f));
 
   // Directional Fluent elevation shadow (downward-biased, tapered opacity, plus crisp contact).
   for (int k = 8; k >= 1; --k) {
@@ -4162,101 +4164,157 @@ void paintCloseDialog() {
 void paintResultPopup() {
   if (!g->resultPopupOpen) return;
   const D2D1_RECT_F& d = g->popupRect;
-  const float footerH = 62.0f;
 
-  paintModalSurface(d, g->popupCloseBtn, g->popupHot == kExpHitClose,
-                    g->popupDown == kExpHitClose && g->popupHot == kExpHitClose, footerH,
-                    /*scrim=*/false);
+  // Opaque fallback surface when DWM Mica / Acrylic is unavailable (e.g. Windows 10).
+  if (!g->popupMicaActive) {
+    setBrush(g->theme.windowFallback);
+    g->dc->FillRectangle(d, g->brush);
+    setBrush(g->theme.flyoutStroke);
+    g->dc->DrawRectangle(D2D1::RectF(d.left + 0.5f, d.top + 0.5f, d.right - 0.5f, d.bottom - 0.5f),
+                         g->brush, 1.0f);
+  }
 
-  // Header: success badge + title + table-size pill (matches DataGrid header pill).
-  const D2D1_RECT_F badge =
-      D2D1::RectF(d.left + 20.0f, d.top + 18.0f, d.left + 48.0f, d.top + 46.0f);
-  fillRound(badge, kRadiusCtrl, g->theme.successBg);
-  strokeRound(badge, kRadiusCtrl, 1.0f, g->theme.cardStroke);
-  drawIcon(IconKind::Check, (badge.left + badge.right) * 0.5f, (badge.top + badge.bottom) * 0.5f,
-           13.5f, g->theme.successAccent);
+  // --- Title bar (mirrors main window's paintTitleBar motif) ---
+  const float titleH = 40.0f;
+  const float titleMidY = d.top + titleH * 0.5f;
+  paintAppIconBadge(D2D1::RectF(d.left + 14.0f, titleMidY - 11.0f, d.left + 36.0f,
+                                titleMidY + 11.0f));
 
-  const std::wstring titleStr = L"识别完成，选择导出方式";
-  const float titleX = badge.right + 12.0f;
-  drawText(titleStr, g->fmtDialogTitle,
-           D2D1::RectF(titleX, d.top + 16.0f, d.right - 48.0f, d.top + 42.0f),
+  const std::wstring appTitle = L"表格识别工具";
+  const D2D1_COLOR_F titleCol = g->popupActive ? g->theme.textPrimary : g->theme.textTertiary;
+  const float titleL = d.left + 44.0f;
+  const float titleW = textWidth(appTitle, g->fmtTitle);
+  drawText(appTitle, g->fmtTitle, D2D1::RectF(titleL, d.top, titleL + titleW + 4.0f, d.top + titleH),
+           titleCol);
+
+  const std::wstring tagStr = L"快捷导出";
+  const float tagW = std::max(58.0f, textWidth(tagStr, g->fmtMicro) + 18.0f);
+  const float tagL = titleL + titleW + 10.0f;
+  if (tagL + tagW < g->popupCloseBtn.left - 10.0f) {
+    const D2D1_RECT_F tagPill =
+        D2D1::RectF(tagL, titleMidY - 10.0f, tagL + tagW, titleMidY + 10.0f);
+    fillRound(tagPill, 10.0f, g->theme.cardFill);
+    strokeRound(tagPill, 10.0f, 1.0f, g->theme.cardStroke);
+    drawText(tagStr, g->fmtMicro, tagPill, g->theme.textSecondary);
+  }
+
+  // Flush top-right caption close button matching the main window's capClose.
+  {
+    const D2D1_RECT_F& cb = g->popupCloseBtn;
+    const bool closeHot = (g->popupHot == kExpHitClose);
+    const bool closeDown = closeHot && (g->popupDown == kExpHitClose);
+    if (closeHot) {
+      setBrush(closeDown ? adjustLuminance(g->theme.closeHover, 0.88f) : g->theme.closeHover);
+      g->dc->FillRectangle(cb, g->brush);
+    }
+    const D2D1_COLOR_F glyphCol = closeHot ? rgba(255, 255, 255) : titleCol;
+    setBrush(glyphCol);
+    const float cx = (cb.left + cb.right) * 0.5f;
+    const float cy = (cb.top + cb.bottom) * 0.5f;
+    g->dc->DrawLine(D2D1::Point2F(cx - 4.8f, cy - 4.8f), D2D1::Point2F(cx + 4.8f, cy + 4.8f),
+                    g->brush, 1.15f, g->roundStroke);
+    g->dc->DrawLine(D2D1::Point2F(cx + 4.8f, cy - 4.8f), D2D1::Point2F(cx - 4.8f, cy + 4.8f),
+                    g->brush, 1.15f, g->roundStroke);
+  }
+
+  // --- Success InfoBar (matches main window's paintInfoBar) ---
+  {
+    const D2D1_RECT_F& r = g->popupInfoBarRect;
+    fillRound(r, kRadiusInfoBar, g->theme.successBg);
+    strokeRound(r, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
+
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float cx = r.left + 18.0f;
+    setBrush(g->theme.successAccent);
+    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.5f, 8.5f), g->brush);
+    const D2D1_COLOR_F checkCol = g->dark ? rgba(20, 20, 20) : rgba(255, 255, 255);
+    drawText(L"✓", g->fmtMicro, D2D1::RectF(cx - 8.0f, cy - 8.0f, cx + 8.0f, cy + 8.0f), checkCol);
+
+    const std::wstring summary = L"识别完成，共提取 " + std::to_wstring(g->grid.size()) +
+                                 L" 行 × " + std::to_wstring(g->colWidths.size()) + L" 列。";
+    drawText(summary, g->fmtBody,
+             D2D1::RectF(r.left + 34.0f, r.top, r.right - 12.0f, r.bottom), g->theme.textPrimary);
+  }
+
+  // --- Main Fluent Card hosting the 3 export options ---
+  const D2D1_RECT_F& card = g->popupCardRect;
+  fillRound(card, kRadiusCard, g->theme.cardFill);
+  strokeRound(card, kRadiusCard, 1.0f, g->theme.cardStroke);
+
+  drawText(L"选择导出方式", g->fmtSection,
+           D2D1::RectF(card.left + 14.0f, card.top + 8.0f, card.left + 150.0f, card.top + 32.0f),
            g->theme.textPrimary);
-
-  // Subtitle + compact "N 行 × M 列" pill right below the title.
-  const std::wstring dimStr = std::to_wstring(g->grid.size()) + L" 行 × " +
-                              std::to_wstring(g->colWidths.size()) + L" 列";
-  const float pillW = std::max(58.0f, textWidth(dimStr, g->fmtMicro) + 16.0f);
-  const D2D1_RECT_F dimPill =
-      D2D1::RectF(titleX, d.top + 44.0f, titleX + pillW, d.top + 62.0f);
-  fillRound(dimPill, 9.0f, g->theme.cardFillSecondary);
-  strokeRound(dimPill, 9.0f, 1.0f, g->theme.cardStroke);
-  drawText(dimStr, g->fmtMicro, dimPill, g->theme.textSecondary);
-
-  drawText(L"点击卡片或按数字键即可快速导出", g->fmtCaption,
-           D2D1::RectF(dimPill.right + 8.0f, d.top + 44.0f, d.right - 20.0f, d.top + 62.0f),
+  const std::wstring quickHint = L"点击或按 1-3 快速导出";
+  const float quickHintW = textWidth(quickHint, g->fmtCaption);
+  drawText(quickHint, g->fmtCaption,
+           D2D1::RectF(card.right - 14.0f - quickHintW, card.top + 8.0f, card.right - 14.0f,
+                       card.top + 32.0f),
            g->theme.textTertiary);
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(card.left + 14.0f, card.top + 35.0f),
+                  D2D1::Point2F(card.right - 14.0f, card.top + 35.0f), g->brush, 1.0f);
 
-  // Interactive Fluent export option cards.
   for (int i = 0; i < kExportOptionCount; ++i) {
     const D2D1_RECT_F& r = g->popupOptionRects[i];
-    if (r.bottom > d.bottom - footerH - 4.0f) break;
     const ExportOptionMeta& opt = kExportOptions[i];
     const bool hot = (g->popupHot == kExpHitOptionBase + i);
     const bool down = hot && (g->popupDown == kExpHitOptionBase + i);
     const bool selected = (g->popupSelected == i);
-    const bool active = hot || selected;
 
-    D2D1_COLOR_F fill = down ? g->theme.ctrlPressed
-                             : (hot ? g->theme.ctrlHover
-                                    : (selected ? g->theme.cardFill : g->theme.cardFillSecondary));
-    D2D1_COLOR_F stroke = active ? g->theme.accent : g->theme.cardStroke;
-    fillRound(r, 8.0f, fill);
-    strokeRound(r, 8.0f, active ? 1.25f : 1.0f, stroke);
-    if (!active) {
+    const D2D1_COLOR_F fill =
+        down ? g->theme.ctrlPressed
+             : (hot ? g->theme.ctrlHover
+                    : (selected ? g->theme.ctrlFill : g->theme.cardFillSecondary));
+    fillRound(r, kRadiusCtrl, fill);
+    strokeRound(r, kRadiusCtrl, 1.0f, g->theme.ctrlStroke);
+    if (!down) {
       setBrush(g->theme.ctrlStrokeBottom);
-      g->dc->DrawLine(D2D1::Point2F(r.left + 6.0f, r.bottom - 0.5f),
-                      D2D1::Point2F(r.right - 6.0f, r.bottom - 0.5f), g->brush, 1.0f);
+      g->dc->DrawLine(D2D1::Point2F(r.left + 5.0f, r.bottom - 0.5f),
+                      D2D1::Point2F(r.right - 5.0f, r.bottom - 0.5f), g->brush, 1.0f);
     }
 
-    // Left Fluent accent indicator pill (matches ComboBox selected item motif).
-    if (active) {
-      fillRound(D2D1::RectF(r.left + 3.0f, r.top + 14.0f, r.left + 6.0f, r.bottom - 14.0f), 1.5f,
+    // Left Fluent accent indicator pill (matches paintComboPopup selected item motif).
+    if (selected) {
+      fillRound(D2D1::RectF(r.left + 3.0f, r.top + 12.0f, r.left + 6.0f, r.bottom - 12.0f), 1.5f,
                 g->theme.accent);
     }
 
-    // Left 36x36 rounded icon badge.
+    // Left 32x32 rounded icon tile.
     const float midY = (r.top + r.bottom) * 0.5f;
     const D2D1_RECT_F iconBox =
-        D2D1::RectF(r.left + 14.0f, midY - 18.0f, r.left + 50.0f, midY + 18.0f);
-    fillRound(iconBox, kRadiusCtrl, active ? g->theme.accentSubtle : g->theme.ctrlFill);
-    strokeRound(iconBox, kRadiusCtrl, 1.0f, active ? g->theme.accentSubtle : g->theme.ctrlStroke);
+        D2D1::RectF(r.left + 13.0f, midY - 16.0f, r.left + 45.0f, midY + 16.0f);
+    fillRound(iconBox, kRadiusCtrl, selected ? g->theme.accentSubtle : g->theme.ctrlFill);
+    strokeRound(iconBox, kRadiusCtrl, 1.0f,
+                selected ? g->theme.accentSubtle : g->theme.ctrlStroke);
     drawIcon(opt.icon, (iconBox.left + iconBox.right) * 0.5f,
-             (iconBox.top + iconBox.bottom) * 0.5f, 15.0f,
-             active ? g->theme.accent : g->theme.textPrimary);
+             (iconBox.top + iconBox.bottom) * 0.5f, 14.0f,
+             (selected || hot) ? g->theme.accent : g->theme.textSecondary);
 
     // Right keycap badge ("1", "2", "3").
     const float keyCapW = 24.0f;
-    const float keyX = r.right - 14.0f - keyCapW;
-    paintKeycapRow({opt.shortcutKey}, keyX, midY, r.right - 10.0f, active, false);
+    const float keyX = r.right - 12.0f - keyCapW;
+    paintKeycapRow({opt.shortcutKey}, keyX, midY, r.right - 8.0f, selected, false);
 
     // Two-line label & description.
-    const float textL = iconBox.right + 12.0f;
+    const float textL = iconBox.right + 11.0f;
     const float textR = keyX - 10.0f;
-    drawText(opt.title, g->fmtBodyStrong, D2D1::RectF(textL, r.top + 10.0f, textR, midY + 1.0f),
-             g->theme.textPrimary);
-    drawText(opt.subtitle, g->fmtCaption, D2D1::RectF(textL, midY + 1.0f, textR, r.bottom - 9.0f),
-             g->theme.textSecondary);
+    drawText(opt.title, selected ? g->fmtBodyStrong : g->fmtBody,
+             D2D1::RectF(textL, r.top + 7.0f, textR, midY + 1.0f), g->theme.textPrimary);
+    drawText(opt.subtitle, g->fmtCaption,
+             D2D1::RectF(textL, midY + 1.0f, textR, r.bottom - 7.0f), g->theme.textSecondary);
   }
 
-  // Footer keyboard hints + "查看结果" button.
-  drawText(L"↑↓ 切换 · Enter 确认 · Esc 关闭", g->fmtCaption,
-           D2D1::RectF(d.left + 20.0f, d.bottom - footerH, g->popupViewBtn.left - 12.0f,
-                       d.bottom),
+  // --- Bottom action strip directly on Mica (mirrors main window's sidebar action controls) ---
+  drawText(L"↑↓ 切换 · Esc 关闭", g->fmtCaption,
+           D2D1::RectF(d.left + 16.0f, g->popupViewBtn.top, g->popupViewBtn.left - 10.0f,
+                       g->popupViewBtn.bottom),
            g->theme.textTertiary);
-  paintModalButton(g->popupViewBtn, L"查看结果", false,
-                   g->popupHot == kExpHitViewResult,
-                   g->popupDown == kExpHitViewResult &&
-                       g->popupHot == kExpHitViewResult);
+  paintModalButton(g->popupViewBtn, L"查看结果", false, g->popupHot == kExpHitViewResult,
+                   g->popupDown == kExpHitViewResult && g->popupHot == kExpHitViewResult,
+                   IconKind::Eye);
+  paintModalButton(g->popupConfirmBtn, L"确认导出", true, g->popupHot == kExpHitConfirm,
+                   g->popupDown == kExpHitConfirm && g->popupHot == kExpHitConfirm,
+                   IconKind::Check);
 }
 
 void paintSettings() {
@@ -4520,6 +4578,7 @@ int hitCloseDialogButton(float x, float y) {
 int hitExportDialogElement(float x, float y) {
   if (!g->resultPopupOpen) return kExpHitNone;
   if (ptInRect(g->popupCloseBtn, x, y)) return kExpHitClose;
+  if (ptInRect(g->popupConfirmBtn, x, y)) return kExpHitConfirm;
   if (ptInRect(g->popupViewBtn, x, y)) return kExpHitViewResult;
   for (int i = 0; i < kExportOptionCount; ++i) {
     if (ptInRect(g->popupOptionRects[i], x, y)) return kExpHitOptionBase + i;
@@ -4591,9 +4650,7 @@ bool hitTableCell(float x, float y, int& outRow, int& outCol) {
 void applyBackdrop() {
   BOOL dark = g->dark ? TRUE : FALSE;
   DwmSetWindowAttribute(g->hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
-  if (g->popupHwnd) {
-    DwmSetWindowAttribute(g->popupHwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
-  }
+  applyPopupBackdrop();
 
   int corner = kCornerRound;
   DwmSetWindowAttribute(g->hwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
@@ -5099,34 +5156,40 @@ void minimizeToTray() {
 
 // ---------------------------------------------------------------------------
 // Standalone Result Popup Window
-// A separate top-level (DComp-composed) window that hosts only the export chooser card,
-// so it appears on its own instead of attached to the main window.
+// A separate top-level Fluent window (Mica/Acrylic + native rounded corners & shadow)
+// that hosts the quick export chooser without bringing the hidden main window along.
 // ---------------------------------------------------------------------------
-constexpr float kPopupMargin = 24.0f;   // transparent gap around the card for its shadow
-constexpr float kPopupCardW = 468.0f;
-constexpr float kPopupCardH = 350.0f;
+constexpr float kPopupW = 420.0f;
+constexpr float kPopupH = 372.0f;
 
 void layoutResultPopup() {
-  const float m = kPopupMargin;
   D2D1_RECT_F& er = g->popupRect;
-  er = D2D1::RectF(m, m, m + kPopupCardW, m + kPopupCardH);
-  g->popupCloseBtn =
-      D2D1::RectF(er.right - 40.0f, er.top + 14.0f, er.right - 12.0f, er.top + 42.0f);
-  const float headerH = 74.0f;
-  const float cardH = 60.0f;
-  const float cardGap = 8.0f;
-  const float cardL = er.left + 20.0f;
-  const float cardR = er.right - 20.0f;
+  er = D2D1::RectF(0.0f, 0.0f, kPopupW, kPopupH);
+  g->popupCloseBtn = D2D1::RectF(er.right - 46.0f, er.top, er.right, er.top + 38.0f);
+
+  const float padX = 14.0f;
+  g->popupInfoBarRect = D2D1::RectF(er.left + padX, er.top + 44.0f, er.right - padX, er.top + 80.0f);
+  g->popupCardRect = D2D1::RectF(er.left + padX, er.top + 90.0f, er.right - padX, er.top + 310.0f);
+
+  const float rowL = g->popupCardRect.left + 12.0f;
+  const float rowR = g->popupCardRect.right - 12.0f;
+  const float rowH = 50.0f;
+  const float rowGap = 7.0f;
+  const float rowStartY = g->popupCardRect.top + 45.0f;
   for (int i = 0; i < kExportOptionCount; ++i) {
-    float top = er.top + headerH + (float)i * (cardH + cardGap);
-    g->popupOptionRects[i] = D2D1::RectF(cardL, top, cardR, top + cardH);
+    float top = rowStartY + (float)i * (rowH + rowGap);
+    g->popupOptionRects[i] = D2D1::RectF(rowL, top, rowR, top + rowH);
   }
-  const float footerH = 62.0f;
-  const float bH = 34.0f, bW = 96.0f;
-  const float footerMidY = er.bottom - footerH * 0.5f;
+
+  const float bH = 34.0f;
+  const float bW = 96.0f;
+  const float bGap = 8.0f;
+  const float bTop = g->popupCardRect.bottom + 12.0f;
+  const float bRight = er.right - padX;
+  g->popupConfirmBtn = D2D1::RectF(bRight - bW, bTop, bRight, bTop + bH);
   g->popupViewBtn =
-      D2D1::RectF(er.right - 20.0f - bW, footerMidY - bH * 0.5f, er.right - 20.0f,
-                  footerMidY + bH * 0.5f);
+      D2D1::RectF(g->popupConfirmBtn.left - bGap - bW, bTop, g->popupConfirmBtn.left - bGap,
+                  bTop + bH);
 }
 
 D2D1_POINT_2F popupPxToDip(POINT pt) {
@@ -5256,8 +5319,8 @@ void showResultPopupWindow() {
   g->popupSurface.dpi = (float)GetDpiForWindow(g->popupHwnd);
   if (g->popupSurface.dpi <= 0.0f) g->popupSurface.dpi = g->dpi;
   float scale = g->popupSurface.dpi / 96.0f;
-  const int w = (int)std::lround((kPopupCardW + kPopupMargin * 2.0f) * scale);
-  const int h = (int)std::lround((kPopupCardH + kPopupMargin * 2.0f) * scale);
+  const int w = (int)std::lround(kPopupW * scale);
+  const int h = (int)std::lround(kPopupH * scale);
   layoutResultPopup();
 
   // Center on the monitor under the cursor (or over the main window when it is visible).
@@ -5279,7 +5342,9 @@ void showResultPopupWindow() {
   int x = work.left + ((work.right - work.left) - w) / 2;
   int y = work.top + ((work.bottom - work.top) - h) / 2;
 
-  SetWindowPos(g->popupHwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+  g->popupActive = true;
+  applyPopupBackdrop();
+  SetWindowPos(g->popupHwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
   SetForegroundWindow(g->popupHwnd);
   SetFocus(g->popupHwnd);
   InvalidateRect(g->popupHwnd, nullptr, FALSE);
@@ -5296,6 +5361,18 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_ERASEBKGND:
       return 1;
+    case WM_NCCALCSIZE:
+      // Client area covers the whole window so DWM draws no system caption over Mica.
+      return 0;
+    case WM_ACTIVATE:
+      g->popupActive = (LOWORD(wParam) != WA_INACTIVE);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    case WM_SETTINGCHANGE:
+      if (lParam && std::wstring(reinterpret_cast<const wchar_t*>(lParam)) == L"ImmersiveColorSet") {
+        applyTheme(true);
+      }
+      return 0;
     case WM_DPICHANGED: {
       g->popupSurface.dpi = (float)HIWORD(wParam);
       const RECT* r = reinterpret_cast<const RECT*>(lParam);
@@ -5345,8 +5422,6 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         SetCapture(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
-      } else if (!ptInRect(g->popupRect, dp.x, dp.y)) {
-        closeResultPopup();
       }
       return 0;
     }
@@ -5363,6 +5438,8 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (b == kExpHitViewResult) {
           closeResultPopup();
           showMainWindow();
+        } else if (b == kExpHitConfirm) {
+          executeExportDialogOption(g->popupSelected);
         } else if (b >= kExpHitOptionBase && b < kExpHitOptionBase + kExportOptionCount) {
           executeExportDialogOption(b - kExpHitOptionBase);
         }
@@ -5392,12 +5469,11 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
     case WM_NCHITTEST: {
-      // The card body drags the popup (it is a real top-level window now); interactive
-      // elements and the transparent margin stay client area.
+      // Any non-interactive region drags the popup; interactive buttons and option cards stay
+      // in client area.
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = popupPxToDip(pt);
-      if (!ptInRect(g->popupRect, dp.x, dp.y)) return HTCLIENT;
       if (hitExportDialogElement(dp.x, dp.y) != kExpHitNone) return HTCLIENT;
       return HTCAPTION;
     }
@@ -5421,6 +5497,24 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void applyPopupBackdrop() {
+  if (!g->popupHwnd) return;
+  BOOL dark = g->dark ? TRUE : FALSE;
+  DwmSetWindowAttribute(g->popupHwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+
+  int corner = kCornerRound;
+  DwmSetWindowAttribute(g->popupHwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
+
+  int backdrop = kBackdropMica;
+  HRESULT hr =
+      DwmSetWindowAttribute(g->popupHwnd, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+  if (FAILED(hr)) {
+    backdrop = kBackdropAcrylic;
+    hr = DwmSetWindowAttribute(g->popupHwnd, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+  }
+  g->popupMicaActive = SUCCEEDED(hr);
+}
+
 void createResultPopupWindow() {
   if (g->popupHwnd) return;
   static bool registered = false;
@@ -5435,27 +5529,20 @@ void createResultPopupWindow() {
     RegisterClassExW(&wc);
     registered = true;
   }
-  // Unowned top-level window: it must stay visible even while the main window is hidden in the
-  // tray, so it is not an owned window (which Windows hides together with its owner). It is a
-  // tool window so it does not add a second taskbar entry next to the main window.
+  // Unowned top-level Fluent window: stays visible even while the main window is hidden in the
+  // tray, avoids adding a second taskbar entry (WS_EX_TOOLWINDOW), and keeps WS_CAPTION so DWM
+  // provides native Windows 11 rounded corners, drop shadow, and Mica/Acrylic backdrop while
+  // WM_NCCALCSIZE removes the system title bar.
   g->popupHwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, kPopupClassName,
-                                 L"识别完成", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
-                                 GetModuleHandleW(nullptr), nullptr);
+                                 L"表格识别工具", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
+                                 10, 10, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!g->popupHwnd) return;
   g->popupSurface.hwnd = g->popupHwnd;
   g->popupSurface.dpi = (float)GetDpiForWindow(g->popupHwnd);
   if (g->popupSurface.dpi <= 0.0f) g->popupSurface.dpi = g->dpi;
-  BOOL dark = g->dark ? TRUE : FALSE;
-  DwmSetWindowAttribute(g->popupHwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
-  // The window is only a transparent canvas for the DComp card (its own rounded shape is drawn
-  // in Direct2D), so suppress DWM's default frame: no rounded-corner clip, no border, and no
-  // non-client rendering — otherwise a stray 1px outline traces the full window rectangle.
-  int corner = kCornerDoNotRound;
-  DwmSetWindowAttribute(g->popupHwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
-  DWORD borderColor = kDwmColorNone;
-  DwmSetWindowAttribute(g->popupHwnd, kDwmBorderColor, &borderColor, sizeof(borderColor));
-  int ncPolicy = kNcRenderingDisabled;
-  DwmSetWindowAttribute(g->popupHwnd, kDwmNonClientRenderingPolicy, &ncPolicy, sizeof(ncPolicy));
+  applyPopupBackdrop();
+  SetWindowPos(g->popupHwnd, nullptr, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void openCloseDialog() {
