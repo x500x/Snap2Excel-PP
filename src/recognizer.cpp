@@ -43,6 +43,9 @@ inline bool buildGeometryGrid(const std::vector<CellBox>& cells, const std::vect
                               int rows, int cols, std::vector<std::vector<std::string>>* grid,
                               std::vector<std::vector<CellSpan>>* spans);
 inline bool structureIsRectangular(const std::vector<std::string>& structure);
+inline std::vector<int> structureRowWidths(const std::vector<std::string>& structure);
+inline bool detectorMergedCells(const std::vector<CellBox>& detected,
+                                const std::vector<CellBox>& structure, int rows, int cols);
 
 // Measures column widths / row heights in pixels from the structure model's cell boxes.
 // Walks the token stream directly rather than pred_html: every `<td` token consumes
@@ -284,6 +287,31 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
       result.grid = std::move(geoGrid);
       result.spans = std::move(geoSpans);
     }
+  } else if (droppedRows.empty() && !structure.bbox.empty()) {
+    // The opposite failure: the cell detector merges two stacked cells into one tall
+    // box (seen on a 6x4 file list, where the detector's last-column box spanned rows 1
+    // and 2). Both rows' text then matches that one box and lands in a single cell.
+    // When the token stream is rectangular and every token is one 1x1 cell, the
+    // structure model's per-token boxes are a clean rows x cols grid to fall back on.
+    std::vector<int> rowWidth = structureRowWidths(structure.structure);
+    int rows = (int)rowWidth.size();
+    int cols = rowWidth.empty() ? 0 : rowWidth.front();
+    if (rows > 0 && cols > 0 && (int)structure.bbox.size() == rows * cols) {
+      std::vector<CellBox> structCells;
+      for (const auto& q : structure.bbox)
+        structCells.push_back({(double)std::min({q[0], q[2], q[4], q[6]}),
+                               (double)std::min({q[1], q[3], q[5], q[7]}),
+                               (double)std::max({q[0], q[2], q[4], q[6]}),
+                               (double)std::max({q[1], q[3], q[5], q[7]})});
+      if (detectorMergedCells(finalCells, structCells, rows, cols)) {
+        std::vector<std::vector<std::string>> geoGrid;
+        std::vector<std::vector<CellSpan>> geoSpans;
+        if (buildGeometryGrid(structCells, ocrBoxes, rows, cols, &geoGrid, &geoSpans)) {
+          result.grid = std::move(geoGrid);
+          result.spans = std::move(geoSpans);
+        }
+      }
+    }
   }
 
   // pred_html drops a <td> whose cell matched no OCR text, so in rare cases the grid is
@@ -424,10 +452,9 @@ inline bool buildGeometryGrid(const std::vector<CellBox>& cells, const std::vect
   return true;
 }
 
-// True when every row of the token stream occupies the same number of grid columns.
-// A rowspan that was missed makes its row one column short, which is exactly the
-// misalignment buildGeometryGrid repairs.
-inline bool structureIsRectangular(const std::vector<std::string>& structure) {
+// Number of grid columns each <tr> occupies. A rowspan that was missed makes its row
+// one column short, which is exactly the misalignment buildGeometryGrid repairs.
+inline std::vector<int> structureRowWidths(const std::vector<std::string>& structure) {
   std::vector<int> rowWidth;
   int col = 0, row = 0;
   std::vector<std::vector<bool>> occupied;
@@ -471,9 +498,39 @@ inline bool structureIsRectangular(const std::vector<std::string>& structure) {
     }
   }
   while (!rowWidth.empty() && rowWidth.back() == 0) rowWidth.pop_back();
+  return rowWidth;
+}
+
+// True when every row of the token stream occupies the same number of grid columns.
+inline bool structureIsRectangular(const std::vector<std::string>& structure) {
+  std::vector<int> rowWidth = structureRowWidths(structure);
   if (rowWidth.size() < 2) return true;
   return std::all_of(rowWidth.begin(), rowWidth.end(),
                      [&](int w) { return w == rowWidth.front(); });
+}
+
+// True when a detected box covers two or more cells of the rectangular token grid.
+// When every <td> is a plain 1x1 cell the detector should return one box per grid
+// cell; a box that substantially overlaps a second cell in either direction has
+// merged them (the file-list case: the last column's box spanned rows 1 and 2).
+// Overlap is measured against the smaller extent so a box that is larger than a cell
+// still counts as covering it, while a few pixels of jitter do not.
+inline bool detectorMergedCells(const std::vector<CellBox>& detected,
+                                const std::vector<CellBox>& structure, int rows, int cols) {
+  if ((int)structure.size() != rows * cols) return false;
+  for (const auto& d : detected) {
+    int covered = 0;
+    for (const auto& cell : structure) {
+      double xOverlap = std::min(d.x2, cell.x2) - std::max(d.x1, cell.x1);
+      double yOverlap = std::min(d.y2, cell.y2) - std::max(d.y1, cell.y1);
+      double xBase = std::min(d.x2 - d.x1, cell.x2 - cell.x1);
+      double yBase = std::min(d.y2 - d.y1, cell.y2 - cell.y1);
+      if (xBase <= 0 || yBase <= 0) continue;
+      if (xOverlap > xBase * 0.5 && yOverlap > yBase * 0.5) ++covered;
+    }
+    if (covered > 1) return true;
+  }
+  return false;
 }
 
 }  // namespace

@@ -230,8 +230,9 @@ Snap2Excel-PP/
 6. **首尾空行清理**：`SLANet_plus` 可能多预测 `<tr><td colspan="7"></td></tr>`，导出前按 `pipeline.json` 中的 tag 规则剔除。
 7. **合并单元格与几何**：`rowspan` / `colspan` 取自 `pred_html`；列宽 / 行高不取自 `pred_html`（匹配不到 OCR 文本的单元格会被整格丢弃，下标会错位），而是遍历结构模型 token 流，按每个 `<td` 与 `bbox` 的一一对应关系统计各边界坐标。
 8. **结构模型漏判 rowspan 时的修正**：`SLANet_plus` 偶尔把合并单元格输出成普通 `<td>`（如 `区域` / `门店` 实际跨 2 行、`华南区域` 实际跨 3 行却预测成 2 行），该行会因此少一列，导致其后所有单元格左移。检测到 token 各行宽度不一致时，改用单元格检测框重建网格：行列数仍取自 token（可靠），把检测到的边吸附到恰好这么多条网格线，再由每个框覆盖的行列范围得到 `rowspan` / `colspan`；文字按“OCR 框面积 70% 落在格内”归位，与 HTML 路径的匹配规则一致。
-9. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
-10. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
+9. **单元格检测框误合并时的修正**：与上一条相反，RT-DETR 偶尔把上下相邻的两格检测成一个跨两行的框（如 6×4 文件列表中最后一列，第 1、2 行的框被合并）。两行的文字都会匹配进这个框，于是挤进同一格。token 结构规整且每格都是普通 1×1 时，结构模型每个 `<td>` 的 bbox 正好一一对应网格；若某个检测框与两个以上网格格都有大半重叠，就判定为误合并，改用结构模型的 bbox 重建网格（复用同一套几何逻辑），否则保持原路径。
+10. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
+11. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
 
 </details>
 
