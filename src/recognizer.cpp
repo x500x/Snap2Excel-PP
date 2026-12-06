@@ -39,6 +39,11 @@ void checkCancel(const std::atomic<bool>* cancel) {
   if (cancel && cancel->load()) throw Cancelled();
 }
 
+inline bool buildGeometryGrid(const std::vector<CellBox>& cells, const std::vector<OcrBox>& ocr,
+                              int rows, int cols, std::vector<std::vector<std::string>>* grid,
+                              std::vector<std::vector<CellSpan>>* spans);
+inline bool structureIsRectangular(const std::vector<std::string>& structure);
+
 // Measures column widths / row heights in pixels from the structure model's cell boxes.
 // Walks the token stream directly rather than pred_html: every `<td` token consumes
 // exactly one bbox entry, whereas pred_html drops cells that matched no OCR text and
@@ -268,6 +273,19 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
     if (*it >= 0 && *it < (int)result.rowPx.size())
       result.rowPx.erase(result.rowPx.begin() + *it);
 
+  // SLANet sometimes under-predicts a rowspan, which makes one row narrower than the
+  // rest and shifts its cells left. The detected boxes do not have that defect, so
+  // rebuild the grid from them when the token structure does not add up.
+  if (!structureIsRectangular(structure.structure)) {
+    std::vector<std::vector<std::string>> geoGrid;
+    std::vector<std::vector<CellSpan>> geoSpans;
+    int rows = (int)result.rowPx.size(), cols = (int)result.colPx.size();
+    if (buildGeometryGrid(finalCells, ocrBoxes, rows, cols, &geoGrid, &geoSpans)) {
+      result.grid = std::move(geoGrid);
+      result.spans = std::move(geoSpans);
+    }
+  }
+
   // pred_html drops a <td> whose cell matched no OCR text, so in rare cases the grid is
   // narrower than the token stream. The measured widths would then be off by one column;
   // fall back to text-derived sizing rather than misalign the sheet.
@@ -279,6 +297,186 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   report(100, L"完成");
   return result;
 }
+
+// ---------------------------------------------------------------------------
+// Structure from cell geometry
+// ---------------------------------------------------------------------------
+// SLANet occasionally under-predicts rowspan/colspan (a merged cell is emitted as a
+// plain <td>), which shifts every following cell in that row to the left. The cell
+// detector's boxes do not have that problem: a merged cell is simply one big box.
+//
+// buildGeometryGrid rebuilds the grid from those boxes. The row/column counts still come
+// from the structure tokens (they are reliable), and the detected edges are snapped to
+// exactly that many lines so a noisy edge cannot add or drop a row.
+namespace {
+
+// Clusters nearby edge values, then merges/splits the closest gaps until exactly
+// `target` lines remain.
+inline std::vector<double> fitGridLines(std::vector<double> vals, int target) {
+  std::sort(vals.begin(), vals.end());
+  std::vector<double> lines;
+  for (double v : vals) {
+    if (lines.empty() || v - lines.back() > 5.0) lines.push_back(v);
+    else lines.back() = (lines.back() + v) * 0.5;
+  }
+  while ((int)lines.size() > target && lines.size() > 1) {
+    size_t i = 0;
+    for (size_t k = 1; k + 1 < lines.size(); ++k)
+      if (lines[k + 1] - lines[k] < lines[i + 1] - lines[i]) i = k;
+    lines[i] = (lines[i] + lines[i + 1]) * 0.5;
+    lines.erase(lines.begin() + i + 1);
+  }
+  while ((int)lines.size() < target) {
+    size_t i = 0;
+    for (size_t k = 1; k + 1 < lines.size(); ++k)
+      if (lines[k + 1] - lines[k] > lines[i + 1] - lines[i]) i = k;
+    lines.insert(lines.begin() + i + 1, (lines[i] + lines[i + 1]) * 0.5);
+  }
+  return lines;
+}
+
+inline int nearestLine(const std::vector<double>& lines, double v) {
+  int best = 0;
+  for (int i = 1; i < (int)lines.size(); ++i)
+    if (std::abs(lines[i] - v) < std::abs(lines[best] - v)) best = i;
+  return best;
+}
+
+// Fills `grid` / `spans` from the detected cell boxes. Returns false when the boxes do
+// not tile the grid cleanly enough to trust.
+inline bool buildGeometryGrid(const std::vector<CellBox>& cells, const std::vector<OcrBox>& ocr,
+                              int rows, int cols, std::vector<std::vector<std::string>>* grid,
+                              std::vector<std::vector<CellSpan>>* spans) {
+  if (rows <= 0 || cols <= 0 || cells.empty()) return false;
+  std::vector<double> xs, ys;
+  for (const auto& c : cells) {
+    xs.push_back(c.x1);
+    xs.push_back(c.x2);
+    ys.push_back(c.y1);
+    ys.push_back(c.y2);
+  }
+  std::vector<double> xl = fitGridLines(xs, cols + 1);
+  std::vector<double> yl = fitGridLines(ys, rows + 1);
+  if (xl.size() != (size_t)cols + 1 || yl.size() != (size_t)rows + 1) return false;
+
+  // Assign every box to the grid range it covers. The detector is score-ordered, so the
+  // first box to claim a cell wins and duplicates are ignored.
+  std::vector<std::vector<int>> owner(rows, std::vector<int>(cols, -1));
+  std::vector<std::vector<int>> ranges;
+  for (int i = 0; i < (int)cells.size(); ++i) {
+    int c1 = nearestLine(xl, cells[i].x1), c2 = nearestLine(xl, cells[i].x2);
+    int r1 = nearestLine(yl, cells[i].y1), r2 = nearestLine(yl, cells[i].y2);
+    if (c2 <= c1 || r2 <= r1 || c1 >= cols || r1 >= rows) continue;
+    ranges.push_back({r1, c1, r2, c2});
+    for (int r = r1; r < r2; ++r)
+      for (int c = c1; c < c2; ++c)
+        if (owner[r][c] < 0) owner[r][c] = (int)ranges.size() - 1;
+  }
+
+  int covered = 0;
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c) covered += owner[r][c] >= 0;
+  if (covered < rows * cols * 9 / 10) return false;  // leave holes to the caller
+
+  grid->assign(rows, std::vector<std::string>(cols));
+  spans->assign(rows, std::vector<CellSpan>(cols));
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      int id = owner[r][c];
+      if (id < 0) continue;
+      const auto& rg = ranges[id];
+      if (rg[0] != r || rg[1] != c) continue;  // covered by an anchor drawn elsewhere
+      CellSpan& s = (*spans)[r][c];
+      s.rowspan = rg[2] - rg[0];
+      s.colspan = rg[3] - rg[1];
+      for (int rr = r; rr < rg[2]; ++rr)
+        for (int cc = c; cc < rg[3]; ++cc) {
+          if (rr == r && cc == c) continue;
+          (*spans)[rr][cc].anchorRow = r;
+          (*spans)[rr][cc].anchorCol = c;
+        }
+      // Text: OCR boxes lying almost entirely inside this cell, in reading order. Using
+      // the same 0.7 coverage rule as the HTML path keeps stray detections on a grid
+      // intersection (a sliver straddling two cells) from being claimed by either.
+      double x1 = xl[rg[1]], x2 = xl[rg[3]], y1 = yl[rg[0]], y2 = yl[rg[2]];
+      CellBox cellRect{x1, y1, x2, y2};
+      std::vector<std::pair<double, double>> hits;  // (top, left) for reading order
+      std::vector<int> hitIdx;
+      for (int k = 0; k < (int)ocr.size(); ++k) {
+        if (computeInter(cellRect, {ocr[k].rect.x1, ocr[k].rect.y1, ocr[k].rect.x2,
+                                    ocr[k].rect.y2}) <= 0.7)
+          continue;
+        hits.push_back({ocr[k].rect.y1, ocr[k].rect.x1});
+        hitIdx.push_back(k);
+      }
+      std::vector<int> order(hits.size());
+      for (size_t k = 0; k < order.size(); ++k) order[k] = (int)k;
+      std::stable_sort(order.begin(), order.end(),
+                       [&](int a, int b) { return hits[a] < hits[b]; });
+      std::string text;
+      for (int k : order) {
+        if (!text.empty() && !ocr[hitIdx[k]].text.empty()) text += " ";
+        text += ocr[hitIdx[k]].text;
+      }
+      (*grid)[r][c] = text;
+    }
+  }
+  return true;
+}
+
+// True when every row of the token stream occupies the same number of grid columns.
+// A rowspan that was missed makes its row one column short, which is exactly the
+// misalignment buildGeometryGrid repairs.
+inline bool structureIsRectangular(const std::vector<std::string>& structure) {
+  std::vector<int> rowWidth;
+  int col = 0, row = 0;
+  std::vector<std::vector<bool>> occupied;
+  int rowspan = 1, colspan = 1;
+  bool inAttrs = false;
+  auto place = [&]() {
+    while ((int)occupied.size() <= row) occupied.emplace_back();
+    while ((int)occupied[row].size() <= col) occupied[row].push_back(false);
+    while (col < (int)occupied[row].size() && occupied[row][col]) ++col;
+    while ((int)occupied.size() <= row + rowspan) occupied.emplace_back();
+    for (int r = row; r < row + rowspan; ++r) {
+      while ((int)occupied[r].size() < col + colspan) occupied[r].push_back(false);
+      for (int c = col; c < col + colspan; ++c) occupied[r][c] = true;
+    }
+    col += colspan;
+    rowspan = colspan = 1;
+  };
+  for (const auto& t : structure) {
+    if (t == "<tr>") {
+      col = 0;
+      inAttrs = false;
+    } else if (t == "</tr>") {
+      if ((int)rowWidth.size() <= row) rowWidth.resize(row + 1, 0);
+      rowWidth[row] = std::max(rowWidth[row], col);
+      ++row;
+    } else if (t == "<td>" || t == "<td></td>") {
+      rowspan = colspan = 1;
+      place();
+    } else if (t == "<td") {
+      rowspan = colspan = 1;
+      inAttrs = true;
+    } else if (inAttrs) {
+      size_t cs = t.find("colspan=\"");
+      size_t rs = t.find("rowspan=\"");
+      if (cs != std::string::npos) colspan = std::atoi(t.c_str() + cs + 9);
+      if (rs != std::string::npos) rowspan = std::atoi(t.c_str() + rs + 9);
+      if (t == ">") {
+        inAttrs = false;
+        place();
+      }
+    }
+  }
+  while (!rowWidth.empty() && rowWidth.back() == 0) rowWidth.pop_back();
+  if (rowWidth.size() < 2) return true;
+  return std::all_of(rowWidth.begin(), rowWidth.end(),
+                     [&](int w) { return w == rowWidth.front(); });
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // HTML -> grid
