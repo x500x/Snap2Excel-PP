@@ -156,6 +156,42 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 - **数据隐私**：云端模式会将图片上传至百度 AI Studio，请勿用于敏感数据。
 - **测试范围**：云端结果不保证与本地 Golden Test 逐格一致，`run_golden.bat` 仅针对本地模型。
 
+## 常见失败与原因
+
+识别流程抛出的错误会原样显示在界面顶部信息条（`识别失败：<原因>`），CLI 则输出到 stderr 并以退出码 `1` 结束。下面按失败点说明具体原因与处理办法。
+
+### 无法读取图片
+
+读取与解码在 `src/recognizer.cpp` 的「读取图片」阶段完成，失败时抛出 `无法读取图片：<原因>`。原因分四类：
+
+| 提示 | 原因 | 处理 |
+| --- | --- | --- |
+| 文件不存在或路径无效 | 文件被移动/删除，或路径含非法字符 | 重新选择图片 |
+| 没有访问权限 | 文件被 ACL 限制，或位于无权限的目录 | 复制到可写目录后重试 |
+| 文件正被其他程序占用 | 其他程序以独占方式打开了文件（如正在下载、编辑中） | 关闭占用程序后重试 |
+| 文件过大（超过 1 GiB） | 单文件上限为 1 GiB | 压缩或拆分图片 |
+| 文件为空（0 字节） | 下载/导出中断，只留下了空文件 | 重新获取图片 |
+| 格式不受支持或文件已损坏 | 扩展名与实际内容不符，或文件被截断 | 用图片查看器确认能否打开，必要时另存为 PNG |
+
+**关于格式支持**：随包附带的 OpenCV 5.0.0 只编译了 **JPEG / PNG** 解码器，因此 WebP、TIFF 等格式会先尝试 OpenCV，失败后自动回退到 Windows Imaging Component（WIC）解码。WIC 覆盖 PNG / JPG / BMP / GIF / **WebP** / **TIFF** / HEIC 等系统已安装的编解码器，所以这些格式可以正常识别。WIC 回退同时会应用 EXIF 方向标签，与 OpenCV 的 `imdecode` 行为一致，竖拍照片不会出现旋转错误。若某种格式在 OpenCV 与 WIC 下都无法解码（例如损坏的 WebP），会得到「格式不受支持或文件已损坏」。
+
+### 其他失败点
+
+| 提示 | 原因 | 处理 |
+| --- | --- | --- |
+| 未找到模型文件：`<目录>` | `models\` 下缺少对应模型，或模型目录不完整（缺 `inference.json` / `.pdiparams` / `.yml`） | GUI 点击「开始识别」会自动下载；CLI 先运行 `python tools\fetch_models.py` |
+| 未知模型：`<id>` | 下拉框选择了一个不在 `resources/models.json` 清单中的模型 | 点击「恢复推荐方案」，或更新 `models.json` |
+| 模型下载失败（HTTP `xxx`） | 网络不可达、代理拦截，或 Release 附件缺失 | 检查网络与代理；稍后重试（下载支持断点续传） |
+| 模型 SHA-256 校验失败 / 模型大小校验失败 | 下载内容不完整或被中间人篡改 | 删除 `models\<id>_infer.tar` 后重试 |
+| 模型解包后缺少文件 | 解包中断，或压缩包损坏 | 删除对应模型目录后重试下载 |
+| 请先在「云端 Token」中填写访问令牌 | 选择云端 OCR 但未配置 Token | 见「云端识别」一节，或改用本地模型 |
+| 云端识别失败：`<errorMsg>` | AI Studio 返回任务失败（配额、图片过大、模型不匹配） | 按 `errorMsg` 处理；单文件上限 50 MB |
+| 云端任务超时，仍在排队 | `PP-OCRv6` 高峰排队超过 10 分钟 | 稍后重试，或切换 `PP-OCRv5` / 本地模型 |
+| 无法连接云端服务 / 云端请求发送失败 | 无网络、代理或防火墙拦截 | 检查网络；确认可访问 `paddleocr.aistudio-app.com` |
+| 导出失败 / cannot write xlsx | 目标路径不可写、文件被 Excel/WPS 占用 | 关闭已打开的同名文件，或换保存位置 |
+
+> 提示：CLI 现在会把异常打印到 stderr 并返回 `1`。旧版本中这类异常未被捕获，进程会以 `0xC0000409` 直接终止且没有任何输出，排查时容易误以为是程序崩溃。
+
 ## 从源码构建
 
 ### 依赖准备
@@ -207,6 +243,7 @@ Snap2Excel-PP/
 ├── src/
 │   ├── engine.h           # Paddle Inference RAII 封装（PIR / inference.json + inference.pdiparams）
 │   ├── yaml_lite.h        # 轻量 YAML 解析器（覆盖 inference.yml 所需子集）
+│   ├── image_decode.h     # 图片读取与解码（OpenCV 优先，WebP/TIFF 回退 WIC，含 EXIF 方向）
 │   ├── models.h           # DB 文本检测、CTC 文本识别、SLANet 表格结构模型及前后处理
 │   ├── pipeline.h         # 表格分类、RT-DETR 单元格检测、OCR 流水线、单元格匹配与 HTML 生成
 │   ├── recognizer.h/.cpp  # 可复用的端到端识别流水线（CLI 与 GUI 共用）
@@ -247,6 +284,7 @@ Snap2Excel-PP/
 11. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
 12. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
 13. **非 ASCII（中文）路径**：所有文件读写都经 `src/win_path.h` 的宽字符 Win32 API，不依赖进程代码页；OpenCV `imread` 改为读入字节后 `imdecode`；Paddle 用 `SetProgFile` / `SetParamsFile` 并传入 `CP_ACP` 编码的路径（两参数 `SetModel` 在 ANSI 编码的路径上会 fastfail，`SetModelBuffer` 在此预编译包中对 PIR 模型会段错误）；CLI 的 `argv` 按 `CP_ACP` 转成 UTF-8。程序仍内嵌 `<activeCodePage>UTF-8</activeCodePage>` manifest（Windows 10 1803+ 生效），此时 `CP_ACP` 即 UTF-8，上述转换退化为无操作。
+14. **WebP / TIFF 解码回退**：随包 OpenCV 5.0.0 只编译了 JPEG / PNG 解码器（`cvconfig.h` 中无 `HAVE_TIFF` / `HAVE_WEBP`），而 GUI 预览走 WIC，能显示 WebP / TIFF。若识别阶段只调用 `cv::imdecode`，用户会看到预览正常、识别却报「无法读取图片」。`src/image_decode.h` 在 `imdecode` 返回空时回退到 WIC（`IWICImagingFactory` + `GUID_WICPixelFormat24bppBGR`），并按 `System.Photo.Orientation` 应用 EXIF 方向，与 OpenCV 的默认行为一致。WIC 需要 COM，GUI 的工作线程未初始化 COM，因此解码时用 `CoInitializeEx(COINIT_MULTITHREADED)` 自行初始化（`RPC_E_CHANGED_MODE` 时不反初始化）。
 
 </details>
 

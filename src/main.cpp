@@ -79,18 +79,30 @@ int main(int argc, char** argv) {
   }
 
   auto t0 = std::chrono::steady_clock::now();
-  tr::Recognizer recognizer(dirs);
-  auto tInit = std::chrono::steady_clock::now();
+  // Without this the runtime_error thrown by the pipeline (unreadable image, missing
+  // model, …) escapes main and terminates the process with 0xC0000409, printing nothing.
+  int rc = 0;
+  tr::TableResult result;
+  try {
+    tr::Recognizer recognizer(dirs);
+    auto tInit = std::chrono::steady_clock::now();
 
-  tr::TableResult result = recognizer.run(args.image, nullptr, nullptr);
-  auto tEnd = std::chrono::steady_clock::now();
+    result = recognizer.run(args.image, nullptr, nullptr);
+    auto tEnd = std::chrono::steady_clock::now();
 
-  tr::SheetLayout layout = tr::SheetLayout::fromPixels(result.colPx, result.rowPx);
-  tr::writeXlsx(out, result.grid, "Sheet1", &result.spans, &layout);
+    tr::SheetLayout layout = tr::SheetLayout::fromPixels(result.colPx, result.rowPx);
+    tr::writeXlsx(out, result.grid, "Sheet1", &result.spans, &layout);
 
-  auto ms = [](auto a, auto b) { return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count(); };
-  std::printf("init %lld ms | total %lld ms\n", (long long)ms(t0, tInit), (long long)ms(t0, tEnd));
-  std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(), result.grid.size(),
-              result.grid.empty() ? 0 : result.grid[0].size());
-  return 0;
+    auto ms = [](auto a, auto b) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    std::printf("init %lld ms | total %lld ms\n", (long long)ms(t0, tInit),
+                (long long)ms(t0, tEnd));
+    std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(), result.grid.size(),
+                result.grid.empty() ? 0 : result.grid[0].size());
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    rc = 1;
+  }
+  return rc;
 }

@@ -41,11 +41,13 @@ target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/MT /O2>)
 # per source file rather than per target.
 set_source_files_properties(src/recognizer.cpp src/cloud_ocr.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")
 
+# windowscodecs/ole32 back the WIC fallback in src/image_decode.h, which decodes the
+# formats the bundled OpenCV has no codec for (WebP, TIFF, HEIC).
 target_link_libraries(table_rec_core PUBLIC
   paddle_inference common phi
   opencv_imgcodecs500 opencv_imgproc500 opencv_geometry500
   opencv_flann500 opencv_features500 opencv_core500
-  winhttp
+  winhttp windowscodecs ole32
   libjpeg-turbo libpng zlib libclapack)
 
 # Command-line tool. resources/app.rc gives the console exe the same icon as the GUI

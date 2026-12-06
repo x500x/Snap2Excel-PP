@@ -42,15 +42,35 @@ inline std::string narrowUtf8(const std::wstring& w) {
   return s;
 }
 
-// Reads the whole file into `out`. False when it cannot be opened or read.
-inline bool readFileBytes(const std::wstring& path, std::string& out) {
+// Reads the whole file into `out`. False when it cannot be opened or read; `why`, when
+// given, receives a short Chinese reason suitable for an error message (the caller's
+// boundary knows the path, so the reason is produced here rather than re-probed there).
+inline bool readFileBytes(const std::wstring& path, std::string& out,
+                          std::wstring* why = nullptr) {
+  auto fail = [&](const wchar_t* reason) {
+    if (why) *why = reason;
+    out.clear();
+    return false;
+  };
   HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) return false;
+  if (h == INVALID_HANDLE_VALUE) {
+    const DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+      return fail(L"文件不存在或路径无效");
+    if (e == ERROR_ACCESS_DENIED) return fail(L"没有访问权限");
+    if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
+      return fail(L"文件正被其他程序占用");
+    return fail(L"无法打开文件");
+  }
   LARGE_INTEGER size{};
-  if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > (long long)(1 << 30)) {
+  if (!GetFileSizeEx(h, &size)) {
     CloseHandle(h);
-    return false;
+    return fail(L"无法获取文件大小");
+  }
+  if (size.QuadPart < 0 || size.QuadPart > (long long)(1 << 30)) {
+    CloseHandle(h);
+    return fail(L"文件过大（超过 1 GiB）");
   }
   out.resize((size_t)size.QuadPart);
   size_t done = 0;
@@ -61,10 +81,7 @@ inline bool readFileBytes(const std::wstring& path, std::string& out) {
     done += read;
   }
   CloseHandle(h);
-  if (done != out.size()) {
-    out.clear();
-    return false;
-  }
+  if (done != out.size()) return fail(L"读取中断（磁盘或网络错误）");
   return true;
 }
 
@@ -86,8 +103,9 @@ inline bool writeFileBytes(const std::wstring& path, const void* data, size_t si
 }
 
 // UTF-8 path overloads: everything outside model_fetch.cpp keeps paths as std::string.
-inline bool readFileBytes(const std::string& utf8Path, std::string& out) {
-  return readFileBytes(widenUtf8(utf8Path), out);
+inline bool readFileBytes(const std::string& utf8Path, std::string& out,
+                          std::wstring* why = nullptr) {
+  return readFileBytes(widenUtf8(utf8Path), out, why);
 }
 inline bool writeFileBytes(const std::string& utf8Path, const void* data, size_t size) {
   return writeFileBytes(widenUtf8(utf8Path), data, size);

@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "cloud_ocr.h"
+#include "image_decode.h"
 #include "pipeline.h"
 #include "win_path.h"
 
@@ -163,15 +164,13 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   };
 
   report(2, L"读取图片");
-  // Decode from bytes read through the wide API: cv::imread takes a narrow path and would
-  // decode it with the process code page, failing on non-ASCII names such as "E:\表\图.png".
-  std::string bytes;
-  cv::Mat bgr;
-  if (readFileBytes(imagePath, bytes) && !bytes.empty()) {
-    const std::vector<uchar> encoded(bytes.begin(), bytes.end());
-    bgr = cv::imdecode(encoded, cv::IMREAD_COLOR);
-  }
-  if (bgr.empty()) throw std::runtime_error("无法读取图片");
+  // Read through the wide API (cv::imread takes a narrow path and would decode it with the
+  // process code page, failing on non-ASCII names such as "E:\表\图.png"), then decode with
+  // a WIC fallback for the formats this OpenCV build has no codec for.
+  std::wstring why;
+  cv::Mat bgr = decodeImageFile(imagePath, &why);
+  if (bgr.empty())
+    throw std::runtime_error("无法读取图片：" + narrowUtf8(why.empty() ? L"未知原因" : why));
   checkCancel(cancel);
 
   TableResult result;

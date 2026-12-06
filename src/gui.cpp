@@ -946,7 +946,8 @@ class FluentDropTarget final : public IDropTarget {
       } else if (ok && g->busy) {
         setInfoBar(InfoSeverity::Warning, L"正在识别中，请先取消或等待当前任务完成。");
       } else {
-        setInfoBar(InfoSeverity::Warning, L"不支持的文件格式，请拖入 PNG / JPG / BMP / WebP 图片。");
+        setInfoBar(InfoSeverity::Warning,
+                   L"不支持的文件格式，请拖入 PNG / JPG / BMP / WebP / TIFF 图片。");
       }
       InvalidateRect(g->hwnd, nullptr, FALSE);
     }
@@ -2336,16 +2337,34 @@ void ensureWic() {
   }
 }
 
-bool loadPreviewBitmap(const std::wstring& path) {
+bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   release(g->previewBmp);
   g->imgPixelW = g->imgPixelH = 0;
   createDeviceResources();
   ensureWic();
-  if (!g->wic || !g->dc) return false;
+  if (!g->wic || !g->dc) {
+    if (err) *err = L"图形设备初始化失败";
+    return false;
+  }
 
   IWICBitmapDecoder* decoder = nullptr;
-  if (FAILED(g->wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                               WICDecodeMetadataCacheOnDemand, &decoder))) {
+  HRESULT hr = g->wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                 WICDecodeMetadataCacheOnDemand, &decoder);
+  if (FAILED(hr)) {
+    // CreateDecoderFromFilename surfaces the underlying CreateFile error, so the reason
+    // for "cannot load" is available here rather than needing a second probe.
+    if (err) {
+      switch (hr & 0xFFFF) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND: *err = L"文件不存在或路径无效"; break;
+        case ERROR_ACCESS_DENIED: *err = L"没有访问权限"; break;
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION: *err = L"文件正被其他程序占用"; break;
+        default:
+          *err = hr == WINCODEC_ERR_COMPONENTNOTFOUND ? L"格式不受支持"
+                                                      : L"文件已损坏或格式不受支持";
+      }
+    }
     return false;
   }
   IWICBitmapFrameDecode* frame = nullptr;
@@ -2360,6 +2379,7 @@ bool loadPreviewBitmap(const std::wstring& path) {
       ok = SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &g->previewBmp));
     }
   }
+  if (!ok && err) *err = L"文件已损坏或格式不受支持";
   release(converter);
   release(frame);
   release(decoder);
@@ -2367,8 +2387,10 @@ bool loadPreviewBitmap(const std::wstring& path) {
 }
 
 void loadImageFromPath(const std::wstring& path) {
-  if (!loadPreviewBitmap(path)) {
-    setInfoBar(InfoSeverity::Error, L"无法加载图片文件：" + fileNameFromPath(path));
+  std::wstring err;
+  if (!loadPreviewBitmap(path, &err)) {
+    setInfoBar(InfoSeverity::Error, L"无法加载图片文件：" + fileNameFromPath(path) + L"（" +
+                                        (err.empty() ? L"未知原因" : err) + L"）");
     return;
   }
   g->imagePath = path;
@@ -2498,7 +2520,8 @@ void openImageDialog() {
     return;
   }
   COMDLG_FILTERSPEC filters[] = {
-      {L"图片文件 (*.png;*.jpg;*.bmp;*.webp)", L"*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff"},
+      {L"图片文件 (*.png;*.jpg;*.bmp;*.webp;*.tif)",
+       L"*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff"},
       {L"所有文件 (*.*)", L"*.*"},
   };
   dlg->SetTitle(L"选择要识别的表格图片");
@@ -2919,7 +2942,7 @@ void paintPreviewCard() {
     drawText(L"点击选择或拖入表格图片", g->fmtBodyCenter,
              D2D1::RectF(dz.left + 10.0f, cy - 2.0f, dz.right - 10.0f, cy + 20.0f),
              g->theme.textPrimary);
-    drawText(L"支持 PNG · JPG · BMP · WebP", g->fmtCaptionWrapCenter,
+    drawText(L"支持 PNG · JPG · BMP · WebP 等", g->fmtCaptionWrapCenter,
              D2D1::RectF(dz.left + 10.0f, cy + 22.0f, dz.right - 10.0f, cy + 40.0f),
              g->theme.textTertiary);
 
