@@ -168,9 +168,14 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
 constexpr DWORD kDwmSystemBackdropType = 38;
+constexpr DWORD kDwmBorderColor = 34;       // DWMWA_BORDER_COLOR
+constexpr DWORD kDwmNonClientRenderingPolicy = 2;  // DWMWA_NCRENDERING_POLICY
 constexpr int kCornerRound = 2;          // DWMWCP_ROUND
+constexpr int kCornerDoNotRound = 1;     // DWMWCP_DONOTROUND
 constexpr int kBackdropMica = 2;         // DWMSBT_MAINWINDOW
 constexpr int kBackdropAcrylic = 3;      // DWMSBT_TRANSIENTWINDOW
+constexpr DWORD kDwmColorNone = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+constexpr int kNcRenderingDisabled = 2;      // DWMNCRP_DISABLED
 
 // Control IDs
 constexpr int kCtrlOpenImage = 101;
@@ -4974,8 +4979,15 @@ void createResultPopupWindow() {
   if (g->popupSurface.dpi <= 0.0f) g->popupSurface.dpi = g->dpi;
   BOOL dark = g->dark ? TRUE : FALSE;
   DwmSetWindowAttribute(g->popupHwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
-  int corner = kCornerRound;
+  // The window is only a transparent canvas for the DComp card (its own rounded shape is drawn
+  // in Direct2D), so suppress DWM's default frame: no rounded-corner clip, no border, and no
+  // non-client rendering — otherwise a stray 1px outline traces the full window rectangle.
+  int corner = kCornerDoNotRound;
   DwmSetWindowAttribute(g->popupHwnd, kDwmWindowCornerPreference, &corner, sizeof(corner));
+  DWORD borderColor = kDwmColorNone;
+  DwmSetWindowAttribute(g->popupHwnd, kDwmBorderColor, &borderColor, sizeof(borderColor));
+  int ncPolicy = kNcRenderingDisabled;
+  DwmSetWindowAttribute(g->popupHwnd, kDwmNonClientRenderingPolicy, &ncPolicy, sizeof(ncPolicy));
 }
 
 void openCloseDialog() {
