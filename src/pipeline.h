@@ -4,6 +4,7 @@
 #include <opencv2/core.hpp>
 
 #include <array>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -244,6 +245,306 @@ inline double computeInter(const CellBox& a, const CellBox& b) {
   double bArea = (b.x2 - b.x1) * (b.y2 - b.y1);
   if (bArea == 0) return 0;
   return inter / bArea;
+}
+
+// ---------------------------------------------------------------------------
+// combine_rectangles (pipeline_v2.py) — merge rectangles into N by clustering
+// their centers with sklearn's KMeans(n_clusters=N, random_state=0, n_init="auto").
+//
+// sklearn seeds numpy's legacy RandomState(0) (MT19937) for k-means++ and then runs
+// Lloyd's algorithm. Both are reproduced here so the merge matches Python exactly.
+// ---------------------------------------------------------------------------
+class NpRandomState {  // numpy.random.RandomState seeded with an integer
+ public:
+  explicit NpRandomState(uint32_t seed) {
+    mt_[0] = seed;
+    for (uint32_t i = 1; i < 624; ++i)
+      mt_[i] = 1812433253u * (mt_[i - 1] ^ (mt_[i - 1] >> 30)) + i;
+    mti_ = 624;
+  }
+
+  // random_sample(): [0, 1) with 53 bits of randomness, as numpy does it.
+  double randomSample() {
+    uint32_t a = genrand() >> 5;
+    uint32_t b = genrand() >> 6;
+    return (a * 67108864.0 + b) / 9007199254740992.0;
+  }
+
+  // choice(n, p=uniform): p.cumsum(); cdf /= cdf[-1]; cdf.searchsorted(u, side='right').
+  int choiceUniform(int n) {
+    double u = randomSample();
+    double p = 1.0 / n;
+    std::vector<double> cdf(n);
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) cdf[i] = (s += p);
+    double total = cdf[n - 1];
+    for (int i = 0; i < n; ++i) {
+      if (cdf[i] / total > u) return i;
+    }
+    return n - 1;
+  }
+
+ private:
+  uint32_t genrand() {
+    if (mti_ >= 624) {
+      for (uint32_t kk = 0; kk < 624 - 397; ++kk) {
+        uint32_t y = (mt_[kk] & 0x80000000u) | (mt_[kk + 1] & 0x7FFFFFFFu);
+        mt_[kk] = mt_[kk + 397] ^ (y >> 1) ^ ((y & 1) ? 0x9908B0DFu : 0u);
+      }
+      for (uint32_t kk = 624 - 397; kk < 623; ++kk) {
+        uint32_t y = (mt_[kk] & 0x80000000u) | (mt_[kk + 1] & 0x7FFFFFFFu);
+        mt_[kk] = mt_[kk + (397 - 624)] ^ (y >> 1) ^ ((y & 1) ? 0x9908B0DFu : 0u);
+      }
+      uint32_t y = (mt_[623] & 0x80000000u) | (mt_[0] & 0x7FFFFFFFu);
+      mt_[623] = mt_[396] ^ (y >> 1) ^ ((y & 1) ? 0x9908B0DFu : 0u);
+      mti_ = 0;
+    }
+    uint32_t y = mt_[mti_++];
+    y ^= y >> 11;
+    y ^= (y << 7) & 0x9D2C5680u;
+    y ^= (y << 15) & 0xEFC60000u;
+    y ^= y >> 18;
+    return y;
+  }
+
+  uint32_t mt_[624];
+  uint32_t mti_;
+};
+
+struct Pt2 {
+  double x, y;
+};
+
+// Squared euclidean distance as sklearn's euclidean_distances(squared=True):
+// ||a||^2 - 2 a·b + ||b||^2, clamped at 0.
+inline double distSq(const Pt2& a, double aNorm, const Pt2& b, double bNorm) {
+  double d = aNorm - 2.0 * (a.x * b.x + a.y * b.y) + bNorm;
+  return d < 0 ? 0.0 : d;
+}
+
+// sklearn _kmeans_plusplus (greedy variant), X already mean-centered.
+inline std::vector<Pt2> kmeansPlusPlus(const std::vector<Pt2>& X, int k, NpRandomState* rng) {
+  int n = (int)X.size();
+  std::vector<double> xn(n);
+  for (int i = 0; i < n; ++i) xn[i] = X[i].x * X[i].x + X[i].y * X[i].y;
+
+  int nLocalTrials = 2 + (int)std::log((double)k);
+  std::vector<Pt2> centers(k);
+  int first = rng->choiceUniform(n);
+  centers[0] = X[first];
+  std::vector<double> closest(n);
+  for (int j = 0; j < n; ++j) closest[j] = distSq(X[first], xn[first], X[j], xn[j]);
+  double pot = 0;
+  for (int j = 0; j < n; ++j) pot += closest[j];
+
+  for (int c = 1; c < k; ++c) {
+    std::vector<double> randVals(nLocalTrials);
+    for (int t = 0; t < nLocalTrials; ++t) randVals[t] = rng->randomSample() * pot;
+    std::vector<double> cum(n);
+    double s = 0;
+    for (int j = 0; j < n; ++j) cum[j] = s += closest[j];
+    std::vector<int> cand(nLocalTrials);
+    for (int t = 0; t < nLocalTrials; ++t) {
+      // np.searchsorted(cumsum, rand) (side='left'), then np.clip(..., None, size-1).
+      int idx = n - 1;
+      for (int j = 0; j < n; ++j)
+        if (cum[j] >= randVals[t]) { idx = j; break; }
+      cand[t] = idx;
+    }
+    std::vector<std::vector<double>> d2c(nLocalTrials, std::vector<double>(n));
+    for (int t = 0; t < nLocalTrials; ++t)
+      for (int j = 0; j < n; ++j)
+        d2c[t][j] = distSq(X[cand[t]], xn[cand[t]], X[j], xn[j]);
+    int bestT = 0;
+    double bestPot = 0;
+    for (int t = 0; t < nLocalTrials; ++t) {
+      double p = 0;
+      for (int j = 0; j < n; ++j) p += (d2c[t][j] = std::min(closest[j], d2c[t][j]));
+      if (t == 0 || p < bestPot) { bestPot = p; bestT = t; }
+    }
+    pot = bestPot;
+    closest = d2c[bestT];
+    centers[c] = X[cand[bestT]];
+  }
+  return centers;
+}
+
+// sklearn _kmeans_single_lloyd for 2-D points (no sample weights).
+inline std::vector<int> kmeansLloyd(const std::vector<Pt2>& X,
+                                    std::vector<Pt2> centers, double tol) {
+  int n = (int)X.size(), k = (int)centers.size();
+  std::vector<double> xn(n);
+  for (int i = 0; i < n; ++i) xn[i] = X[i].x * X[i].x + X[i].y * X[i].y;
+  std::vector<int> labels(n, -1), labelsOld(n, -1);
+
+  // sklearn's chunk update compares ||C||² - 2 X·Cᵀ (the ||X||² term is constant per
+  // row and is never added), so it is left out here to keep ties identical.
+  auto eStep = [&](const std::vector<Pt2>& c) {
+    std::vector<double> cn(k);
+    for (int j = 0; j < k; ++j) cn[j] = c[j].x * c[j].x + c[j].y * c[j].y;
+    for (int i = 0; i < n; ++i) {
+      int best = 0;
+      double md = cn[0] - 2.0 * (X[i].x * c[0].x + X[i].y * c[0].y);
+      for (int j = 1; j < k; ++j) {
+        double d = cn[j] - 2.0 * (X[i].x * c[j].x + X[i].y * c[j].y);
+        if (d < md) { md = d; best = j; }
+      }
+      labels[i] = best;
+    }
+  };
+
+  bool strict = false;
+  for (int it = 0; it < 300; ++it) {
+    eStep(centers);
+    std::vector<Pt2> newc(k, {0.0, 0.0});
+    std::vector<double> w(k, 0.0);
+    for (int i = 0; i < n; ++i) {
+      w[labels[i]] += 1.0;
+      newc[labels[i]].x += X[i].x;
+      newc[labels[i]].y += X[i].y;
+    }
+    // _relocate_empty_clusters_dense
+    std::vector<int> empty;
+    for (int j = 0; j < k; ++j)
+      if (w[j] == 0) empty.push_back(j);
+    if (!empty.empty()) {
+      std::vector<double> dists(n);
+      for (int i = 0; i < n; ++i) {
+        const Pt2& c = centers[labels[i]];
+        dists[i] = (X[i].x - c.x) * (X[i].x - c.x) + (X[i].y - c.y) * (X[i].y - c.y);
+      }
+      if (*std::max_element(dists.begin(), dists.end()) != 0) {
+        std::vector<int> order(n);
+        for (int i = 0; i < n; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return dists[a] > dists[b]; });
+        for (size_t idx = 0; idx < empty.size(); ++idx) {
+          int farIdx = order[idx];
+          int oldId = labels[farIdx];
+          newc[oldId].x -= X[farIdx].x;
+          newc[oldId].y -= X[farIdx].y;
+          newc[empty[idx]] = X[farIdx];
+          w[empty[idx]] = 1.0;
+          w[oldId] -= 1.0;
+        }
+      }
+    }
+    // _average_centers
+    int argmaxW = 0;
+    for (int j = 1; j < k; ++j)
+      if (w[j] > w[argmaxW]) argmaxW = j;
+    for (int j = 0; j < k; ++j) {
+      if (w[j] > 0) {
+        double a = 1.0 / w[j];
+        newc[j].x *= a;
+        newc[j].y *= a;
+      } else {
+        newc[j] = newc[argmaxW];
+      }
+    }
+    double shift = 0;
+    for (int j = 0; j < k; ++j) {
+      double dx = newc[j].x - centers[j].x, dy = newc[j].y - centers[j].y;
+      shift += dx * dx + dy * dy;
+    }
+    centers = newc;
+    if (labels == labelsOld) { strict = true; break; }
+    if (shift <= tol) break;
+    labelsOld = labels;
+  }
+  if (!strict) eStep(centers);  // make labels match the final centers
+  return labels;
+}
+
+// combine_rectangles(rectangles, N) from pipeline_v2.py.
+inline std::vector<CellBox> combineRectangles(const std::vector<CellBox>& rects, int N) {
+  if (N <= 0) return {};  // sklearn would raise; an empty table beats a crash
+  if (N >= (int)rects.size()) return rects;
+  int n = (int)rects.size();
+  std::vector<Pt2> raw(n), X(n);
+  for (int i = 0; i < n; ++i) {
+    raw[i] = {(rects[i].x1 + rects[i].x2) / 2.0, (rects[i].y1 + rects[i].y2) / 2.0};
+  }
+  // KMeans.fit: tol is measured on the raw data, then the mean is subtracted
+  // before initialization and iterations (for numerical accuracy).
+  double meanX = 0, meanY = 0;
+  for (int i = 0; i < n; ++i) { meanX += raw[i].x; meanY += raw[i].y; }
+  meanX /= n;
+  meanY /= n;
+  double varX = 0, varY = 0;
+  for (int i = 0; i < n; ++i) {
+    varX += (raw[i].x - meanX) * (raw[i].x - meanX);
+    varY += (raw[i].y - meanY) * (raw[i].y - meanY);
+  }
+  double tol = (varX / n + varY / n) / 2.0 * 1e-4;
+  for (int i = 0; i < n; ++i) X[i] = {raw[i].x - meanX, raw[i].y - meanY};
+
+  NpRandomState rng(0);
+  std::vector<int> labels = kmeansLloyd(X, kmeansPlusPlus(X, N, &rng), tol);
+
+  std::vector<CellBox> out;
+  for (int c = 0; c < N; ++c) {
+    double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    bool any = false;
+    for (int i = 0; i < n; ++i) {
+      if (labels[i] != c) continue;
+      if (!any) {
+        x1 = rects[i].x1; y1 = rects[i].y1; x2 = rects[i].x2; y2 = rects[i].y2;
+        any = true;
+      } else {
+        x1 = std::min(x1, rects[i].x1);
+        y1 = std::min(y1, rects[i].y1);
+        x2 = std::max(x2, rects[i].x2);
+        y2 = std::max(y2, rects[i].y2);
+      }
+    }
+    if (any) out.push_back({x1, y1, x2, y2});
+  }
+  return out;
+}
+
+// cells_det_results_reprocessing (pipeline_v2.py): reconcile the detected cell count
+// with the number of boxes predicted by the table-structure model.
+inline std::vector<CellBox> cellsDetResultsReprocessing(std::vector<CellBox> cellsDet,
+                                                        const std::vector<CellBox>& ocrDet,
+                                                        int htmlBoxes) {
+  if ((int)cellsDet.size() == htmlBoxes) return cellsDet;
+  bool moreCellsFlag = false;
+  if ((int)cellsDet.size() > htmlBoxes) {
+    moreCellsFlag = true;
+    // RT-DETR output is score-ordered, so truncation keeps the top scores
+    // (Python sorts by score explicitly).
+    cellsDet.resize(htmlBoxes);
+  }
+
+  const double iouThreshold = 0.6;
+  std::vector<CellBox> ocrMiss;
+  for (const auto& ocrRect : ocrDet) {
+    bool hasLarge = false;
+    double sumIou = 0;
+    for (const auto& cellRect : cellsDet) {
+      double iou = computeInter(cellRect, ocrRect);  // divided by the OCR box area
+      if (iou > 0) sumIou += iou;
+      if (iou >= iouThreshold || sumIou >= iouThreshold) { hasLarge = true; break; }
+    }
+    if (!hasLarge) ocrMiss.push_back(ocrRect);
+  }
+
+  std::vector<CellBox> finalResults;
+  if (ocrMiss.empty()) {
+    finalResults = cellsDet;
+  } else if (moreCellsFlag) {
+    std::vector<CellBox> all = cellsDet;
+    all.insert(all.end(), ocrMiss.begin(), ocrMiss.end());
+    finalResults = combineRectangles(all, htmlBoxes);
+  } else {
+    std::vector<CellBox> supp = combineRectangles(ocrMiss, htmlBoxes - (int)cellsDet.size());
+    finalResults = cellsDet;
+    finalResults.insert(finalResults.end(), supp.begin(), supp.end());
+  }
+  if ((double)finalResults.size() <= 0.6 * htmlBoxes)
+    finalResults = combineRectangles(ocrDet, htmlBoxes);
+  return finalResults;
 }
 
 // sort_table_cells_boxes: group into rows (tolerance 10 on y1), sort each row by x1.

@@ -112,47 +112,20 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   }
 
   // get_region_ocr_det_boxes: OCR boxes fully inside the table box, relative to it.
-  std::vector<CellBox> tableBox = {{0.0, 0.0, (double)bgr.cols - 1, (double)bgr.rows - 1}};
   std::vector<CellBox> ocrRel;
   {
-    double xminT = tableBox[0].x1, yminT = tableBox[0].y1, xmaxT = tableBox[0].x2, ymaxT = tableBox[0].y2;
+    double xminT = 0.0, yminT = 0.0;
+    double xmaxT = (double)bgr.cols - 1, ymaxT = (double)bgr.rows - 1;
     for (const auto& ob : ocrBoxes) {
       if (ob.rect.x1 >= xminT && ob.rect.y1 >= yminT && ob.rect.x2 <= xmaxT && ob.rect.y2 <= ymaxT)
         ocrRel.push_back({ob.rect.x1 - xminT, ob.rect.y1 - yminT, ob.rect.x2 - xminT, ob.rect.y2 - yminT});
     }
   }
 
-  // cells_det_results_reprocessing
-  std::vector<CellBox> finalCells;
-  {
-    int htmlBoxes = (int)structure.bbox.size();
-    std::vector<CellBox> cellBoxes;
-    for (const auto& c : cells) cellBoxes.push_back({c.x1, c.y1, c.x2, c.y2});
-
-    if ((int)cellBoxes.size() == htmlBoxes) {
-      finalCells = cellBoxes;
-    } else {
-      if ((int)cellBoxes.size() > htmlBoxes) cellBoxes.resize(htmlBoxes);
-      std::vector<CellBox> ocrMiss;
-      for (const auto& ocrRect : ocrRel) {
-        bool hasLarge = false;
-        double sumIou = 0;
-        for (const auto& cellRect : cellBoxes) {
-          // compute_iou(ocr_rect, cell_rect) divides by the *OCR* box area.
-          double iou = computeInter(cellRect, ocrRect);
-          if (iou > 0) sumIou += iou;
-          if (iou >= 0.6 || sumIou >= 0.6) { hasLarge = true; break; }
-        }
-        if (!hasLarge) ocrMiss.push_back(ocrRect);
-      }
-      if (ocrMiss.empty()) {
-        finalCells = cellBoxes;
-      } else {
-        throw std::runtime_error(
-            "该图片的单元格检测需要 KMeans 合并逻辑，当前版本不支持");
-      }
-    }
-  }
+  std::vector<CellBox> cellBoxes;
+  for (const auto& c : cells) cellBoxes.push_back({c.x1, c.y1, c.x2, c.y2});
+  std::vector<CellBox> finalCells =
+      cellsDetResultsReprocessing(cellBoxes, ocrRel, (int)structure.bbox.size());
   checkCancel(cancel);
 
   report(90, L"生成表格");
