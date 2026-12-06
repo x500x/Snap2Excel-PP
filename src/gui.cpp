@@ -202,8 +202,13 @@ constexpr int kCtrlPinToggle = 117;
 constexpr int kCtrlAbout = 122;
 constexpr int kCtrlSettings = 123;
 constexpr int kCtrlCheckUpdate = 124;
+constexpr int kCtrlZoom100 = 125;
 
 // Unified Fluent UI design tokens
+constexpr float kGridGutterW = 42.0f;
+constexpr float kGridColHeaderH = 26.0f;
+constexpr float kGridDefaultRowH = 30.0f;
+constexpr float kGridSbSize = 10.0f;
 constexpr float kRadiusCard = 10.0f;
 constexpr float kRadiusCtrl = 6.0f;
 constexpr float kRadiusInfoBar = 8.0f;
@@ -704,6 +709,8 @@ struct AppState {
   IDWriteTextFormat* fmtBody = nullptr;
   IDWriteTextFormat* fmtBodyStrong = nullptr;
   IDWriteTextFormat* fmtBodyCenter = nullptr;
+  IDWriteTextFormat* fmtCellWrap = nullptr;
+  IDWriteTextFormat* fmtCellWrapCenter = nullptr;
   IDWriteTextFormat* fmtCaption = nullptr;
   IDWriteTextFormat* fmtCaptionWrapCenter = nullptr;
   IDWriteTextFormat* fmtMicro = nullptr;
@@ -792,12 +799,16 @@ struct AppState {
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<tr::CellSpan>> spans;  // merged ranges; empty when none
   tr::SheetLayout sheetLayout;                   // column/row sizes matching the image
+  std::vector<float> rawColPx;                   // exact column widths from structure model
+  std::vector<float> rawRowPx;                   // exact row heights from structure model
   std::vector<float> colWidths;
+  std::vector<float> rowHeights;
   float scrollY = 0.0f;
   float scrollX = 0.0f;
   float maxScrollY = 0.0f;
   float maxScrollX = 0.0f;
   int hoverRow = -1;
+  int hoverCol = -1;
   int selRow = -1, selCol = -1;
   D2D1_RECT_F vThumbRect{}, hThumbRect{};
   bool vThumbHot = false, vThumbDown = false;
@@ -850,6 +861,8 @@ struct AppState {
     release(fmtBody);
     release(fmtBodyStrong);
     release(fmtBodyCenter);
+    release(fmtCellWrap);
+    release(fmtCellWrapCenter);
     release(fmtCaption);
     release(fmtCaptionWrapCenter);
     release(fmtMicro);
@@ -1077,6 +1090,10 @@ void createTextFormats() {
           DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtBodyStrong);
   makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
           DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtBodyCenter);
+  makeFmt(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_WORD_WRAPPING_WRAP, &g->fmtCellWrap);
+  makeFmt(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+          DWRITE_WORD_WRAPPING_WRAP, &g->fmtCellWrapCenter);
   makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
           DWRITE_WORD_WRAPPING_NO_WRAP, &g->fmtCaption);
   makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1186,6 +1203,28 @@ float textWidth(const std::wstring& text, IDWriteTextFormat* fmt) {
   layout->GetMetrics(&metrics);
   layout->Release();
   return metrics.widthIncludingTrailingWhitespace;
+}
+
+float measureWrappedTextHeight(const std::wstring& text, IDWriteTextFormat* fmt, float maxW) {
+  if (!g->dwrite || !fmt || text.empty() || maxW <= 1.0f) return 0.0f;
+  IDWriteTextLayout* layout = nullptr;
+  if (FAILED(g->dwrite->CreateTextLayout(text.c_str(), (UINT32)text.size(), fmt, maxW, 2000.0f,
+                                         &layout)))
+    return 0.0f;
+  DWRITE_TEXT_METRICS metrics{};
+  layout->GetMetrics(&metrics);
+  layout->Release();
+  return metrics.height;
+}
+
+std::wstring excelColNameW(int col0) {
+  std::wstring s;
+  int n = col0;
+  while (n >= 0) {
+    s.insert(s.begin(), static_cast<wchar_t>(L'A' + (n % 26)));
+    n = n / 26 - 1;
+  }
+  return s;
 }
 
 void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F& color,
@@ -1633,9 +1672,11 @@ void initControls() {
   addBtn(kCtrlSendToWps, L"写入 WPS", BtnVariant::Standard, IconKind::Export);
   addBtn(kCtrlZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlZoom100, L"1:1", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoomIn, L"", BtnVariant::Subtle, IconKind::ZoomIn);
   setTip(kCtrlZoomOut, L"缩小预览");
   setTip(kCtrlZoomFit, L"适应窗口大小");
+  setTip(kCtrlZoom100, L"原始尺寸 (100%)");
   setTip(kCtrlZoomIn, L"放大预览");
 }
 
@@ -1666,6 +1707,7 @@ void syncControlStates() {
   setState(kCtrlSendToWps, !g->busy && hasGrid);
   setState(kCtrlZoomOut, hasImg, hasImg);
   setState(kCtrlZoomFit, hasImg, hasImg);
+  setState(kCtrlZoom100, hasImg, hasImg);
   setState(kCtrlZoomIn, hasImg, hasImg);
   setState(kCtrlInfoClose, true, g->infoBar.visible());
   setState(kCtrlInfoCopy, true,
@@ -1856,9 +1898,13 @@ void layoutUI() {
     c->rect = D2D1::RectF(zx - 28.0f, zy1, zx, zy2);
     zx -= 32.0f;
   }
+  if (Ctrl* c = findCtrl(kCtrlZoom100)) {
+    c->rect = D2D1::RectF(zx - 36.0f, zy1, zx, zy2);
+    zx -= 40.0f;
+  }
   if (Ctrl* c = findCtrl(kCtrlZoomFit)) {
-    c->rect = D2D1::RectF(zx - 52.0f, zy1, zx, zy2);
-    zx -= 56.0f;
+    c->rect = D2D1::RectF(zx - 44.0f, zy1, zx, zy2);
+    zx -= 48.0f;
   }
   if (Ctrl* c = findCtrl(kCtrlZoomOut)) {
     c->rect = D2D1::RectF(zx - 28.0f, zy1, zx, zy2);
@@ -2026,26 +2072,85 @@ void tickAnimations() {
 // ---------------------------------------------------------------------------
 // DataGrid Metrics & Clipboard
 // ---------------------------------------------------------------------------
+tr::CellSpan gridSpanAt(int r, int c) {
+  if (r < 0 || r >= (int)g->spans.size() || c < 0 || c >= (int)g->spans[r].size())
+    return tr::CellSpan{};
+  return g->spans[r][c];
+}
+
 void recomputeColumnWidths() {
   g->colWidths.clear();
+  g->rowHeights.clear();
   if (g->grid.empty()) return;
+
   size_t maxCols = 0;
   for (const auto& row : g->grid) maxCols = std::max(maxCols, row.size());
-  g->colWidths.assign(maxCols, 110.0f);
+  if (maxCols == 0) return;
 
-  for (size_t r = 0; r < g->grid.size(); ++r) {
-    for (size_t c = 0; c < g->grid[r].size(); ++c) {
-      std::wstring w = utf8ToWide(g->grid[r][c]);
-      float est = 26.0f + (float)w.size() * 11.0f;
-      g->colWidths[c] = std::max(g->colWidths[c], std::clamp(est, 84.0f, 320.0f));
+  // 1) Column widths: prefer exact pixel geometry from the structure model so proportions
+  //    match the source image faithfully; fall back to SheetLayout or measured text widths.
+  if (g->rawColPx.size() == maxCols) {
+    g->colWidths.resize(maxCols);
+    for (size_t c = 0; c < maxCols; ++c) {
+      g->colWidths[c] = std::clamp(g->rawColPx[c], 36.0f, 640.0f);
+    }
+  } else if (g->sheetLayout.colWidth.size() >= maxCols) {
+    g->colWidths.resize(maxCols);
+    for (size_t c = 0; c < maxCols; ++c) {
+      g->colWidths[c] = std::clamp((float)g->sheetLayout.colWidth[c] * 7.0f, 42.0f, 560.0f);
+    }
+  } else {
+    g->colWidths.assign(maxCols, 72.0f);
+    for (size_t r = 0; r < g->grid.size(); ++r) {
+      for (size_t c = 0; c < g->grid[r].size(); ++c) {
+        tr::CellSpan sp = gridSpanAt((int)r, (int)c);
+        if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
+        std::wstring w = utf8ToWide(g->grid[r][c]);
+        float tw = textWidth(w, g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
+        float est = (tw > 0.0f ? tw : (float)w.size() * 11.0f) + 20.0f;
+        g->colWidths[c] = std::max(g->colWidths[c], std::clamp(est, 64.0f, 320.0f));
+      }
     }
   }
 
-  // When the structure model gave us cell geometry, keep the image's proportions so the
-  // preview and the exported sheet line up with the screenshot.
-  if (g->sheetLayout.colWidth.empty()) return;
-  for (size_t c = 0; c < g->colWidths.size() && c < g->sheetLayout.colWidth.size(); ++c)
-    g->colWidths[c] = (float)g->sheetLayout.colWidth[c] * 7.0f;
+  // 2) Row heights: preserve exact pixel row proportions from the image, then gently expand
+  //    any row whose wrapped text would otherwise clip.
+  const size_t totalRows = g->grid.size();
+  g->rowHeights.assign(totalRows, kGridDefaultRowH);
+  if (g->rawRowPx.size() == totalRows) {
+    for (size_t r = 0; r < totalRows; ++r) {
+      g->rowHeights[r] = std::clamp(g->rawRowPx[r], 24.0f, 360.0f);
+    }
+  } else if (g->sheetLayout.rowHeight.size() >= totalRows) {
+    for (size_t r = 0; r < totalRows; ++r) {
+      g->rowHeights[r] = std::clamp((float)g->sheetLayout.rowHeight[r] * 1.333f, 24.0f, 360.0f);
+    }
+  }
+
+  if (g->dwrite && g->fmtCellWrap) {
+    for (size_t r = 0; r < totalRows; ++r) {
+      for (size_t c = 0; c < g->grid[r].size() && c < maxCols; ++c) {
+        if (g->grid[r][c].empty()) continue;
+        tr::CellSpan sp = gridSpanAt((int)r, (int)c);
+        if (sp.anchorRow >= 0) continue;
+        int cEnd = std::min<int>((int)c + std::max(1, sp.colspan), (int)maxCols);
+        int rEnd = std::min<int>((int)r + std::max(1, sp.rowspan), (int)totalRows);
+        float cellW = 0.0f;
+        for (int cc = (int)c; cc < cEnd; ++cc) cellW += g->colWidths[cc];
+        float availW = std::max(20.0f, cellW - 14.0f);
+        IDWriteTextFormat* fmt =
+            (sp.colspan > 1 || sp.rowspan > 1) ? g->fmtCellWrapCenter : g->fmtCellWrap;
+        float textH = measureWrappedTextHeight(utf8ToWide(g->grid[r][c]), fmt, availW);
+        float needH = std::min(260.0f, textH + 10.0f);
+        float spanH = 0.0f;
+        for (int rr = (int)r; rr < rEnd; ++rr) spanH += g->rowHeights[rr];
+        if (needH > spanH) {
+          float extra = (needH - spanH) / (float)std::max(1, rEnd - (int)r);
+          for (int rr = (int)r; rr < rEnd; ++rr) g->rowHeights[rr] += extra;
+        }
+      }
+    }
+  }
 }
 
 bool copyTextToClipboard(const std::wstring& text, const std::string& html = {}) {
@@ -2441,8 +2546,12 @@ void loadImageFromPath(const std::wstring& path) {
   g->grid.clear();
   g->spans.clear();
   g->sheetLayout = tr::SheetLayout{};
+  g->rawColPx.clear();
+  g->rawRowPx.clear();
   g->colWidths.clear();
+  g->rowHeights.clear();
   g->scrollX = g->scrollY = 0.0f;
+  g->hoverRow = g->hoverCol = -1;
   g->selRow = g->selCol = -1;
   g->progressPhase = ProgressPhase::None;
   g->progressPct = 0;
@@ -2942,6 +3051,65 @@ void paintInfoBar() {
            D2D1::RectF(r.left + 38.0f, r.top, textRight, r.bottom), g->theme.textPrimary);
 }
 
+float computePreviewFitScale(const D2D1_RECT_F& canvas) {
+  if (!g->previewBmp) return 1.0f;
+  D2D1_SIZE_F bmp = g->previewBmp->GetSize();
+  if (bmp.width <= 0.0f || bmp.height <= 0.0f) return 1.0f;
+  const float pad = 10.0f;
+  float availW = std::max(1.0f, (canvas.right - canvas.left) - 2.0f * pad);
+  float availH = std::max(1.0f, (canvas.bottom - canvas.top) - 2.0f * pad);
+  return std::min(availW / bmp.width, availH / bmp.height);
+}
+
+float currentPreviewScale(const D2D1_RECT_F& canvas) {
+  return g->previewFitMode ? computePreviewFitScale(canvas) : g->previewZoom;
+}
+
+void clampPreviewPan() {
+  if (!g->previewBmp) {
+    g->previewPanX = g->previewPanY = 0.0f;
+    return;
+  }
+  const D2D1_RECT_F& canvas = g->layout.previewCanvas;
+  float canvasW = std::max(1.0f, canvas.right - canvas.left);
+  float canvasH = std::max(1.0f, canvas.bottom - canvas.top);
+  D2D1_SIZE_F bmp = g->previewBmp->GetSize();
+  float scale = currentPreviewScale(canvas);
+  float dw = bmp.width * scale;
+  float dh = bmp.height * scale;
+  if (dw <= canvasW) {
+    g->previewPanX = 0.0f;
+  } else {
+    float maxPanX = (dw - canvasW) * 0.5f + 24.0f;
+    g->previewPanX = std::clamp(g->previewPanX, -maxPanX, maxPanX);
+  }
+  if (dh <= canvasH) {
+    g->previewPanY = 0.0f;
+  } else {
+    float maxPanY = (dh - canvasH) * 0.5f + 24.0f;
+    g->previewPanY = std::clamp(g->previewPanY, -maxPanY, maxPanY);
+  }
+}
+
+void zoomPreviewAt(float targetScale, float anchorX, float anchorY) {
+  if (!g->previewBmp) return;
+  const D2D1_RECT_F& canvas = g->layout.previewCanvas;
+  float fitScale = computePreviewFitScale(canvas);
+  float oldScale = currentPreviewScale(canvas);
+  float minScale = std::min(0.15f, fitScale * 0.5f);
+  float newScale = std::clamp(targetScale, minScale, 12.0f);
+  float ratio = (oldScale > 1e-4f) ? (newScale / oldScale) : 1.0f;
+  float cx = (canvas.left + canvas.right) * 0.5f;
+  float cy = (canvas.top + canvas.bottom) * 0.5f;
+  float relX = anchorX - (cx + g->previewPanX);
+  float relY = anchorY - (cy + g->previewPanY);
+  g->previewPanX = (anchorX - cx) - relX * ratio;
+  g->previewPanY = (anchorY - cy) - relY * ratio;
+  g->previewZoom = newScale;
+  g->previewFitMode = false;
+  clampPreviewPan();
+}
+
 void paintPreviewCard() {
   const D2D1_RECT_F& card = g->layout.previewCard;
   const D2D1_RECT_F& hdr = g->layout.previewHeader;
@@ -2950,13 +3118,17 @@ void paintPreviewCard() {
   fillRound(card, kRadiusCard, g->theme.cardFill);
   strokeRound(card, kRadiusCard, 1.0f, g->theme.cardStroke);
 
+  const float effectiveScale = g->previewBmp ? currentPreviewScale(canvas) : 1.0f;
+  const int zoomPct = std::max(1, (int)std::lround(effectiveScale * 100.0f));
+
   drawText(L"图片预览", g->fmtSection,
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
   if (g->imgPixelW > 0 && g->imgPixelH > 0) {
-    std::wstring meta = std::to_wstring(g->imgPixelW) + L" × " + std::to_wstring(g->imgPixelH);
+    std::wstring meta = std::to_wstring(g->imgPixelW) + L" × " + std::to_wstring(g->imgPixelH) +
+                        L" · " + std::to_wstring(zoomPct) + L"%";
     drawText(meta, g->fmtCaption,
-             D2D1::RectF(hdr.left + 84.0f, hdr.top, hdr.right - 134.0f, hdr.bottom),
+             D2D1::RectF(hdr.left + 84.0f, hdr.top, hdr.right - 166.0f, hdr.bottom),
              g->theme.textTertiary);
   }
   setBrush(g->theme.divider);
@@ -2964,32 +3136,51 @@ void paintPreviewCard() {
                   D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
 
   if (Ctrl* fitBtn = findCtrl(kCtrlZoomFit)) {
-    if (g->previewFitMode) {
-      fitBtn->label = L"适应";
-    } else {
-      fitBtn->label = std::to_wstring((int)std::round(g->previewZoom * 100.0f)) + L"%";
-    }
+    fitBtn->label = L"适应";
+    fitBtn->checked = g->previewBmp && g->previewFitMode;
+  }
+  if (Ctrl* btn100 = findCtrl(kCtrlZoom100)) {
+    btn100->checked = g->previewBmp && !g->previewFitMode && std::fabs(effectiveScale - 1.0f) < 0.02f;
   }
 
   g->dc->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   if (g->previewBmp) {
+    // Subtle recessed viewer stage so light-background table screenshots stand out crisply.
+    setBrush(g->dark ? rgba(12, 12, 14, 0.55f) : rgba(229, 234, 241, 0.55f));
+    g->dc->FillRectangle(canvas, g->brush);
+
+    clampPreviewPan();
     D2D1_SIZE_F bmp = g->previewBmp->GetSize();
-    float pad = 16.0f;
-    float availW = std::max(1.0f, (canvas.right - canvas.left) - 2 * pad);
-    float availH = std::max(1.0f, (canvas.bottom - canvas.top) - 2 * pad);
-    float fitScale = (bmp.width > 0 && bmp.height > 0)
-                         ? std::min(availW / bmp.width, availH / bmp.height)
-                         : 1.0f;
-    float scale = g->previewFitMode ? fitScale : (fitScale * g->previewZoom);
-    float dw = bmp.width * scale;
-    float dh = bmp.height * scale;
+    float dw = bmp.width * effectiveScale;
+    float dh = bmp.height * effectiveScale;
     float cx = (canvas.left + canvas.right) * 0.5f + g->previewPanX;
     float cy = (canvas.top + canvas.bottom) * 0.5f + g->previewPanY;
     D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
 
-    fillRound(D2D1::RectF(dst.left - 1, dst.top - 1, dst.right + 1, dst.bottom + 1), 2.0f,
-              rgba(0, 0, 0, g->dark ? 0.35f : 0.08f));
-    g->dc->DrawBitmap(g->previewBmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    // Soft elevation shadow + hairline frame around the image.
+    fillRound(D2D1::RectF(dst.left - 3.0f, dst.top - 1.0f, dst.right + 3.0f, dst.bottom + 6.0f),
+              4.0f, rgba(0, 0, 0, g->dark ? 0.28f : 0.06f));
+    fillRound(D2D1::RectF(dst.left - 1.0f, dst.top - 1.0f, dst.right + 1.0f, dst.bottom + 2.0f),
+              2.0f, rgba(0, 0, 0, g->dark ? 0.42f : 0.12f));
+
+    D2D1_INTERPOLATION_MODE interp = (effectiveScale >= 4.0f)
+                                         ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                         : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+    g->dc->DrawBitmap(g->previewBmp, dst, 1.0f, interp, nullptr, nullptr);
+
+    setBrush(g->dark ? rgba(255, 255, 255, 0.12f) : rgba(0, 0, 0, 0.10f));
+    g->dc->DrawRectangle(D2D1::RectF(dst.left - 0.5f, dst.top - 0.5f, dst.right + 0.5f, dst.bottom + 0.5f),
+                         g->brush, 1.0f);
+
+    if (!g->previewFitMode) {
+      std::wstring pillText = std::to_wstring(zoomPct) + L"% · 双击适应窗口";
+      float pw = textWidth(pillText, g->fmtMicro) + 18.0f;
+      D2D1_RECT_F pill = D2D1::RectF(canvas.right - pw - 10.0f, canvas.bottom - 30.0f,
+                                     canvas.right - 10.0f, canvas.bottom - 10.0f);
+      fillRound(pill, 10.0f, g->dark ? rgba(24, 24, 28, 0.82f) : rgba(255, 255, 255, 0.88f));
+      strokeRound(pill, 10.0f, 1.0f, g->theme.cardStroke);
+      drawText(pillText, g->fmtMicro, pill, g->theme.textSecondary);
+    }
   } else {
     const D2D1_RECT_F& dz = g->layout.previewClickZone;
     const float t = g->previewClickAnim;
@@ -3189,6 +3380,59 @@ void paintRecognitionProgress(const D2D1_RECT_F& body, bool overlay) {
   g->dc->PopAxisAlignedClip();
 }
 
+struct TableMetrics {
+  float viewW = 1.0f;
+  float viewH = 1.0f;
+  float totalDataW = 0.0f;
+  float totalDataH = 0.0f;
+  float maxScrollX = 0.0f;
+  float maxScrollY = 0.0f;
+  std::vector<float> colX;
+  std::vector<float> rowY;
+};
+
+TableMetrics computeTableMetrics(const D2D1_RECT_F& body) {
+  TableMetrics m;
+  m.viewW = std::max(1.0f, (body.right - body.left) - kGridGutterW - kGridSbSize);
+  m.viewH = std::max(1.0f, (body.bottom - body.top) - kGridColHeaderH - kGridSbSize);
+
+  const size_t cols = g->colWidths.size();
+  const size_t rows = g->grid.size();
+  m.colX.assign(cols + 1, 0.0f);
+  m.rowY.assign(rows + 1, 0.0f);
+  if (cols == 0 || rows == 0) return m;
+
+  float rawTotalW = 0.0f;
+  for (float w : g->colWidths) rawTotalW += w;
+
+  // Keep proportions faithful to the real table: gently fill viewport when close in width,
+  // avoid extreme stretching on narrow tables, and allow horizontal scroll on very wide tables.
+  float colScale = 1.0f;
+  if (rawTotalW > 0.0f) {
+    if (rawTotalW < m.viewW) {
+      colScale = std::min(m.viewW / rawTotalW, 1.35f);
+    } else if (m.viewW / rawTotalW >= 0.72f) {
+      colScale = m.viewW / rawTotalW;
+    }
+  }
+  const float rowScale = std::clamp(colScale, 0.85f, 1.25f);
+
+  for (size_t c = 0; c < cols; ++c) {
+    m.colX[c + 1] = m.colX[c] + g->colWidths[c] * colScale;
+  }
+  for (size_t r = 0; r < rows; ++r) {
+    float baseH = (r < g->rowHeights.size() && g->rowHeights[r] > 0.0f) ? g->rowHeights[r]
+                                                                        : kGridDefaultRowH;
+    m.rowY[r + 1] = m.rowY[r] + std::max(24.0f, baseH * rowScale);
+  }
+
+  m.totalDataW = m.colX.back();
+  m.totalDataH = m.rowY.back();
+  m.maxScrollX = std::max(0.0f, m.totalDataW - m.viewW);
+  m.maxScrollY = std::max(0.0f, m.totalDataH - m.viewH);
+  return m;
+}
+
 void paintTableCard() {
   const D2D1_RECT_F& card = g->layout.tableCard;
   const D2D1_RECT_F& hdr = g->layout.tableHeader;
@@ -3228,9 +3472,28 @@ void paintTableCard() {
     fillRound(badge, 10.0f, g->theme.accentSubtle);
     drawText(badgeText, g->fmtMicro, badge, g->theme.accent);
 
-    if (hdr.right - (badge.right + 12.0f) > 90.0f) {
+    float nextX = badge.right + 8.0f;
+    if (g->selRow >= 0 && g->selCol >= 0 && g->selRow < (int)rows && g->selCol < (int)cols) {
+      tr::CellSpan selSp = gridSpanAt(g->selRow, g->selCol);
+      int r2 = std::min<int>(g->selRow + std::max(1, selSp.rowspan), (int)rows) - 1;
+      int c2 = std::min<int>(g->selCol + std::max(1, selSp.colspan), (int)cols) - 1;
+      std::wstring coord = excelColNameW(g->selCol) + std::to_wstring(g->selRow + 1);
+      if (r2 > g->selRow || c2 > g->selCol) {
+        coord += L":" + excelColNameW(c2) + std::to_wstring(r2 + 1);
+      }
+      float cw = textWidth(coord, g->fmtMicro) + 14.0f;
+      if (nextX + cw < hdr.right - 14.0f) {
+        D2D1_RECT_F cBadge = D2D1::RectF(nextX, midY - 10.0f, nextX + cw, midY + 10.0f);
+        fillRound(cBadge, 10.0f, g->theme.ctrlFill);
+        strokeRound(cBadge, 10.0f, 1.0f, g->theme.ctrlStroke);
+        drawText(coord, g->fmtMicro, cBadge, g->theme.textSecondary);
+        nextX = cBadge.right + 8.0f;
+      }
+    }
+
+    if (hdr.right - (nextX + 4.0f) > 100.0f) {
       drawText(L"双击单元格复制 · Shift+滚轮横向滚动", g->fmtCaption,
-               D2D1::RectF(badge.right + 10.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
+               D2D1::RectF(nextX + 2.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
                g->theme.textTertiary);
     }
   } else {
@@ -3252,206 +3515,211 @@ void paintTableCard() {
     return;
   }
 
-  // Sticky-header DataGrid with row index gutter + H/V scrollbars
-  const float gutterW = 42.0f;
-  const float headerRowH = 34.0f;
-  const float rowH = 32.0f;
-  const float sbSize = 10.0f;
-
-  float totalDataW = 0.0f;
-  for (float w : g->colWidths) totalDataW += w;
-
-  int totalRows = (int)g->grid.size();
-  int dataRows = std::max(0, totalRows - 1);
-
-  float viewW = std::max(1.0f, (body.right - body.left) - gutterW - sbSize);
-  float viewH = std::max(1.0f, (body.bottom - body.top) - headerRowH - sbSize);
-
-  // Column x-offsets and row y-offsets, shared by the grid lines, the cell rectangles
-  // (which must grow across rowspan/colspan) and hit testing.
-  auto rowHAt = [&](int row) {
-    return (row < (int)g->sheetLayout.rowHeight.size() && g->sheetLayout.rowHeight[row] > 0)
-               ? std::max(24.0f, (float)g->sheetLayout.rowHeight[row] * 1.333f)
-               : rowH;
-  };
-  float dataH = 0.0f;
-  for (int r = 1; r < totalRows; ++r) dataH += rowHAt(r);
-
-  g->maxScrollX = std::max(0.0f, totalDataW - viewW);
-  g->maxScrollY = std::max(0.0f, dataH - viewH);
+  TableMetrics tm = computeTableMetrics(body);
+  g->maxScrollX = tm.maxScrollX;
+  g->maxScrollY = tm.maxScrollY;
   g->scrollX = std::clamp(g->scrollX, 0.0f, g->maxScrollX);
   g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
 
-  float colScale = (totalDataW > 0.0f && totalDataW < viewW) ? (viewW / totalDataW) : 1.0f;
+  const int totalRows = (int)g->grid.size();
+  const int totalCols = (int)g->colWidths.size();
 
-  std::vector<float> colX(g->colWidths.size() + 1, 0.0f);
-  for (size_t c = 0; c < g->colWidths.size(); ++c)
-    colX[c + 1] = colX[c] + g->colWidths[c] * colScale;
-  std::vector<float> rowY(g->grid.size() + 1, 0.0f);
-  for (size_t r = 0; r < g->grid.size(); ++r) rowY[r + 1] = rowY[r] + rowHAt((int)r);
+  // Active selection span (for highlighting matching Excel column letters and row numbers).
+  int selR1 = -1, selR2 = -1, selC1 = -1, selC2 = -1;
+  if (g->selRow >= 0 && g->selCol >= 0 && g->selRow < totalRows && g->selCol < totalCols) {
+    tr::CellSpan selSp = gridSpanAt(g->selRow, g->selCol);
+    selR1 = g->selRow;
+    selR2 = std::min(totalRows, g->selRow + std::max(1, selSp.rowspan)) - 1;
+    selC1 = g->selCol;
+    selC2 = std::min(totalCols, g->selCol + std::max(1, selSp.colspan)) - 1;
+  }
 
-  auto spanAt = [&](int r, int c) {
-    if (r < 0 || r >= (int)g->spans.size() || c < 0 || c >= (int)g->spans[r].size())
-      return tr::CellSpan{};
-    return g->spans[r][c];
-  };
-  auto cellRight = [&](int c, const tr::CellSpan& s) {
-    return colX[std::min<int>(c + s.colspan, (int)colX.size() - 1)];
-  };
-  auto cellBottom = [&](int r, const tr::CellSpan& s) {
-    return rowY[std::min<int>(r + s.rowspan, (int)rowY.size() - 1)];
-  };
-
-  D2D1_RECT_F gridClip = D2D1::RectF(body.left, body.top, body.right - sbSize, body.bottom - sbSize);
+  D2D1_RECT_F gridClip =
+      D2D1::RectF(body.left, body.top, body.right - kGridSbSize, body.bottom - kGridSbSize);
   g->dc->PushAxisAlignedClip(gridClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-  // 1) Scrollable data rows (row index 1..N-1)
-  D2D1_RECT_F dataClip = D2D1::RectF(body.left, body.top + headerRowH, gridClip.right, gridClip.bottom);
+  // 1) Scrollable sheet cells (ALL rows 0..totalRows-1, 1-to-1 with Excel rows 1..N)
+  D2D1_RECT_F dataClip =
+      D2D1::RectF(body.left + kGridGutterW, body.top + kGridColHeaderH, gridClip.right,
+                  gridClip.bottom);
   g->dc->PushAxisAlignedClip(dataClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
   int firstVis = 0;
-  while (firstVis < dataRows && rowY[firstVis + 1] - rowY[1] < g->scrollY) ++firstVis;
+  while (firstVis < totalRows && tm.rowY[firstVis + 1] < g->scrollY) ++firstVis;
   int lastVis = firstVis;
-  while (lastVis < dataRows && rowY[lastVis + 1] - rowY[1] < g->scrollY + viewH) ++lastVis;
-  // A single row taller than the viewport must still be drawn.
-  lastVis = std::max(lastVis, std::min(firstVis + 1, dataRows));
-  // Start one row early when the row above is a merged cell reaching into the viewport,
-  // otherwise its top part would be missing.
+  while (lastVis < totalRows && tm.rowY[lastVis] < g->scrollY + tm.viewH) ++lastVis;
+  lastVis = std::max(lastVis, std::min(firstVis + 1, totalRows));
+
+  // Walk firstVis upward to include the topmost anchor of any vertically merged cell
+  // overlapping the top of the viewport.
   if (firstVis > 0 && firstVis < (int)g->spans.size()) {
+    int minAnchor = firstVis;
     for (int c = 0; c < (int)g->spans[firstVis].size(); ++c) {
-      if (g->spans[firstVis][c].anchorRow >= 0 && g->spans[firstVis][c].anchorRow < firstVis) {
-        firstVis = g->spans[firstVis][c].anchorRow;
-        break;
+      int ar = g->spans[firstVis][c].anchorRow;
+      if (ar >= 0 && ar < minAnchor) minAnchor = ar;
+    }
+    firstVis = minAnchor;
+  }
+
+  const float originX = body.left + kGridGutterW - g->scrollX;
+  const float originY = body.top + kGridColHeaderH - g->scrollY;
+  bool drawSelFrame = false;
+  D2D1_RECT_F selFrameRect{};
+
+  for (int row = firstVis; row < lastVis; ++row) {
+    for (int c = 0; c < totalCols; ++c) {
+      tr::CellSpan span = gridSpanAt(row, c);
+      if (span.anchorRow >= 0) continue;  // covered by a merged anchor cell
+
+      int rEnd = std::min(totalRows, row + std::max(1, span.rowspan));
+      int cEnd = std::min(totalCols, c + std::max(1, span.colspan));
+      float x1 = originX + tm.colX[c];
+      float x2 = originX + tm.colX[cEnd];
+      float y1 = originY + tm.rowY[row];
+      float y2 = originY + tm.rowY[rEnd];
+
+      if (x2 < dataClip.left || x1 > dataClip.right || y2 < dataClip.top || y1 > dataClip.bottom)
+        continue;
+
+      const bool isSelected = (row == g->selRow && c == g->selCol);
+      const bool isHovered = (row == g->hoverRow && c == g->hoverCol);
+      if (isSelected) {
+        setBrush(g->theme.accentSubtle);
+        g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
+        drawSelFrame = true;
+        selFrameRect = D2D1::RectF(x1, y1, x2, y2);
+      } else if (isHovered) {
+        setBrush(g->theme.gridRowHover);
+        g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
       }
+
+      if (c < (int)g->grid[row].size() && !g->grid[row][c].empty()) {
+        std::wstring text = utf8ToWide(g->grid[row][c]);
+        IDWriteTextFormat* fmt = (span.colspan > 1 || span.rowspan > 1)
+                                     ? (g->fmtCellWrapCenter ? g->fmtCellWrapCenter : g->fmtBodyCenter)
+                                     : (g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
+        D2D1_RECT_F textRect = D2D1::RectF(x1 + 7.0f, y1 + 2.0f, x2 - 7.0f, y2 - 2.0f);
+        drawText(text, fmt, textRect, g->theme.textPrimary);
+      }
+
+      // Draw crisp outer gridlines of this anchor cell (no internal lines inside merges).
+      setBrush(g->theme.gridLine);
+      g->dc->DrawLine(D2D1::Point2F(x2, y1), D2D1::Point2F(x2, y2), g->brush, 1.0f);
+      g->dc->DrawLine(D2D1::Point2F(x1, y2), D2D1::Point2F(x2, y2), g->brush, 1.0f);
     }
   }
 
-  for (int dr = firstVis; dr < lastVis; ++dr) {
-    int row = dr + 1;
-    float y = body.top + headerRowH + (rowY[row] - rowY[1]) - g->scrollY;
-    float rh = rowHAt(row);
-
-    if (row == g->hoverRow) {
-      setBrush(g->theme.gridRowHover);
-      g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rh), g->brush);
-    } else if (dr % 2 == 1) {
-      setBrush(g->theme.gridRowAlt);
-      g->dc->FillRectangle(D2D1::RectF(body.left, y, gridClip.right, y + rh), g->brush);
-    }
-
-    float x = body.left + gutterW - g->scrollX;
-    for (size_t c = 0; c < g->colWidths.size(); ++c) {
-      float cw = g->colWidths[c] * colScale;
-      if (x + cw >= body.left + gutterW && x <= gridClip.right) {
-        tr::CellSpan span = spanAt(row, (int)c);
-        if (span.anchorRow >= 0) {  // covered by a merge; the anchor draws it
-          x += cw;
-          continue;
-        }
-        float x2 = body.left + gutterW - g->scrollX + cellRight((int)c, span);
-        float y2 = body.top + headerRowH - g->scrollY + (cellBottom(row, span) - rowY[1]);
-        if (row == g->selRow && (int)c == g->selCol) {
-          setBrush(g->theme.accentSubtle);
-          g->dc->FillRectangle(D2D1::RectF(x, y, x2, y2), g->brush);
-          setBrush(g->theme.accent);
-          g->dc->DrawRectangle(D2D1::RectF(x + 0.75f, y + 0.75f, x2 - 0.75f, y2 - 0.75f),
-                               g->brush, 1.5f);
-        }
-        if (c < g->grid[row].size()) {
-          std::wstring text = utf8ToWide(g->grid[row][c]);
-          drawText(text, g->fmtBody, D2D1::RectF(x + 10.0f, y, x2 - 8.0f, y2),
-                   g->theme.textPrimary);
-        }
-        setBrush(g->theme.gridLine);
-        g->dc->DrawLine(D2D1::Point2F(x2, y), D2D1::Point2F(x2, y2), g->brush, 1.0f);
-        g->dc->DrawLine(D2D1::Point2F(x, y2), D2D1::Point2F(x2, y2), g->brush, 1.0f);
-      }
-      x += cw;
-    }
-
-    setBrush(g->theme.gridHeaderFill);
-    g->dc->FillRectangle(D2D1::RectF(body.left, y, body.left + gutterW, y + rh), g->brush);
-    drawText(std::to_wstring(row), g->fmtMicro,
-             D2D1::RectF(body.left, y, body.left + gutterW, y + rh), g->theme.textTertiary);
-    setBrush(g->theme.gridLine);
-    g->dc->DrawLine(D2D1::Point2F(body.left + gutterW, y),
-                    D2D1::Point2F(body.left + gutterW, y + rh), g->brush, 1.0f);
-    // The row separator only spans the gutter; cells draw their own bottom edge, so a
-    // merged cell is not cut by the row boundary running through it.
-    g->dc->DrawLine(D2D1::Point2F(body.left, y + rh),
-                    D2D1::Point2F(body.left + gutterW, y + rh), g->brush, 1.0f);
+  if (drawSelFrame) {
+    setBrush(g->theme.accent);
+    g->dc->DrawRectangle(
+        D2D1::RectF(selFrameRect.left + 0.75f, selFrameRect.top + 0.75f,
+                    selFrameRect.right - 0.75f, selFrameRect.bottom - 0.75f),
+        g->brush, 1.5f);
   }
   g->dc->PopAxisAlignedClip();
 
-  // 2) Sticky header row (row 0)
-  setBrush(g->theme.gridHeaderFill);
-  g->dc->FillRectangle(D2D1::RectF(body.left, body.top, gridClip.right, body.top + headerRowH),
-                       g->brush);
-  float hx = body.left + gutterW - g->scrollX;
-  for (size_t c = 0; c < g->colWidths.size(); ++c) {
-    float cw = g->colWidths[c] * colScale;
-    if (hx + cw >= body.left + gutterW && hx <= gridClip.right) {
-      tr::CellSpan span = spanAt(0, (int)c);
-      if (span.anchorRow >= 0) {
-        hx += cw;
-        continue;
-      }
-      float hx2 = hx + cellRight((int)c, span);
-      if (0 == g->selRow && (int)c == g->selCol) {
-        setBrush(g->theme.accentSubtle);
-        g->dc->FillRectangle(D2D1::RectF(hx, body.top, hx2, body.top + headerRowH), g->brush);
-      }
-      if (c < g->grid[0].size()) {
-        drawText(utf8ToWide(g->grid[0][c]), g->fmtBodyStrong,
-                 D2D1::RectF(hx + 10.0f, body.top, hx2 - 8.0f, body.top + headerRowH),
-                 g->theme.textPrimary);
-      }
-      setBrush(g->theme.gridLine);
-      g->dc->DrawLine(D2D1::Point2F(hx2, body.top),
-                      D2D1::Point2F(hx2, body.top + headerRowH), g->brush, 1.0f);
+  // 2) Left row-number gutter (1..totalRows), clipped vertically to data area
+  D2D1_RECT_F gutterClip =
+      D2D1::RectF(body.left, body.top + kGridColHeaderH, body.left + kGridGutterW + 1.0f,
+                  gridClip.bottom);
+  g->dc->PushAxisAlignedClip(gutterClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (int row = firstVis; row < lastVis; ++row) {
+    float y1 = originY + tm.rowY[row];
+    float y2 = originY + tm.rowY[row + 1];
+    if (y2 < gutterClip.top || y1 > gutterClip.bottom) continue;
+    const bool rowActive = (selR1 >= 0 && row >= selR1 && row <= selR2);
+    setBrush(rowActive ? g->theme.accentSubtle : g->theme.gridHeaderFill);
+    g->dc->FillRectangle(D2D1::RectF(body.left, y1, body.left + kGridGutterW, y2), g->brush);
+    drawText(std::to_wstring(row + 1), g->fmtMicro,
+             D2D1::RectF(body.left, y1, body.left + kGridGutterW, y2),
+             rowActive ? g->theme.accent : g->theme.textTertiary);
+    setBrush(g->theme.gridLine);
+    g->dc->DrawLine(D2D1::Point2F(body.left, y2), D2D1::Point2F(body.left + kGridGutterW, y2),
+                    g->brush, 1.0f);
+    if (rowActive) {
+      setBrush(g->theme.accent);
+      g->dc->DrawLine(D2D1::Point2F(body.left + kGridGutterW - 1.0f, y1),
+                      D2D1::Point2F(body.left + kGridGutterW - 1.0f, y2), g->brush, 2.0f);
     }
-    hx += cw;
   }
+  setBrush(g->theme.gridLine);
+  g->dc->DrawLine(D2D1::Point2F(body.left + kGridGutterW, body.top + kGridColHeaderH),
+                  D2D1::Point2F(body.left + kGridGutterW, gridClip.bottom), g->brush, 1.0f);
+  g->dc->PopAxisAlignedClip();
 
+  // 3) Sticky Excel-style column letter header (A, B, C, ...)
   setBrush(g->theme.gridHeaderFill);
-  g->dc->FillRectangle(D2D1::RectF(body.left, body.top, body.left + gutterW, body.top + headerRowH),
-                       g->brush);
+  g->dc->FillRectangle(
+      D2D1::RectF(body.left, body.top, gridClip.right, body.top + kGridColHeaderH), g->brush);
+
+  D2D1_RECT_F colHdrClip =
+      D2D1::RectF(body.left + kGridGutterW, body.top, gridClip.right, body.top + kGridColHeaderH);
+  g->dc->PushAxisAlignedClip(colHdrClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (int c = 0; c < totalCols; ++c) {
+    float hx1 = originX + tm.colX[c];
+    float hx2 = originX + tm.colX[c + 1];
+    if (hx2 < colHdrClip.left || hx1 > colHdrClip.right) continue;
+    const bool colActive = (selC1 >= 0 && c >= selC1 && c <= selC2);
+    if (colActive) {
+      setBrush(g->theme.accentSubtle);
+      g->dc->FillRectangle(D2D1::RectF(hx1, body.top, hx2, body.top + kGridColHeaderH), g->brush);
+    }
+    drawText(excelColNameW(c), g->fmtMicro,
+             D2D1::RectF(hx1, body.top, hx2, body.top + kGridColHeaderH),
+             colActive ? g->theme.accent : g->theme.textSecondary);
+    setBrush(g->theme.gridLine);
+    g->dc->DrawLine(D2D1::Point2F(hx2, body.top), D2D1::Point2F(hx2, body.top + kGridColHeaderH),
+                    g->brush, 1.0f);
+    if (colActive) {
+      setBrush(g->theme.accent);
+      g->dc->DrawLine(D2D1::Point2F(hx1, body.top + kGridColHeaderH - 1.0f),
+                      D2D1::Point2F(hx2, body.top + kGridColHeaderH - 1.0f), g->brush, 2.0f);
+    }
+  }
+  g->dc->PopAxisAlignedClip();
+
+  // Top-left corner cell
+  setBrush(g->theme.gridHeaderFill);
+  g->dc->FillRectangle(
+      D2D1::RectF(body.left, body.top, body.left + kGridGutterW, body.top + kGridColHeaderH),
+      g->brush);
   drawText(L"#", g->fmtMicro,
-           D2D1::RectF(body.left, body.top, body.left + gutterW, body.top + headerRowH),
+           D2D1::RectF(body.left, body.top, body.left + kGridGutterW, body.top + kGridColHeaderH),
            g->theme.textTertiary);
   setBrush(g->theme.gridLine);
-  g->dc->DrawLine(D2D1::Point2F(body.left + gutterW, body.top),
-                  D2D1::Point2F(body.left + gutterW, body.top + headerRowH), g->brush, 1.0f);
-  g->dc->DrawLine(D2D1::Point2F(body.left, body.top + headerRowH),
-                  D2D1::Point2F(gridClip.right, body.top + headerRowH), g->brush, 1.2f);
+  g->dc->DrawLine(D2D1::Point2F(body.left + kGridGutterW, body.top),
+                  D2D1::Point2F(body.left + kGridGutterW, body.top + kGridColHeaderH), g->brush,
+                  1.0f);
+  g->dc->DrawLine(D2D1::Point2F(body.left, body.top + kGridColHeaderH),
+                  D2D1::Point2F(gridClip.right, body.top + kGridColHeaderH), g->brush, 1.2f);
 
   g->dc->PopAxisAlignedClip();
 
-  // 3) Slim Fluent Vertical Scrollbar
+  // 4) Slim Fluent Vertical Scrollbar
   g->vThumbRect = D2D1::RectF(0, 0, 0, 0);
   if (g->maxScrollY > 0.5f) {
-    float trackTop = body.top + headerRowH + 2.0f;
-    float trackBot = body.bottom - sbSize - 2.0f;
+    float trackTop = body.top + kGridColHeaderH + 2.0f;
+    float trackBot = body.bottom - kGridSbSize - 2.0f;
     float trackH = std::max(1.0f, trackBot - trackTop);
-    float thumbH = std::max(28.0f, trackH * (viewH / (viewH + g->maxScrollY)));
+    float thumbH = std::max(28.0f, trackH * (tm.viewH / (tm.viewH + g->maxScrollY)));
     float thumbY = trackTop + (trackH - thumbH) * (g->scrollY / g->maxScrollY);
     float w = (g->vThumbHot || g->vThumbDown) ? 6.0f : 4.0f;
-    float cx = body.right - sbSize * 0.5f;
+    float cx = body.right - kGridSbSize * 0.5f;
     g->vThumbRect = D2D1::RectF(cx - w * 0.5f, thumbY, cx + w * 0.5f, thumbY + thumbH);
     fillRound(g->vThumbRect, w * 0.5f,
               (g->vThumbHot || g->vThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
   }
 
-  // 4) Slim Fluent Horizontal Scrollbar
+  // 5) Slim Fluent Horizontal Scrollbar
   g->hThumbRect = D2D1::RectF(0, 0, 0, 0);
   if (g->maxScrollX > 0.5f) {
-    float trackL = body.left + gutterW + 2.0f;
-    float trackR = body.right - sbSize - 2.0f;
+    float trackL = body.left + kGridGutterW + 2.0f;
+    float trackR = body.right - kGridSbSize - 2.0f;
     float trackW = std::max(1.0f, trackR - trackL);
-    float thumbW = std::max(28.0f, trackW * (viewW / (viewW + g->maxScrollX)));
+    float thumbW = std::max(28.0f, trackW * (tm.viewW / (tm.viewW + g->maxScrollX)));
     float thumbX = trackL + (trackW - thumbW) * (g->scrollX / g->maxScrollX);
     float h = (g->hThumbHot || g->hThumbDown) ? 6.0f : 4.0f;
-    float cy = body.bottom - sbSize * 0.5f;
+    float cy = body.bottom - kGridSbSize * 0.5f;
     g->hThumbRect = D2D1::RectF(thumbX, cy - h * 0.5f, thumbX + thumbW, cy + h * 0.5f);
     fillRound(g->hThumbRect, h * 0.5f,
               (g->hThumbHot || g->hThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
@@ -4279,55 +4547,38 @@ int hitSettingsElement(float x, float y) {
 bool hitTableCell(float x, float y, int& outRow, int& outCol) {
   if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
   const D2D1_RECT_F& body = g->layout.tableBody;
-  const float gutterW = 42.0f, headerRowH = 34.0f, rowH = 32.0f, sbSize = 10.0f;
-  if (x < body.left + gutterW || x >= body.right - sbSize || y < body.top ||
-      y >= body.bottom - sbSize) {
+  if (x < body.left + kGridGutterW || x >= body.right - kGridSbSize ||
+      y < body.top + kGridColHeaderH || y >= body.bottom - kGridSbSize) {
     return false;
   }
 
-  float totalDataW = 0.0f;
-  for (float w : g->colWidths) totalDataW += w;
-  float viewW = std::max(1.0f, (body.right - body.left) - gutterW - sbSize);
-  float colScale = (totalDataW > 0.0f && totalDataW < viewW) ? (viewW / totalDataW) : 1.0f;
+  TableMetrics tm = computeTableMetrics(body);
+  float relX = (x - (body.left + kGridGutterW)) + g->scrollX;
+  float relY = (y - (body.top + kGridColHeaderH)) + g->scrollY;
 
-  float relX = (x - (body.left + gutterW)) + g->scrollX;
   int col = -1;
-  float accX = 0.0f;
-  for (size_t c = 0; c < g->colWidths.size(); ++c) {
-    float cw = g->colWidths[c] * colScale;
-    if (relX >= accX && relX < accX + cw) {
+  for (size_t c = 0; c + 1 < tm.colX.size(); ++c) {
+    if (relX >= tm.colX[c] && relX < tm.colX[c + 1]) {
       col = (int)c;
       break;
     }
-    accX += cw;
   }
   if (col < 0) return false;
 
   int row = -1;
-  if (y < body.top + headerRowH) {
-    row = 0;
-  } else {
-    float relY = (y - (body.top + headerRowH)) + g->scrollY;
-    float accY = 0.0f;
-    for (int r = 1; r < (int)g->grid.size(); ++r) {
-      float rh = (r < (int)g->sheetLayout.rowHeight.size() && g->sheetLayout.rowHeight[r] > 0)
-                     ? std::max(24.0f, (float)g->sheetLayout.rowHeight[r] * 1.333f)
-                     : rowH;
-      if (relY < accY + rh) {
-        row = r;
-        break;
-      }
-      accY += rh;
+  for (size_t r = 0; r + 1 < tm.rowY.size(); ++r) {
+    if (relY >= tm.rowY[r] && relY < tm.rowY[r + 1]) {
+      row = (int)r;
+      break;
     }
   }
   if (row < 0 || row >= (int)g->grid.size()) return false;
+
   // Clicking a merged cell selects its anchor, so copying always yields the content.
-  if (row < (int)g->spans.size() && col < (int)g->spans[row].size()) {
-    const tr::CellSpan& s = g->spans[row][col];
-    if (s.anchorRow >= 0) {
-      row = s.anchorRow;
-      col = s.anchorCol;
-    }
+  tr::CellSpan s = gridSpanAt(row, col);
+  if (s.anchorRow >= 0) {
+    row = s.anchorRow;
+    col = s.anchorCol;
   }
   outRow = row;
   outCol = col;
@@ -5377,14 +5628,23 @@ void onCommand(int id) {
       }
       break;
     }
-    case kCtrlZoomIn:
-      g->previewFitMode = false;
-      g->previewZoom = std::clamp(g->previewZoom * 1.25f, 0.25f, 6.0f);
+    case kCtrlZoomIn: {
+      const D2D1_RECT_F& cv = g->layout.previewCanvas;
+      zoomPreviewAt(currentPreviewScale(cv) * 1.25f, (cv.left + cv.right) * 0.5f,
+                    (cv.top + cv.bottom) * 0.5f);
       break;
-    case kCtrlZoomOut:
-      g->previewFitMode = false;
-      g->previewZoom = std::clamp(g->previewZoom / 1.25f, 0.25f, 6.0f);
+    }
+    case kCtrlZoomOut: {
+      const D2D1_RECT_F& cv = g->layout.previewCanvas;
+      zoomPreviewAt(currentPreviewScale(cv) / 1.25f, (cv.left + cv.right) * 0.5f,
+                    (cv.top + cv.bottom) * 0.5f);
       break;
+    }
+    case kCtrlZoom100: {
+      const D2D1_RECT_F& cv = g->layout.previewCanvas;
+      zoomPreviewAt(1.0f, (cv.left + cv.right) * 0.5f, (cv.top + cv.bottom) * 0.5f);
+      break;
+    }
     case kCtrlZoomFit:
       g->previewFitMode = true;
       g->previewZoom = 1.0f;
@@ -5756,14 +6016,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         float scale = g->dpi / 96.0f;
         g->previewPanX = g->panStartX + (pt.x - g->panStartPt.x) / scale;
         g->previewPanY = g->panStartY + (pt.y - g->panStartPt.y) / scale;
+        clampPreviewPan();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
 
       if (g->vThumbDown && g->maxScrollY > 0.5f) {
-        const float trackTop = g->layout.tableBody.top + 36.0f;
+        const float trackTop = g->layout.tableBody.top + kGridColHeaderH + 2.0f;
         const float trackH =
-            std::max(1.0f, (g->layout.tableBody.bottom - 12.0f) - trackTop);
+            std::max(1.0f, (g->layout.tableBody.bottom - kGridSbSize - 2.0f) - trackTop);
         const float thumbH = g->vThumbRect.bottom - g->vThumbRect.top;
         float frac = (trackH > thumbH) ? ((dp.y - g->thumbDragOffset - trackTop) / (trackH - thumbH))
                                        : 0.0f;
@@ -5773,9 +6034,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       if (g->hThumbDown && g->maxScrollX > 0.5f) {
-        const float trackL = g->layout.tableBody.left + 44.0f;
+        const float trackL = g->layout.tableBody.left + kGridGutterW + 2.0f;
         const float trackW =
-            std::max(1.0f, (g->layout.tableBody.right - 12.0f) - trackL);
+            std::max(1.0f, (g->layout.tableBody.right - kGridSbSize - 2.0f) - trackL);
         const float thumbW = g->hThumbRect.right - g->hThumbRect.left;
         float frac = (trackW > thumbW) ? ((dp.x - g->thumbDragOffset - trackL) / (trackW - thumbW))
                                        : 0.0f;
@@ -5845,9 +6106,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       int hRow = -1, hCol = -1;
-      int newHoverRow = hitTableCell(dp.x, dp.y, hRow, hCol) && hRow > 0 ? hRow : -1;
-      if (newHoverRow != g->hoverRow) {
+      bool hitCell = hitTableCell(dp.x, dp.y, hRow, hCol);
+      int newHoverRow = hitCell ? hRow : -1;
+      int newHoverCol = hitCell ? hCol : -1;
+      if (newHoverRow != g->hoverRow || newHoverCol != g->hoverCol) {
         g->hoverRow = newHoverRow;
+        g->hoverCol = newHoverCol;
         dirty = true;
       }
 
@@ -5875,12 +6139,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ensureAnimTimer();
         dirty = true;
       }
-      if (g->hotCaptionBtn != 0 || g->splitterHot || g->vThumbHot || g->hThumbHot || g->hoverRow >= 0) {
+      if (g->hotCaptionBtn != 0 || g->splitterHot || g->vThumbHot || g->hThumbHot ||
+          g->hoverRow >= 0 || g->hoverCol >= 0) {
         g->hotCaptionBtn = 0;
         g->splitterHot = false;
         g->vThumbHot = false;
         g->hThumbHot = false;
         g->hoverRow = -1;
+        g->hoverCol = -1;
         dirty = true;
       }
       if (dirty) InvalidateRect(hwnd, nullptr, FALSE);
@@ -6047,7 +6313,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
-        onCommand(kCtrlZoomFit);
+        if (g->previewFitMode) {
+          float fitScale = computePreviewFitScale(g->layout.previewCanvas);
+          float target = (fitScale < 0.95f) ? 1.0f : 2.0f;
+          zoomPreviewAt(target, dp.x, dp.y);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else {
+          onCommand(kCtrlZoomFit);
+        }
         return 0;
       }
       int r = -1, c = -1;
@@ -6155,9 +6428,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       int delta = GET_WHEEL_DELTA_WPARAM(wParam);
 
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
-        g->previewFitMode = false;
         float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
-        g->previewZoom = std::clamp(g->previewZoom * factor, 0.25f, 6.0f);
+        zoomPreviewAt(currentPreviewScale(g->layout.previewCanvas) * factor, dp.x, dp.y);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -6466,10 +6738,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       auto* result = reinterpret_cast<tr::TableResult*>(lParam);
       g->grid = std::move(result->grid);
       g->spans = std::move(result->spans);
+      g->rawColPx.clear();
+      g->rawColPx.reserve(result->colPx.size());
+      for (double v : result->colPx) g->rawColPx.push_back(static_cast<float>(v));
+      g->rawRowPx.clear();
+      g->rawRowPx.reserve(result->rowPx.size());
+      for (double v : result->rowPx) g->rawRowPx.push_back(static_cast<float>(v));
       g->sheetLayout = tr::SheetLayout::fromPixels(result->colPx, result->rowPx);
       delete result;
       recomputeColumnWidths();
       g->scrollX = g->scrollY = 0.0f;
+      g->hoverRow = g->hoverCol = -1;
       g->selRow = g->selCol = -1;
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 100;
