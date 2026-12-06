@@ -1,6 +1,5 @@
 {
   "version": 2,
-  "cache_dir": "%LOCALAPPDATA%\\PPTableOCR\\models",
   "url_template": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/{name}_infer.tar",
   "models": [
     {
