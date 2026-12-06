@@ -75,10 +75,8 @@ constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_DONE = WM_APP + 2;
 constexpr UINT WM_APP_ERROR = WM_APP + 3;
 constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
-constexpr UINT WM_APP_CONFIG_UPDATED = WM_APP + 5;
-constexpr UINT WM_APP_UPDATE_READY = WM_APP + 6;
-constexpr UINT WM_APP_TRAY = WM_APP + 7;
-constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 8;
+constexpr UINT WM_APP_TRAY = WM_APP + 5;
+constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 6;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -5151,22 +5149,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressStage = L"已取消";
       syncControlStates();
       setInfoBar(InfoSeverity::Info, L"已取消本次识别任务。");
-      return 0;
-    }
-
-    case WM_APP_CONFIG_UPDATED:
-      // The background update wrote a newer config.json/models.json next to the exe.
-      setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
-      return 0;
-
-    case WM_APP_UPDATE_READY: {
-      auto* ver = reinterpret_cast<std::wstring*>(lParam);
-      std::wstring version = ver ? *ver : L"";
-      delete ver;
-      g->stagedUpdateVersion = version;
-      syncControlStates();
-      setInfoBar(InfoSeverity::Success,
-                 L"发现新版本 " + version + L"，已下载并校验，退出后将自动更新。");
       return 0;
     }
 
