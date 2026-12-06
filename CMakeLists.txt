@@ -17,6 +17,10 @@ set(OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opencv5_install")
 # generate a second, conflicting manifest).
 if (MSVC)
   set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /I \"${CMAKE_CURRENT_SOURCE_DIR}/resources\"")
+  # Match the static OpenCV build without /MD vs /MT command-line warnings.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  # fopen/_wfopen/getenv are used deliberately on Windows-only paths.
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 endif()
 
 # Recognition core shared by the CLI and the GUI.
@@ -36,10 +40,13 @@ target_link_directories(table_rec_core PUBLIC
   ${OPENCV_ROOT}/x64/vc17/staticlib)
 
 # MSVC: statically link the CRT to match the static OpenCV build.
-target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/MT /O2>)
-# Our sources are UTF-8 (Chinese UI strings); clipper.cpp is Latin-1, so /utf-8 is applied
-# per source file rather than per target.
-set_source_files_properties(src/recognizer.cpp src/cloud_ocr.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")
+target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
+# /W4 /WX makes the highest warning level fatal for our code. It is applied per source
+# so vendored translation units can stay at /W0 without cl's "overriding /W4 with /W0"
+# command-line warning. /utf-8 is also per source: clipper.cpp is Latin-1, not UTF-8.
+set_source_files_properties(src/main.cpp src/recognizer.cpp src/cloud_ocr.cpp
+  PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
+set_source_files_properties(third_party/clipper.cpp PROPERTIES COMPILE_OPTIONS "/W0")
 
 # windowscodecs/ole32 back the WIC fallback in src/image_decode.h, which decodes the
 # formats the bundled OpenCV has no codec for (WebP, TIFF, HEIC).
@@ -69,18 +76,19 @@ target_compile_definitions(table_rec_gui PRIVATE UNICODE _UNICODE NOMINMAX)
 # that would collide with the zlib.lib OpenCV already links.
 if (MSVC)
   set_source_files_properties(third_party/miniz/miniz.c third_party/microtar/microtar.c
-    PROPERTIES COMPILE_OPTIONS "/D_CRT_SECURE_NO_WARNINGS")
+    PROPERTIES COMPILE_OPTIONS "/W0")
 endif()
 set_source_files_properties(third_party/miniz/miniz.c
   PROPERTIES COMPILE_DEFINITIONS "MINIZ_NO_ZLIB_APIS")
-target_compile_options(table_rec_gui PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+set_source_files_properties(src/gui.cpp src/model_fetch.cpp
+  PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
 target_link_libraries(table_rec_gui PRIVATE
   table_rec_core
   user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs crypt32)
 
 # Both exes embed resources/app.manifest via app.rc; suppress the linker's own manifest.
 if (MSVC)
-  set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "/MANIFEST:NO")
+  set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "/MANIFEST:NO /WX")
 endif()
 
 # mkldnn.dll imports VCOMP140.DLL (the MSVC OpenMP runtime) from the VC++ Redistributable,

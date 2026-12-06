@@ -6,7 +6,13 @@
 #include <string>
 #include <vector>
 
+// Paddle's headers are not /W4-clean (C4251 dllexport of STL members, unused parameters
+// in inline stubs, an int narrowing in AnalysisConfig). They are external, so their
+// warnings are silenced rather than suppressed for our own code.
+#pragma warning(push, 0)
 #include "paddle_inference_api.h"
+#pragma warning(pop)
+
 #include "win_path.h"
 
 namespace tr {

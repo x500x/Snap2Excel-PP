@@ -238,7 +238,7 @@ inline double boxScoreFast(const cv::Mat& pred, const std::vector<cv::Point2f>& 
 }
 
 // DBPostProcess::boxes_from_bitmap
-inline std::vector<std::vector<cv::Point>> dbPostprocess(const cv::Mat& pred, const DetResizeResult& rr,
+inline std::vector<std::vector<cv::Point>> dbPostprocess(const cv::Mat& pred,
                                                          const DetConfig& cfg, int srcW, int srcH,
                                                          std::vector<double>* scores) {
   cv::Mat bitmap = pred > cfg.thresh;
@@ -371,7 +371,7 @@ class DetModel {
     int oh = out.shape[2], ow = out.shape[3];
     // Wrap the output buffer instead of copying the whole probability map.
     cv::Mat pred(oh, ow, CV_32FC1, out.data.data());
-    return dbPostprocess(pred, rr, cfg_, bgr.cols, bgr.rows, scores);
+    return dbPostprocess(pred, cfg_, bgr.cols, bgr.rows, scores);
   }
 
  private:
