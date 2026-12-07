@@ -49,7 +49,8 @@
 | 环节 | 能力 |
 | --- | --- |
 | **输入** | 拖拽、打开文件、`Ctrl+V` 粘贴截图、全局快捷键读取剪贴板；支持 PNG / JPG / BMP / WebP / TIFF / HEIC（需系统已安装解码器），自动应用 EXIF 方向。 |
-| **识别** | 有线 / 无线表格自动分类；文本检测 + 识别；表格结构 `SLANet_plus`；RT-DETR 单元格检测；合并单元格 `rowspan` / `colspan`；列宽 / 行高还原。 |
+| **识别** | 有线 / 无线表格自动分类；文本检测 + 识别；表格结构 `SLANet_plus`；RT-DETR 单元格检测；合并单元格 `rowspan` / `colspan`；列宽 / 行高还原；超宽密集表格自动分栏重识别。 |
+| **已知限制** | 密集截图上 `PP-OCRv6_small_rec` 仍可能单字误识（例如「钦北区」→「饮北区」）；结构识别与分栏重识别不受影响。 |
 | **导出** | 导出 XLSX、一键写入 WPS、复制表格（TSV）、复制带合并信息的 HTML 表格；结果表可直接选中单元格复制。 |
 | **自动化** | CLI 支持单张、多张与路径清单批量识别；`--out-dir` 批量落盘；单张失败不中断整批；有失败时退出码为 `1`。 |
 | **部署** | 默认离线；可选云端 PP-OCRv6 / PP-OCRv5；模型按需自动下载、断点续传、SHA-256 校验；软件自动更新；系统托盘、单实例、卸载脚本。 |
@@ -427,6 +428,7 @@ Snap2Excel-PP/
 12. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
 13. **非 ASCII（中文）路径**：所有文件读写都经 `src/win_path.h` 的宽字符 Win32 API，不依赖进程代码页；OpenCV `imread` 改为读入字节后 `imdecode`；Paddle 用 `SetProgFile` / `SetParamsFile` 并传入 `CP_ACP` 编码的路径（两参数 `SetModel` 在 ANSI 编码的路径上会 fastfail，`SetModelBuffer` 在此预编译包中对 PIR 模型会段错误）；CLI 的 `argv` 按 `CP_ACP` 转成 UTF-8。程序仍内嵌 `<activeCodePage>UTF-8</activeCodePage>` manifest（Windows 10 1803+ 生效），此时 `CP_ACP` 即 UTF-8，上述转换退化为无操作。
 14. **WebP / TIFF 解码回退**：随包 OpenCV 5.0.0 只编译了 JPEG / PNG 解码器（`cvconfig.h` 中无 `HAVE_TIFF` / `HAVE_WEBP`），而 GUI 预览走 WIC，能显示 WebP / TIFF。若识别阶段只调用 `cv::imdecode`，用户会看到预览正常、识别却报「无法读取图片」。`src/image_decode.h` 在 `imdecode` 返回空时回退到 WIC（`IWICImagingFactory` + `GUID_WICPixelFormat24bppBGR`），并按 `System.Photo.Orientation` 应用 EXIF 方向，与 OpenCV 的默认行为一致。WIC 需要 COM，GUI 的工作线程未初始化 COM，因此解码时用 `CoInitializeEx(COINIT_MULTITHREADED)` 自行初始化（`RPC_E_CHANGED_MODE` 时不反初始化）。
+15. **超宽密集表格的分栏重识别**：`SLANet_plus` 会把输入长边缩放到 488 px；对 1200×850、约 43 行的宽表，每行只剩约 8 px，相邻行会被合并（43 行只识别出 28 行，多行文字挤进同一格）。当表格为有线表、列数 ≥ 9，且整图结构行数明显少于 OCR 文本行数（低于 82%）时，程序沿检测到的竖线把图片切成每段约 5 列的窄条分别识别，再按列拼接；被切断的左上角跨列标题用整图 OCR 结果补回文字。只有各段行数一致、且拼接结果比原结果至少多 2 行时才采用，普通表格不受影响。
 
 </details>
 
