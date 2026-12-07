@@ -5088,10 +5088,10 @@ void removeTrayIcon() {
 
 void showTrayBalloon(const std::wstring& title, const std::wstring& msg) {
   if (!g->trayAdded) return;
-  // Only notify in the tray state. While the window is on screen (including when merely
-  // minimized to the taskbar, where it still owns a taskbar button) the user can already see
-  // the app, so a balloon would only duplicate the info bar.
-  if (g->hwnd && IsWindowVisible(g->hwnd)) return;
+  // Notify when the window is hidden in the tray or minimized to the taskbar: in both states
+  // the in-window progress/info bar is not visible. A normal on-screen window already shows
+  // it, so a balloon there would only duplicate the info bar.
+  if (g->hwnd && IsWindowVisible(g->hwnd) && !IsIconic(g->hwnd)) return;
   NOTIFYICONDATAW& nid = g->trayIcon;
   nid.uFlags = NIF_INFO;
   nid.dwInfoFlags = NIIF_INFO;
