@@ -8,7 +8,6 @@
 #endif
 #include <windows.h>
 
-#include <winhttp.h>
 #include <wincrypt.h>
 
 #include <algorithm>
@@ -26,6 +25,7 @@
 #include "miniz/miniz.h"
 #include "microtar/microtar.h"
 
+#include "mirror_fetch.h"
 #include "nlohmann/json.hpp"
 #include "win_path.h"
 #include "../resources/resource.h"
@@ -98,159 +98,6 @@ bool iequalsAscii(const std::string& a, const std::string& b) {
     if (ca != cb) return false;
   }
   return true;
-}
-
-// GET `url` into `destPath`, reporting download progress. Cancellable. When `resumable`
-// is set and a partial file is already on disk, the transfer continues from where it
-// stopped via an HTTP Range request (a server that ignores Range restarts it instead);
-// on failure the partial file is kept so a later attempt can resume.
-bool httpDownload(const std::wstring& url, const std::wstring& destPath,
-                  const std::atomic<bool>* cancel, const std::function<void(int)>& onPct,
-                  std::wstring& error, bool quick = false, bool resumable = false) {
-  URL_COMPONENTS uc{};
-  uc.dwStructSize = sizeof(uc);
-  uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = (DWORD)-1;
-  if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) {
-    error = L"模型下载地址无效";
-    return false;
-  }
-  std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-  std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
-  if (uc.dwExtraInfoLength) path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-
-  HINTERNET session = WinHttpOpen(L"Snap2Excel-PP/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!session) {
-    error = L"网络初始化失败";
-    return false;
-  }
-  // Model tars are large; the tiny config assets use short timeouts so shutdown (which
-  // joins the update thread) never waits long on a stalled socket.
-  WinHttpSetTimeouts(session, quick ? 5000 : 30000, quick ? 5000 : 30000,
-                     quick ? 5000 : 60000, quick ? 10000 : 120000);
-
-  bool ok = false;
-  for (;;) {
-    HINTERNET connect = WinHttpConnect(session, host.c_str(), uc.nPort, 0);
-    if (!connect) {
-      error = L"无法连接模型服务器";
-      break;
-    }
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET request = WinHttpOpenRequest(connect, L"GET", path.c_str(), nullptr,
-                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                           flags);
-    if (!request) {
-      WinHttpCloseHandle(connect);
-      error = L"无法创建下载请求";
-      break;
-    }
-    // Follow HTTPS redirects (GitHub's /releases/latest/download/<asset> 302s to the
-    // objects host), but never downgrade to plain HTTP.
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-
-    // Continue an interrupted transfer from the byte offset already on disk.
-    long long resumeFrom = 0;
-    if (resumable) fileSizeOf(destPath, resumeFrom);
-    if (resumeFrom > 0) {
-      const std::wstring range = L"Range: bytes=" + std::to_wstring(resumeFrom) + L"-\r\n";
-      WinHttpAddRequestHeaders(request, range.c_str(), (DWORD)-1L,
-                               WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    }
-
-    const bool sent = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                         WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                      WinHttpReceiveResponse(request, nullptr);
-
-    DWORD status = 0, statusLen = sizeof(status);
-    if (sent)
-      WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                          WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen,
-                          WINHTTP_NO_HEADER_INDEX);
-    // 206 means the server honoured the range; 200 means it ignored it and sent the whole
-    // file, so the partial copy must be discarded rather than appended to.
-    const bool partial = resumeFrom > 0 && status == 206;
-    if (sent && status == 416) {
-      // The partial file is already at least as long as the remote one. Report success and
-      // let the caller's size/SHA-256 check decide; a bad prefix is deleted and retried
-      // there, which avoids re-downloading a large file that may well be complete.
-      WinHttpCloseHandle(request);
-      WinHttpCloseHandle(connect);
-      ok = true;
-      break;
-    }
-    if (!sent || (status != 200 && !partial)) {
-      WinHttpCloseHandle(request);
-      WinHttpCloseHandle(connect);
-      error = sent ? L"模型下载失败（HTTP " + std::to_wstring(status) + L"）"
-                   : L"模型下载请求失败（网络错误）";
-      break;
-    }
-
-    unsigned long long total = 0;
-    DWORD clen = 0, clenLen = sizeof(clen);
-    if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &clen, &clenLen, WINHTTP_NO_HEADER_INDEX))
-      total = partial ? (unsigned long long)resumeFrom + clen : clen;
-
-    HANDLE file = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                              partial ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-      WinHttpCloseHandle(request);
-      WinHttpCloseHandle(connect);
-      error = L"无法写入模型文件（磁盘/权限？）";
-      break;
-    }
-    if (partial) {
-      LARGE_INTEGER off{};
-      off.QuadPart = resumeFrom;
-      if (!SetFilePointerEx(file, off, nullptr, FILE_BEGIN)) {
-        CloseHandle(file);
-        WinHttpCloseHandle(request);
-        WinHttpCloseHandle(connect);
-        error = L"无法写入模型文件（磁盘/权限？）";
-        break;
-      }
-    }
-
-    std::vector<BYTE> buf(1 << 16);
-    unsigned long long received = partial ? (unsigned long long)resumeFrom : 0;
-    bool good = true;
-    for (;;) {
-      if (cancel && cancel->load()) {
-        error = L"已取消";
-        good = false;
-        break;
-      }
-      DWORD read = 0;
-      if (!WinHttpReadData(request, buf.data(), (DWORD)buf.size(), &read)) {
-        error = L"模型下载中断（网络错误）";
-        good = false;
-        break;
-      }
-      if (read == 0) break;  // done
-      DWORD written = 0;
-      if (!WriteFile(file, buf.data(), read, &written, nullptr) || written != read) {
-        error = L"写入模型文件失败";
-        good = false;
-        break;
-      }
-      received += read;
-      if (onPct) onPct(total ? (int)(received * 100 / total) : -1);
-    }
-    CloseHandle(file);
-    WinHttpCloseHandle(request);
-    WinHttpCloseHandle(connect);
-    if (good) ok = true;
-    break;
-  }
-  WinHttpCloseHandle(session);
-  // A resumable partial transfer is kept so the next attempt can continue it; anything
-  // else that failed is a corrupt or unwanted file and is removed.
-  if (!ok && !resumable) DeleteFileW(destPath.c_str());
-  return ok;
 }
 
 void removeTree(const std::wstring& dir) {
@@ -709,7 +556,7 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
     const std::wstring tmp = dir + L"\\" + wAsset + L".tmp";
 
     std::wstring dlError;
-    if (!httpDownload(url, tmp, cancel, nullptr, dlError, /*quick=*/true)) {
+    if (!httpDownloadAccelerated(url, tmp, cancel, nullptr, dlError, /*quick=*/true)) {
       DeleteFileW(tmp.c_str());
       if (cancel && cancel->load()) break;
       error = L"下载 " + wAsset + L" 失败：" + (dlError.empty() ? L"网络错误" : dlError);
@@ -785,7 +632,8 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   // 1) Fetch and parse the software manifest (version + zip asset + sha256).
   const std::wstring manifestTmp = updateDir + L"\\" + widen(manifestAsset) + L".tmp";
   std::wstring dlError;
-  if (!httpDownload(base + widen(manifestAsset), manifestTmp, cancel, nullptr, dlError, true)) {
+  if (!httpDownloadAccelerated(base + widen(manifestAsset), manifestTmp, cancel, nullptr,
+                               dlError, true)) {
     DeleteFileW(manifestTmp.c_str());
     if (cancel && cancel->load()) return false;
     error = L"无法下载更新清单：" + (dlError.empty() ? L"网络错误" : dlError);
@@ -821,7 +669,8 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     return false;
   }
   const std::wstring zipTmp = updateDir + L"\\package-" + widen(expected.substr(0, 16)) + L".zip";
-  if (!httpDownload(base + widen(m.zip), zipTmp, cancel, nullptr, dlError, false, true)) {
+  if (!httpDownloadAccelerated(base + widen(m.zip), zipTmp, cancel, nullptr, dlError, false,
+                               true)) {
     if (cancel && cancel->load()) return false;
     error = L"更新包下载失败：" + (dlError.empty() ? L"网络错误" : dlError);
     return false;
@@ -872,8 +721,10 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   // Drop any partial downloads left from other releases; they can never be resumed
   // against this one. This release's own archive was already deleted after extraction.
   WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW((updateDir + L"\\package-*.zip").c_str(), &fd);
-  if (h != INVALID_HANDLE_VALUE) {
+  for (const wchar_t* pattern :
+       {L"\\package-*.zip", L"\\package-*.zip.part*", L"\\package-*.zip.assembling"}) {
+    HANDLE h = FindFirstFileW((updateDir + pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) continue;
     do {
       DeleteFileW((updateDir + L"\\" + fd.cFileName).c_str());
     } while (FindNextFileW(h, &fd));
@@ -994,7 +845,7 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
         if (resuming && spec->size > 0)
           startPct = (int)std::min(99LL, partialBytes * 100 / spec->size);
         if (progress) progress(startPct, verb + label);
-        bool ok = httpDownload(widen(url), tarPath, cancel,
+        bool ok = httpDownloadAccelerated(widen(url), tarPath, cancel,
                                [&](int pct) {
                                  if (progress && pct >= 0) progress(pct, verb + label);
                                },

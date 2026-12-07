@@ -66,7 +66,7 @@ target_link_libraries(table_rec PRIVATE table_rec_core)
 # Win32 + Direct2D GUI. app.rc embeds resources/app.ico (icon) and resources/models.json
 # (the on-demand model downloader manifest).
 add_executable(table_rec_gui WIN32
-  src/gui.cpp src/model_fetch.cpp
+  src/gui.cpp src/model_fetch.cpp src/mirror_fetch.cpp
   third_party/miniz/miniz.c third_party/microtar/microtar.c
   resources/app.rc)
 set_target_properties(table_rec_gui PROPERTIES OUTPUT_NAME "Snap2Excel-PP")
@@ -80,7 +80,7 @@ if (MSVC)
 endif()
 set_source_files_properties(third_party/miniz/miniz.c
   PROPERTIES COMPILE_DEFINITIONS "MINIZ_NO_ZLIB_APIS")
-set_source_files_properties(src/gui.cpp src/model_fetch.cpp
+set_source_files_properties(src/gui.cpp src/model_fetch.cpp src/mirror_fetch.cpp
   PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
 target_link_libraries(table_rec_gui PRIVATE
   table_rec_core
