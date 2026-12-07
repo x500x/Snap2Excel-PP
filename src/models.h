@@ -7,13 +7,17 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "clipper.hpp"
 #include "engine.h"
+#include "profile.h"
 #include "yaml_lite.h"
 
 namespace tr {
@@ -301,29 +305,25 @@ struct RecConfig {
   std::vector<std::string> dict;  // character_dict from yml (no blank, no space)
 };
 
+// Padded tensor width (imgW) recPreprocessOne uses for this crop.
+inline int recPaddedWidth(const cv::Mat& bgr, const RecConfig& cfg) {
+  double whRatio = bgr.cols * 1.0 / bgr.rows;
+  double maxWhRatio = std::max((double)cfg.imgW / cfg.imgH, whRatio);
+  int imgW = (int)(cfg.imgH * maxWhRatio);
+  return std::min(imgW, cfg.maxImgW);
+}
+
 // OCRReisizeNormImg::resize_norm_img
 inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg) {
-  int imgC = cfg.imgC, imgH = cfg.imgH, imgW = cfg.imgW;
+  int imgC = cfg.imgC, imgH = cfg.imgH;
+  int imgW = recPaddedWidth(bgr, cfg);
   int h = bgr.rows, w = bgr.cols;
-  double whRatio = w * 1.0 / h;
-  double maxWhRatio = (double)imgW / imgH;
-  maxWhRatio = std::max(maxWhRatio, whRatio);
-  imgW = (int)(imgH * maxWhRatio);
 
+  // recPaddedWidth already clamps to maxImgW, so the content is never wider than it.
   cv::Mat resized;
-  int resizedW;
-  if (imgW > cfg.maxImgW) {
-    cv::resize(bgr, resized, cv::Size(cfg.maxImgW, imgH));
-    resizedW = cfg.maxImgW;
-    imgW = cfg.maxImgW;
-  } else {
-    double ratio = w / (double)h;
-    if ((int)std::ceil(imgH * ratio) > imgW)
-      resizedW = imgW;
-    else
-      resizedW = (int)std::ceil(imgH * ratio);
-    cv::resize(bgr, resized, cv::Size(resizedW, imgH));
-  }
+  const double ratio = w / (double)h;
+  const int resizedW = (int)std::ceil(imgH * ratio) > imgW ? imgW : (int)std::ceil(imgH * ratio);
+  cv::resize(bgr, resized, cv::Size(resizedW, imgH));
 
   // (x / 255 - 0.5) / 0.5, in float32 exactly as the Python reference does it. Writing
   // one channel at a time into the tensor avoids a full float32 HWC copy of the crop.
@@ -353,7 +353,8 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg) {
 // ---------------------------------------------------------------------------
 class DetModel {
  public:
-  DetModel(const std::string& dir) : eng_(dir) {
+  explicit DetModel(const std::string& dir, EngineOptions opt = EngineOptions{})
+      : eng_(dir, opt) {
     YamlPtr y = loadYaml(dir + "/inference.yml");
     const auto& pp = y->at("PostProcess");
     cfg_.thresh = pp.has("thresh") ? pp.at("thresh").num() : 0.3;
@@ -414,7 +415,8 @@ inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts)
 
 class RecModel {
  public:
-  RecModel(const std::string& dir) : eng_(dir) {
+  explicit RecModel(const std::string& dir, EngineOptions opt = EngineOptions{})
+      : eng_(dir, opt) {
     YamlPtr y = loadYaml(dir + "/inference.yml");
     const auto& pp = y->at("PostProcess");
     const auto& cd = pp.at("character_dict");
@@ -440,17 +442,15 @@ class RecModel {
     double score = 0;
   };
 
-  Result recognize(const cv::Mat& crop) {
-    Tensor in = recPreprocessOne(crop, cfg_);
-    Tensor out = eng_.runSingle(in);
-    int T = out.shape[1], C = out.shape[2];
+  // Greedy CTC decode of one (T, C) row of the output tensor.
+  Result decodeRow(const float* data, int T, int C) const {
     std::vector<int> idx(T);
     std::vector<double> prob(T);
     for (int t = 0; t < T; ++t) {
       int best = 0;
-      float bestv = out.data[(size_t)t * C];
+      float bestv = data[(size_t)t * C];
       for (int c = 1; c < C; ++c) {
-        float v = out.data[(size_t)t * C + c];
+        float v = data[(size_t)t * C + c];
         if (v > bestv) { bestv = v; best = c; }
       }
       idx[t] = best;
@@ -463,22 +463,86 @@ class RecModel {
       if (idx[t] == 0) continue;
       sel.push_back(t);
     }
-    std::string text;
+    Result r;
     double sum = 0;
     for (int t : sel) {
-      text += chars_[idx[t]];
+      r.text += chars_[idx[t]];
       sum += prob[t];
     }
-    Result r;
-    r.text = text;
     r.score = sel.empty() ? 0.0 : sum / (double)sel.size();
     return r;
   }
+
+  Result recognize(const cv::Mat& crop) {
+    Tensor in = recPreprocessOne(crop, cfg_);
+    Tensor out = eng_.runSingle(in);
+    return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
+  }
+
+  // Recognizes crops concurrently on predictor clones. Each crop still goes through
+  // recPreprocessOne as a batch of one, so the result is bit-identical to calling
+  // recognize() sequentially. (A real mini-batch was measured slower: Paddle's batched
+  // conv over a mostly-zero padded row wastes more work than it saves.) `cancel` is
+  // polled before each item is claimed; a set flag stops the workers and returns an
+  // empty vector. Returns results in input order.
+  std::vector<Result> recognizeMany(const std::vector<cv::Mat>& crops,
+                                    const std::atomic<bool>* cancel,
+                                    const std::function<void(int, int)>& onProgress = nullptr) {
+    const int total = (int)crops.size();
+    std::vector<Result> out((size_t)total);
+    if (total == 0) return out;
+
+    const int workers = std::min(total, std::max(1, workers_));
+    if (workers == 1) {
+      for (int i = 0; i < total; ++i) {
+        if (cancel && cancel->load()) return {};
+        out[(size_t)i] = recognize(crops[(size_t)i]);
+        if (onProgress) onProgress(i + 1, total);
+      }
+      return out;
+    }
+
+    while ((int)clones_.size() < workers - 1) clones_.push_back(eng_.clone());
+
+    std::atomic<int> next{0};
+    std::atomic<int> done{0};
+    std::atomic<bool> aborted{false};
+    auto worker = [&](int wi) {
+      // Worker 0 uses the original predictor; the rest use the clones.
+      Engine* eng = wi == 0 ? &eng_ : &clones_[(size_t)wi - 1];
+      for (;;) {
+        if (cancel && cancel->load()) {
+          aborted = true;
+          return;
+        }
+        const int i = next.fetch_add(1);
+        if (i >= total) return;
+        Tensor in = recPreprocessOne(crops[(size_t)i], cfg_);
+        Tensor res = eng->runSingle(in);
+        out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
+        const int d = ++done;
+        if (onProgress) onProgress(d, total);
+      }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)workers - 1);
+    for (int wi = 1; wi < workers; ++wi) threads.emplace_back(worker, wi);
+    worker(0);
+    for (auto& t : threads) t.join();
+    if (aborted) return {};
+    return out;
+  }
+
+  // Number of concurrent recognition workers. Clones share the loaded weights but each
+  // needs its own activation buffers, so this is kept small relative to the core count.
+  void setWorkers(int n) { workers_ = std::max(1, n); }
 
  private:
   Engine eng_;
   RecConfig cfg_;
   std::vector<std::string> chars_;
+  int workers_ = 1;
+  std::vector<Engine> clones_;  // created on first use by recognizeMany
 };
 
 // ---------------------------------------------------------------------------
@@ -491,7 +555,8 @@ struct StructResult {
 
 class StructModel {
  public:
-  StructModel(const std::string& dir) : eng_(dir) {
+  explicit StructModel(const std::string& dir, EngineOptions opt = EngineOptions{})
+      : eng_(dir, opt) {
     YamlPtr y = loadYaml(dir + "/inference.yml");
     name_ = y->at("Global").at("model_name").str();
     int maxLen = 488;

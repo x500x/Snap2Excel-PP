@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "models.h"
+#include "profile.h"
 
 namespace tr {
 
@@ -22,7 +23,8 @@ namespace tr {
 // ---------------------------------------------------------------------------
 class ClsModel {
  public:
-  ClsModel(const std::string& dir) : eng_(dir) {
+  explicit ClsModel(const std::string& dir, EngineOptions opt = EngineOptions{})
+      : eng_(dir, opt) {
     YamlPtr y = loadYaml(dir + "/inference.yml");
     const auto& pp = y->at("PostProcess").at("Topk");
     if (pp.has("label_list"))
@@ -82,7 +84,8 @@ class ClsModel {
 // ---------------------------------------------------------------------------
 class CellDetModel {
  public:
-  CellDetModel(const std::string& dir) : eng_(dir) {
+  explicit CellDetModel(const std::string& dir, EngineOptions opt = EngineOptions{})
+      : eng_(dir, opt) {
     YamlPtr y = loadYaml(dir + "/inference.yml");
     if (y->has("label_list"))
       for (const auto& e : y->at("label_list").seq) labels_.push_back(e->str());
@@ -181,15 +184,23 @@ class OcrPipeline {
   // two are constructed one after the other and never alive at once: detection's
   // activation tensors are the largest transient in the whole pipeline, so the
   // recognizer's weights must not be resident while it runs.
-  OcrPipeline(const std::string& detDir, const std::string& recDir, bool reuseModels = false)
-      : detDir_(detDir), recDir_(recDir), reuseModels_(reuseModels) {}
+  OcrPipeline(const std::string& detDir, const std::string& recDir, bool reuseModels = false,
+              EngineOptions detOpt = EngineOptions{}, EngineOptions recOpt = EngineOptions{})
+      : detDir_(detDir),
+        recDir_(recDir),
+        reuseModels_(reuseModels),
+        detOpt_(detOpt),
+        recOpt_(recOpt) {}
 
   std::vector<OcrBox> run(const cv::Mat& bgr,
                           const std::function<void(int done, int total)>& onRecProgress = nullptr,
                           const std::atomic<bool>* cancel = nullptr) {
     std::vector<std::vector<cv::Point>> polys;
     {
-      if (!det_) det_ = std::make_unique<DetModel>(detDir_);
+      if (!det_) {
+        StageTimer lt("load_det");
+        det_ = std::make_unique<DetModel>(detDir_, detOpt_);
+      }
       // Effective params from table_recognition_v2.yaml GeneralOCR TextDetection.
       det_->config().limitSideLen = 960;
       det_->config().limitType = "max";
@@ -198,7 +209,10 @@ class OcrPipeline {
       det_->config().boxThresh = 0.4;
       det_->config().unclipRatio = 1.5;
       std::vector<double> scores;
-      polys = det_->run(bgr, &scores);
+      {
+        StageTimer rt("run_det");
+        polys = det_->run(bgr, &scores);
+      }
       if (!reuseModels_) det_.reset();
     }
     if (cancel && cancel->load()) return {};
@@ -220,17 +234,39 @@ class OcrPipeline {
     if (onRecProgress) onRecProgress(0, total);
     if (cancel && cancel->load()) return {};
 
-    if (!rec_) rec_ = std::make_unique<RecModel>(recDir_);
+    if (!rec_) {
+      StageTimer lt("load_rec");
+      // Recognition is a stream of many tiny crops: one crop under-utilizes the CPU, so
+      // throughput comes from running several crops at once on predictor clones rather
+      // than from intra-op threads (which add OMP dispatch overhead per 48-px crop).
+      // Each clone is therefore single-threaded, and the number of clones scales with
+      // the physical cores.
+      const int cores = recOpt_.threads > 0 ? recOpt_.threads : detectPhysicalCores();
+      const int workers = std::clamp(cores * 2, 1, 8);
+      EngineOptions opt = recOpt_;
+      opt.threads = 1;
+      rec_ = std::make_unique<RecModel>(recDir_, opt);
+      rec_->setWorkers(workers);
+    }
     std::vector<RecModel::Result> results(polys.size());
-    int done = 0;
-    for (const auto& it : order) {
-      if (cancel && cancel->load()) {
+    {
+      StageTimer rt("run_rec");
+      rt.note("boxes=" + std::to_string(total));
+      // Crops are recognized in parallel by predictor clones. Each item is still a
+      // batch-of-one through recPreprocessOne, so every crop's input tensor (and thus
+      // its output) is identical to the sequential path.
+      std::vector<cv::Mat> orderedCrops;
+      orderedCrops.reserve((size_t)total);
+      for (const auto& it : order) orderedCrops.push_back(crops[it.idx]);
+      std::vector<RecModel::Result> ordered = rec_->recognizeMany(
+          orderedCrops, cancel, [&](int done, int all) {
+            if (onRecProgress) onRecProgress(done, all);
+          });
+      if (ordered.empty() && total > 0) {
         if (!reuseModels_) rec_.reset();
         return {};
       }
-      results[it.idx] = rec_->recognize(crops[it.idx]);
-      ++done;
-      if (onRecProgress) onRecProgress(done, total);
+      for (int k = 0; k < total; ++k) results[order[k].idx] = std::move(ordered[(size_t)k]);
     }
     if (!reuseModels_) rec_.reset();
 
@@ -257,6 +293,8 @@ class OcrPipeline {
   std::string detDir_;
   std::string recDir_;
   bool reuseModels_ = false;
+  EngineOptions detOpt_;
+  EngineOptions recOpt_;
   std::unique_ptr<DetModel> det_;
   std::unique_ptr<RecModel> rec_;
 };

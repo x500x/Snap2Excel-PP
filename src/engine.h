@@ -1,9 +1,12 @@
 #pragma once
 // Thin RAII wrapper around Paddle Inference (PIR / inference.json + inference.pdiparams).
+#include <algorithm>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Paddle's headers are not /W4-clean (C4251 dllexport of STL members, unused parameters
@@ -16,6 +19,48 @@
 #include "win_path.h"
 
 namespace tr {
+
+// Physical core count. Hyperthreads do not help Paddle's OMP pool on the CPUs this
+// targets (a 4-core/8-thread laptop), and oversubscribing it only adds contention.
+inline int detectPhysicalCores() {
+  DWORD len = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+  if (len > 0) {
+    std::vector<char> buf(len);
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                         reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+                                             buf.data()),
+                                         &len)) {
+      int count = 0;
+      for (DWORD off = 0; off < len;) {
+        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (e->Relationship == RelationProcessorCore) ++count;
+        off += e->Size;
+      }
+      if (count > 0) return count;
+    }
+  }
+  const unsigned hw = std::thread::hardware_concurrency();
+  return (int)std::max(1u, hw / 2);
+}
+
+// Per-model engine configuration. `enableOnednn` is opt-in per model so a model whose
+// FP32 output drifts under oneDNN's reordered accumulation can be left on the reference
+// path; threads = 0 means "use every physical core".
+struct EngineOptions {
+  int threads = 0;              // 0 = every physical core
+  bool enableOnednn = false;
+  int onednnCacheCapacity = 100;  // dynamic-shape primitives kept before re-JIT
+};
+
+// Per-model engine settings, filled in by the recognizer.
+struct ModelEngineOptions {
+  EngineOptions det;
+  EngineOptions rec;
+  EngineOptions cls;
+  EngineOptions structure;
+  EngineOptions cell;
+};
 
 struct Tensor {
   std::vector<int> shape;
@@ -32,7 +77,7 @@ struct Tensor {
 
 class Engine {
  public:
-  Engine(const std::string& modelDir, int threads = 10) {
+  explicit Engine(const std::string& modelDir, EngineOptions opt = EngineOptions{}) {
     // Paddle reports a missing model as a raw JSON parse error, so fail with a
     // message that says which directory is missing. Existence is checked through the
     // wide API so a non-ASCII directory such as "E:\表\..." is not mistaken for a
@@ -60,14 +105,27 @@ class Engine {
     cfg.SetProgFile(toActiveCodePage(jsonPath));
     cfg.SetParamsFile(toActiveCodePage(paramsPath));
     cfg.DisableGpu();
-    cfg.DisableONEDNN();
-    cfg.SetCpuMathLibraryNumThreads(threads);
+    const int numThreads = opt.threads > 0 ? opt.threads : detectPhysicalCores();
+    cfg.SetCpuMathLibraryNumThreads(numThreads);
+    if (opt.enableOnednn) {
+      cfg.EnableONEDNN();
+      cfg.SetOnednnCacheCapacity(opt.onednnCacheCapacity);
+    } else {
+      cfg.DisableONEDNN();
+    }
     cfg.SwitchIrOptim(true);
     cfg.EnableNewIR(true);
     cfg.EnableNewExecutor(true);
     cfg.SetOptimizationLevel(3);
     cfg.DisableGlogInfo();
-    pred_ = paddle_infer::CreatePredictor(cfg);
+    // Paddle's PIR op registry is process-global and not thread-safe: two predictors
+    // built at the same time abort with "Interface: id is already registered. inset
+    // failed". Concurrent branches may each load a model, so construction is serialized.
+    {
+      static std::mutex createMutex;
+      std::lock_guard<std::mutex> lock(createMutex);
+      pred_ = paddle_infer::CreatePredictor(cfg);
+    }
     // Paddle reports an unloadable model by returning nullptr (and logging), not by
     // throwing; without this check the next run() dereferences a null predictor.
     if (!pred_)
@@ -116,6 +174,16 @@ class Engine {
     int64_t n = 1;
     for (int d : shape) n *= d;
     return n;
+  }
+
+  // Shares the loaded model weights with this predictor and allocates its own activation
+  // buffers, so several clones can run concurrently. The clone inherits this predictor's
+  // intra-op thread count (Paddle exposes no per-predictor override), so the caller
+  // splits the core budget when it constructs the original.
+  Engine clone() const {
+    Engine e(*this);
+    e.pred_ = pred_->Clone();
+    return e;
   }
 
  private:

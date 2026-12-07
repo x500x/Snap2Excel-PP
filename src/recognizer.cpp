@@ -5,12 +5,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 #include "cloud_ocr.h"
 #include "image_decode.h"
 #include "pipeline.h"
+#include "profile.h"
 #include "runtime_check.h"
 #include "tencent_ocr.h"
 #include "win_path.h"
@@ -22,6 +25,7 @@ struct Recognizer::Impl {
   ModelDirs dirs;
   ProvisionFn provision;
   bool reuseModels = false;
+  ModelEngineOptions engineOpts;
   // Populated only when reuseModels is set; run() is const, so these are mutable.
   // At most one cell detector is kept: a batch that mixes wired and wireless tables
   // reloads it when the table type changes rather than holding both 123 MB models.
@@ -54,11 +58,65 @@ struct Recognizer::Impl {
                                   int* matchedOcrCount) const;
 };
 
+namespace {
+// oneDNN is off for every model by default. The det, struct and cell models abort with
+// "ConvertPirAttribute2RuntimeAttribute not support [ArrayAttribute<DoubleAttribute>]"
+// in Paddle Inference 3.3.1's PIR oneDNN executor, and for rec it is slower than the
+// clone-based parallel path (oneDNN serializes better than it parallelizes tiny crops).
+// SNAP2EXCEL_ONEDNN="rec" re-enables it per model for measurement; "none"/"all" are
+// also accepted.
+ModelEngineOptions defaultEngineOptions() {
+  ModelEngineOptions o;
+  const char* env = std::getenv("SNAP2EXCEL_ONEDNN");
+  if (!env || !*env) return o;  // oneDNN off by default: the clone-based rec path is faster
+  const std::string list = env;
+  auto has = [&](const char* name) {
+    if (list == "all") return true;
+    const std::string needle = std::string(",") + name + ",";
+    return ("," + list + ",").find(needle) != std::string::npos;
+  };
+  if (list == "none") return o;
+  o.det.enableOnednn = has("det");
+  o.rec.enableOnednn = has("rec");
+  o.cls.enableOnednn = has("cls");
+  o.structure.enableOnednn = has("struct");
+  o.cell.enableOnednn = has("cell");
+  return o;
+}
+}  // namespace
+
 Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseModels)
     : impl_(std::make_shared<Impl>()) {
   impl_->dirs = dirs;
   impl_->provision = std::move(provision);
   impl_->reuseModels = reuseModels;
+  impl_->engineOpts = defaultEngineOptions();
+  // When the OCR and table branches run concurrently they share the core budget: the
+  // OCR branch keeps the full core count for its recognizer workers, while the table
+  // branch (det/cls/struct/cell) gets half. det and cell barely scale past two threads
+  // (they are memory-bandwidth bound), so halving them costs almost nothing.
+  const bool parallel = detectPhysicalCores() >= 4 && !dirs.useCloudOcr && !dirs.useTencentOcr;
+  if (parallel) {
+    const int half = std::max(1, detectPhysicalCores() / 2);
+    if (impl_->engineOpts.det.threads == 0) impl_->engineOpts.det.threads = half;
+    if (impl_->engineOpts.cls.threads == 0) impl_->engineOpts.cls.threads = half;
+    if (impl_->engineOpts.structure.threads == 0) impl_->engineOpts.structure.threads = half;
+    if (impl_->engineOpts.cell.threads == 0) impl_->engineOpts.cell.threads = half;
+  }
+}
+
+void Recognizer::releaseModels() const {
+  impl_->ocr.reset();
+  impl_->cls.reset();
+  impl_->structure.reset();
+  impl_->cell.reset();
+  impl_->cellDir_.clear();
+}
+
+const ModelDirs& Recognizer::dirs() const { return impl_->dirs; }
+
+void Recognizer::setProvision(ProvisionFn provision) {
+  impl_->provision = std::move(provision);
 }
 
 namespace {
@@ -429,7 +487,11 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
   // process code page, failing on non-ASCII names such as "E:\表\图.png"), then decode with
   // a WIC fallback for the formats this OpenCV build has no codec for.
   std::wstring why;
-  cv::Mat bgr = decodeImageFile(imagePath, &why);
+  cv::Mat bgr;
+  {
+    StageTimer dt("decode_image");
+    bgr = decodeImageFile(imagePath, &why);
+  }
   if (bgr.empty())
     throw std::runtime_error("无法读取图片：" + narrowUtf8(why.empty() ? L"未知原因" : why));
   checkCancel(cancel);
@@ -453,73 +515,165 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
 
   TableResult result;
 
-  // OCR (det+rec) and the classifier are released as soon as they are done, so their
-  // activations never overlap the structure model. The structure and cell models now
-  // stay resident until the end of the function: the dense-table fallbacks below reuse
-  // them instead of reloading each one per column strip.
+  // The OCR branch (det+rec) and the table branch (cls -> struct -> cell) only read
+  // `bgr`, so they can run concurrently. On a machine with few cores they compete for
+  // the same threads, so concurrency is limited to >= 4 physical cores; cloud/tencent
+  // modes keep the serial path (cloud OCR is network-bound and reports its own progress).
+  const int physCores = detectPhysicalCores();
+  const bool parallelBranches = physCores >= 4 && !dirs.useCloudOcr && !dirs.useTencentOcr;
+
   std::vector<OcrBox> ocrBoxes;
-  if (dirs.useCloudOcr) {
-    report(8, L"准备云端识别…");
-    CloudOcr cloudOcr(dirs.cloudToken, dirs.cloudModel);
-    ocrBoxes = cloudOcr.run(bgr, progress, cancel);
-  } else {
-    report(8, L"正在检测文本区域…");
-    if (!ocr)
-      ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels);
-    int lastReportedPct = -1;
-    auto onRecProgress = [&](int done, int total) {
-      if (!progress) return;
-      const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
-      if (done == 0 || done == total || pct != lastReportedPct) {
-        lastReportedPct = pct;
-        if (total > 0) {
-          progress(pct, L"正在识别文本 (" + std::to_wstring(done) + L"/" +
-                            std::to_wstring(total) + L")");
-        } else {
-          progress(pct, L"文本识别完成");
+  StructResult structRes;
+  std::vector<Box> rawCells;
+  std::string tableCls;
+
+  // Set when the other concurrent branch has already failed, so this one stops at its
+  // next checkpoint instead of running a multi-second stage to completion.
+  std::atomic<bool> branchAbort{false};
+  auto checkBranch = [&] {
+    checkCancel(cancel);
+    if (branchAbort.load()) throw Cancelled();
+  };
+
+  // OCR branch: det + rec (or the cloud API).
+  auto runOcrBranch = [&](const std::function<void(int, const std::wstring&)>& ocrReport) {
+    if (dirs.useCloudOcr) {
+      ocrReport(8, L"准备云端识别…");
+      CloudOcr cloudOcr(dirs.cloudToken, dirs.cloudModel);
+      ocrBoxes = cloudOcr.run(bgr, ocrReport, cancel);
+    } else {
+      ocrReport(8, L"正在检测文本区域…");
+      if (!ocr)
+        ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                            engineOpts.rec);
+      int lastReportedPct = -1;
+      auto onRecProgress = [&](int done, int total) {
+        const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
+        if (done == 0 || done == total || pct != lastReportedPct) {
+          lastReportedPct = pct;
+          if (total > 0) {
+            ocrReport(pct, L"正在识别文本 (" + std::to_wstring(done) + L"/" +
+                               std::to_wstring(total) + L")");
+          } else {
+            ocrReport(pct, L"文本识别完成");
+          }
         }
-      }
+      };
+      ocrBoxes = ocr->run(bgr, onRecProgress, cancel);
+      if (!reuseModels) ocr.reset();
+    }
+  };
+
+  // Table branch: classification, then structure + cell detection for that type.
+  auto runTableBranch = [&](const std::function<void(int, const std::wstring&)>& tblReport) {
+    tblReport(56, L"正在判断表格类型…");
+    if (!cls) {
+      StageTimer lt("load_cls");
+      cls = std::make_unique<ClsModel>(dirs.tableCls, engineOpts.cls);
+    }
+    {
+      StageTimer rt("run_cls");
+      tableCls = cls->classify(bgr);
+    }
+    if (!reuseModels) cls.reset();
+    checkBranch();
+
+    tblReport(66, L"正在解析表格结构…");
+    if (!structure) {
+      StageTimer lt("load_struct");
+      structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+    }
+    {
+      StageTimer rt("run_struct");
+      structRes = structure->run(bgr);
+    }
+    checkBranch();
+
+    tblReport(80, L"正在检测单元格…");
+    // Only the cell detector for this table type is needed. Provision (download) it now
+    // that classification has told us which one it is, then load just that model.
+    const std::string& cellDir =
+        (tableCls == "wireless_table") ? dirs.wirelessCell : dirs.wiredCell;
+    if (provision) {
+      std::string error;
+      if (!provision(cellDir, error))
+        throw std::runtime_error(error.empty() ? "单元格检测模型不可用" : error);
+      // Restore the recognition stage after an on-demand model download finishes.
+      tblReport(82, L"正在检测单元格…");
+    }
+    if (!cell || cellDir_ != cellDir) {
+      StageTimer lt("load_cell");
+      cell = std::make_unique<CellDetModel>(cellDir, engineOpts.cell);
+      cellDir_ = cellDir;
+    }
+    {
+      StageTimer rt("run_cell");
+      rawCells = cell->detect(bgr, 0.3);
+    }
+  };
+
+  if (parallelBranches) {
+    // Each branch reports its own 0..100 completion; the shared bar advances by the
+    // weighted sum (OCR 58%, table 32%, read+assemble the rest) and never goes back.
+    std::atomic<int> ocrLocal{0}, tblLocal{0};
+    std::mutex progressMutex;
+    int lastPct = -1;
+    auto branchReport = [&](std::atomic<int>& local, int pct, const std::wstring& stage) {
+      local.store(std::clamp(pct, 0, 100));
+      const int combined = 2 + (ocrLocal.load() * 58 + tblLocal.load() * 32) / 100;
+      std::lock_guard<std::mutex> lock(progressMutex);
+      if (combined <= lastPct) return;
+      lastPct = combined;
+      if (progress) progress(combined, stage);
     };
-    ocrBoxes = ocr->run(bgr, onRecProgress, cancel);
-    if (!reuseModels) ocr.reset();
-  }
-  checkCancel(cancel);
+    // Map each branch's own stage percentages onto its 0..100 local scale.
+    auto ocrReport = [&](int pct, const std::wstring& stage) {
+      const int local = pct <= 8 ? 0 : (pct <= 22 ? 12 : 12 + (pct - 22) * 88 / 32);
+      branchReport(ocrLocal, local, stage);
+    };
+    auto tblReport = [&](int pct, const std::wstring& stage) {
+      branchReport(tblLocal, (pct - 56) * 100 / 36, stage);
+    };
 
-  report(56, L"正在判断表格类型…");
-  if (!cls) cls = std::make_unique<ClsModel>(dirs.tableCls);
-  result.tableCls = cls->classify(bgr);
-  if (!reuseModels) cls.reset();
-  checkCancel(cancel);
-
-  report(66, L"正在解析表格结构…");
-  if (!structure)
-    structure = std::make_unique<StructModel>(dirs.structure);
-  StructResult structRes = structure->run(bgr);
-  checkCancel(cancel);
-
-  report(80, L"正在检测单元格…");
-  // Only the cell detector for this table type is needed. Provision (download) it now
-  // that classification has told us which one it is, then load just that model.
-  const std::string& cellDir =
-      (result.tableCls == "wireless_table") ? dirs.wirelessCell : dirs.wiredCell;
-  if (provision) {
-    std::string error;
-    if (!provision(cellDir, error))
-      throw std::runtime_error(error.empty() ? "单元格检测模型不可用" : error);
-    // Restore the recognition stage after an on-demand model download finishes.
-    report(82, L"正在检测单元格…");
+    std::exception_ptr ocrErr, tblErr;
+    std::thread tblThread([&] {
+      try {
+        runTableBranch(tblReport);
+      } catch (...) {
+        branchAbort = true;  // stop the OCR branch at its next checkpoint
+        tblErr = std::current_exception();
+      }
+    });
+    try {
+      runOcrBranch(ocrReport);
+    } catch (...) {
+      branchAbort = true;
+      ocrErr = std::current_exception();
+    }
+    tblThread.join();
+    if (ocrErr) std::rethrow_exception(ocrErr);
+    if (tblErr) std::rethrow_exception(tblErr);
+    // A cancel set during a stage that cannot poll (e.g. cell detection) still stops
+    // the run before the post-processing work.
+    checkCancel(cancel);
+  } else {
+    auto serialReport = [&](int pct, const std::wstring& stage) {
+      if (progress) progress(pct, stage);
+    };
+    runOcrBranch(serialReport);
+    checkCancel(cancel);
+    runTableBranch(serialReport);
+    checkCancel(cancel);
   }
-  if (!cell || cellDir_ != cellDir) {
-    cell = std::make_unique<CellDetModel>(cellDir);
-    cellDir_ = cellDir;
-  }
-  std::vector<Box> rawCells = cell->detect(bgr, 0.3);
-  checkCancel(cancel);
+  result.tableCls = std::move(tableCls);
 
   report(92, L"正在生成表格…");
   int matchedOcr = 0;
-  result = assembleTableResult(bgr, structRes, rawCells, ocrBoxes, result.tableCls, cancel,
-                               &matchedOcr);
+  {
+    StageTimer pp("postprocess");
+    result = assembleTableResult(bgr, structRes, rawCells, ocrBoxes, result.tableCls, cancel,
+                                 &matchedOcr);
+  }
 
   // Dense sheets exceed SLANet's 488-px input budget: at ~8 px per row it merges
   // adjacent rows. Two fallbacks replace the result only when they provably recover

@@ -360,6 +360,17 @@ build_cmake.bat
 
 两个 exe 都以 `/DELAYLOAD:paddle_inference.dll` 链接（`delayimp.lib`），启动时不再静态加载 Paddle 运行时；首次本地识别前由 `src/runtime_check.h` 做 AVX 与 DLL 预检，把 `0xc0000142` / `0xc000001d` 转成界面 / stderr 上的可读提示。
 
+**分阶段耗时**：设置环境变量 `SNAP2EXCEL_PROFILE=1` 后，CLI 会把每个阶段的 `load_*` / `run_*` 耗时（毫秒）打印到 stderr，例如：
+
+```bat
+set SNAP2EXCEL_PROFILE=1
+build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
+```
+
+未设置该变量时行为与输出完全不变。`SNAP2EXCEL_ONEDNN=rec|det|cell|cls|struct|all|none` 可逐模型开启/关闭 oneDNN（默认全关：Paddle 3.3.1 的 PIR oneDNN 执行器对 det/struct/cell 会抛 `ConvertPirAttribute2RuntimeAttribute not support`，而 rec 在克隆并行路径下反而更慢）。
+
+**CPU 并发模型**：识别分两条只读 `bgr` 的独立支路——文本支路（检测→识别）与表格支路（分类→结构→单元格）。物理核心 ≥ 4 时两条支路并发执行（表格支路分得一半核心）；文本识别把每个裁剪按原始 `recPreprocessOne` 预处理成单张后，由多个 `Predictor::Clone()` 并行识别，因此结果与串行逐条识别逐位一致。
+
 **发布前校验**：打包前运行
 
 ```bat

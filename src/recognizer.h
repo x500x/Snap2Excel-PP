@@ -32,6 +32,19 @@ struct ModelDirs {
   std::string tencentSecretId;
   std::string tencentSecretKey;
   std::string tencentRegion;
+
+  // The GUI keeps one Recognizer alive between runs; a difference in any field means the
+  // user changed a model or the backend and the cached models must be rebuilt.
+  bool operator==(const ModelDirs& o) const {
+    return structure == o.structure && det == o.det && rec == o.rec &&
+           tableCls == o.tableCls && wiredCell == o.wiredCell &&
+           wirelessCell == o.wirelessCell && useCloudOcr == o.useCloudOcr &&
+           cloudToken == o.cloudToken && cloudModel == o.cloudModel &&
+           useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
+           tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&
+           tencentRegion == o.tencentRegion;
+  }
+  bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
 
 struct TableResult {
@@ -72,6 +85,17 @@ class Recognizer {
   // the Tencent backend can yield several), each with cell text as a rectangular grid.
   std::vector<TableResult> run(const std::string& imagePath, const ProgressFn& progress,
                                const std::atomic<bool>* cancel) const;
+
+  // Frees every predictor held by a reuseModels instance (det/rec/cls/structure/cell).
+  // Safe to call between runs; the next run() reloads them. No-op otherwise.
+  void releaseModels() const;
+
+  // Replaces the on-demand model provisioner. The GUI uses this so a long-lived
+  // recognizer picks up the current run's download callback instead of a stale one.
+  void setProvision(ProvisionFn provision);
+
+  // The directory set this recognizer was constructed with.
+  const ModelDirs& dirs() const;
 
  private:
   struct Impl;

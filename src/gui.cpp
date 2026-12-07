@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -162,6 +163,8 @@ enum ExportActionId {
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
+constexpr UINT_PTR kModelIdleTimerId = 3;
+constexpr UINT kModelIdleReleaseMs = 5 * 60 * 1000;  // free cached models after 5 min idle
 constexpr wchar_t kClassName[] = L"TableRecFluentWindow";
 // Result popup: its own top-level Fluent window so it never drags the main window along.
 constexpr wchar_t kPopupClassName[] = L"TableRecResultPopup";
@@ -847,6 +850,13 @@ struct AppState {
   std::atomic<bool> cancel{false};
   std::wstring modelsDir;
   std::wstring autoExportPath;
+
+  // Persistent recognizer so repeat runs skip the 1.4-2.2 s model load. Guarded by
+  // recMutex; rebuilt when the selected models or backend change, released after a
+  // period of inactivity to give the memory back.
+  std::unique_ptr<tr::Recognizer> cachedRec;
+  tr::ModelDirs cachedDirs;
+  std::mutex recMutex;
 
   // GitHub config & software update worker (runs at startup and on demand via titlebar icon).
   std::thread updater;
@@ -2877,6 +2887,8 @@ bool exportXlsxDialog() {
 // ---------------------------------------------------------------------------
 void startRecognition() {
   if (g->busy || g->imagePath.empty()) return;
+  // A run is about to use the cached recognizer; cancel any pending idle release.
+  KillTimer(g->hwnd, kModelIdleTimerId);
 
   std::string base8 = wideToUtf8(g->modelsDir);
   auto join = [&](const std::string& sub) { return base8 + "/" + sub; };
@@ -3047,8 +3059,20 @@ void startRecognition() {
         return true;
       };
 
-      tr::Recognizer rec(dirs, provision);
-      std::vector<tr::TableResult> results = rec.run(image8, recProgress, &g->cancel);
+      // Reuse the cached recognizer when the selected models and backend are unchanged;
+      // the predictors stay loaded and the next run skips the model-load time. Rebuilt
+      // only when the selection differs (or after the idle release cleared it).
+      tr::Recognizer* rec;
+      {
+        std::lock_guard<std::mutex> lock(g->recMutex);
+        if (!g->cachedRec || g->cachedDirs != dirs) {
+          g->cachedRec = std::make_unique<tr::Recognizer>(dirs, provision, true);
+          g->cachedDirs = dirs;
+        }
+        g->cachedRec->setProvision(provision);
+        rec = g->cachedRec.get();
+      }
+      std::vector<tr::TableResult> results = rec->run(image8, recProgress, &g->cancel);
       auto* payload = new std::vector<tr::TableResult>(std::move(results));
       if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
     } catch (const tr::Cancelled&) {
@@ -6286,6 +6310,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      if (wParam == kModelIdleTimerId) {
+        // The worker has been joined by the time busy is false, so no run is using the
+        // cached recognizer. Free its predictors and let the next run reload them.
+        KillTimer(hwnd, kModelIdleTimerId);
+        if (!g->busy) {
+          std::lock_guard<std::mutex> lock(g->recMutex);
+          if (g->cachedRec) g->cachedRec->releaseModels();
+        }
+        return 0;
+      }
       break;
 
     case WM_MOUSEMOVE: {
@@ -7081,6 +7115,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressStage = g->grid.empty() ? L"未识别出表格" : L"识别完成";
       if (g->worker.joinable()) g->worker.join();
       g->busy = false;
+      SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
       syncControlStates();
       layoutUI();
       if (g->grid.empty()) {
@@ -7119,6 +7154,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
+      SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -7179,6 +7215,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
+      SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -7196,6 +7233,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->hotkeyRegistered = false;
       }
       KillTimer(hwnd, kAnimTimerId);
+      KillTimer(hwnd, kModelIdleTimerId);
       RevokeDragDrop(hwnd);
       if (g->dropTarget) {
         g->dropTarget->Release();
