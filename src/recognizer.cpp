@@ -11,6 +11,7 @@
 #include "cloud_ocr.h"
 #include "image_decode.h"
 #include "pipeline.h"
+#include "runtime_check.h"
 #include "tencent_ocr.h"
 #include "win_path.h"
 #include "wired_grid.h"
@@ -414,6 +415,14 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
   auto report = [&](int pct, const wchar_t* stage) {
     if (progress) progress(pct, stage);
   };
+
+  // The DLL is delay-loaded, so this is the first point where a broken local runtime can
+  // be reported as an ordinary exception instead of killing the process in the loader.
+  // Tencent's backend runs entirely in the cloud and must not require the local DLLs.
+  if (!impl_->dirs.useTencentOcr) {
+    const std::wstring runtimeError = checkLocalRuntime();
+    if (!runtimeError.empty()) throw std::runtime_error(narrowUtf8(runtimeError));
+  }
 
   report(2, L"正在读取图片…");
   // Read through the wide API (cv::imread takes a narrow path and would decode it with the

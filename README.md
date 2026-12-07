@@ -89,6 +89,15 @@
 
 Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`paddle_inference.dll`、`phi.dll`、`mkldnn.dll`、`common.dll`、`mklml.dll`、`libiomp5md.dll`、`vcomp140.dll`），解压即用，**无需安装 Visual C++ 运行库**。其中 `vcomp140.dll` 是 `mkldnn.dll` 依赖的 OpenMP 运行时，随包分发可避免系统运行库缺失或版本不符时启动失败（`0xc0000142`，`STATUS_DLL_INIT_FAILED`）。
 
+**硬件要求（本地识别）**：CPU 必须支持 **AVX 指令集**（2011 年后的 Intel / AMD 处理器基本都支持）。在虚拟机 / 云桌面 / 远程桌面上运行时，需要在宿主机或虚拟化平台**开启 AVX（及 XSAVE）透传**，否则本地推理引擎无法加载。仅使用腾讯云识别时不需要 AVX，也不需要本机任何推理 DLL。
+
+**企业版注意事项**：
+
+- 请先把整个 zip **完整解压**到本地英文路径（不要从压缩包预览窗口直接双击运行，也不要只复制 exe）。
+- 若 zip 来自浏览器下载，解压前右键 zip → 属性 → 勾选**解除锁定**；或解压后对目录执行 `Get-ChildItem -Recurse | Unblock-File`（清除 MotW 下载锁定）。
+- 若开启了 **Exploit Protection（CIG / ACG）**、AppLocker / WDAC，或安装了企业杀毒 / EDR，请把程序目录加入信任白名单，否则未签名的推理 DLL 可能被拦截。
+- 本地推理组件被拦截或缺失时，程序**仍可正常打开**（`paddle_inference.dll` 为延迟加载），点击「开始识别」会在信息条显示具体原因（缺哪个 DLL、是否缺 AVX、是否被策略拦截），此时可改用腾讯云识别。
+
 ## 快速开始
 
 ### 1. 准备模型
@@ -308,6 +317,12 @@ build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 | 未配置腾讯云 SecretId / SecretKey | 选择腾讯云来源但未填写或未设置环境变量 | 在 GUI 填写并保存，或设置 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` |
 | 腾讯云未返回单元格坐标 | V2/V3 响应没有可用的 Cells（或 V1 只有无坐标表头） | 改用 V2/V3，或检查图片是否包含可识别表格 |
 | 导出失败 / cannot write xlsx | 目标路径不可写、文件被 Excel/WPS 占用 | 关闭已打开的同名文件，或换保存位置 |
+| 当前 CPU 或虚拟机未启用 AVX 指令集… | 处理器无 AVX，或虚拟机 / 云桌面未开启 AVX 透传 | 换支持 AVX 的设备，或在虚拟化平台开启 AVX；也可改用腾讯云识别 |
+| 程序目录缺少本地推理组件 `<dll>` | 未完整解压，或只复制了 exe | 完整解压发布包（9 个文件）后重试 |
+| 本地推理组件 `<dll>` 初始化失败（0xc0000142） | 企业安全策略（AppLocker / WDAC / 杀软 / EDR）拦截未签名 DLL，或 MotW 未解除 | 解除下载锁定，把程序目录加入白名单；或改用腾讯云识别 |
+| 本地推理组件 `<dll>` 加载时崩溃（异常码 0x…） | 驱动 / 硬件异常或安全软件 Hook 导致 DLL 初始化崩溃 | 更新驱动；把程序目录加入安全软件白名单 |
+| 本地推理组件 `<dll>` 的依赖文件缺失（错误 126） | 发布包不完整 | 重新下载并完整解压 |
+| 本地推理组件 `<dll>` 与当前程序架构不符（错误 193） | 混入了 32 位 DLL | 使用 win64 发布包，勿替换 DLL |
 
 > 提示：CLI 会把异常打印到 stderr 并返回 `1`。旧版本中这类异常未被捕获，进程会以 `0xC0000409` 直接终止且没有任何输出，排查时容易误以为是程序崩溃。
 
@@ -340,6 +355,18 @@ build_cmake.bat
 ```
 
 > 构建脚本以脚本所在目录为根、使用相对路径，无需修改任何路径。若未自动找到 MSVC 工具链，请在 **Developer Command Prompt** 中运行，或设置环境变量 `VCVARS64` 指向 `vcvars64.bat` 的完整路径。
+>
+> 找不到 `vcomp140.dll`（未在 MSVC 环境下构建）时，三个构建脚本都会**直接失败**，不再静默产出缺少运行时的残缺包。
+
+两个 exe 都以 `/DELAYLOAD:paddle_inference.dll` 链接（`delayimp.lib`），启动时不再静态加载 Paddle 运行时；首次本地识别前由 `src/runtime_check.h` 做 AVX 与 DLL 预检，把 `0xc0000142` / `0xc000001d` 转成界面 / stderr 上的可读提示。
+
+**发布前校验**：打包前运行
+
+```bat
+python tools\verify_release_bundle.py --dir build
+```
+
+它会检查 9 个二进制是否齐全、是否均为 AMD64，以及两个 exe 的普通导入表**不含** `paddle_inference.dll`、延迟导入表**包含**它。任一项不通过则退出码非 0，不得打包发布。
 
 ## 验收与 Golden Test
 

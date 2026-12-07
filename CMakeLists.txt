@@ -88,8 +88,16 @@ target_link_libraries(table_rec_gui PRIVATE
   user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs crypt32)
 
 # Both exes embed resources/app.manifest via app.rc; suppress the linker's own manifest.
+#
+# paddle_inference.dll is delay-loaded: a missing vcomp140.dll, a CPU without AVX, or an
+# enterprise policy that blocks the unsigned DLL then fails on the first local recognition
+# instead of inside the loader, where the process dies with 0xc0000142 before main() runs
+# (see src/runtime_check.h). delayimp.lib provides the thunk helper.
 if (MSVC)
-  set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "/MANIFEST:NO /WX")
+  target_link_libraries(table_rec PRIVATE delayimp)
+  target_link_libraries(table_rec_gui PRIVATE delayimp)
+  set_target_properties(table_rec table_rec_gui PROPERTIES
+    LINK_FLAGS "/MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll")
 endif()
 
 # mkldnn.dll imports VCOMP140.DLL (the MSVC OpenMP runtime) from the VC++ Redistributable,
@@ -97,7 +105,12 @@ endif()
 # does not fail process startup with 0xC0000142 (STATUS_DLL_INIT_FAILED). The file is
 # redistributable with the app. VCToolsRedistDir is set by vcvars64.bat (see build_cmake.bat).
 set(_copy_vcomp_cmd "")
-if (MSVC AND DEFINED ENV{VCToolsRedistDir})
+if (MSVC)
+  if (NOT DEFINED ENV{VCToolsRedistDir})
+    message(FATAL_ERROR
+      "VCToolsRedistDir is not set; run from vcvars64.bat (build_cmake.bat does this) so "
+      "vcomp140.dll can be copied next to the exes.")
+  endif()
   file(GLOB _vc_omp_dirs "$ENV{VCToolsRedistDir}x64/*OpenMP*")
   foreach(_vc_omp_dir ${_vc_omp_dirs})
     if (EXISTS "${_vc_omp_dir}/vcomp140.dll")
@@ -105,6 +118,11 @@ if (MSVC AND DEFINED ENV{VCToolsRedistDir})
         "${_vc_omp_dir}/vcomp140.dll" "${CMAKE_BINARY_DIR}/vcomp140.dll")
     endif()
   endforeach()
+  if (_copy_vcomp_cmd STREQUAL "")
+    message(FATAL_ERROR
+      "vcomp140.dll not found under $ENV{VCToolsRedistDir}x64/*OpenMP*. mkldnn.dll needs "
+      "it at runtime; without it the app fails with 0xC0000142.")
+  endif()
 endif()
 
 # Runtime DLLs from Paddle Inference must sit next to each exe. Copy once after both

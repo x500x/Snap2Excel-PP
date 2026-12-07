@@ -41,10 +41,14 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /Fo:build\clipper.obj /c third_party\clipper.cpp
 rem CLI exe icon: same resources/app.rc as the GUI (resources/app.ico).
 rc /nologo /I resources /fo build\app.res resources\app.rc
+rem paddle_inference.dll is delay-loaded so a broken local runtime (no AVX, missing
+rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the first local
+rem recognition with a readable message instead of killing the process in the loader
+rem (0xc0000142) before main() runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
   build\main.obj build\recognizer.obj build\cloud_ocr.obj build\tencent_ocr.obj build\clipper.obj ^
   build\app.res ^
-  /link /MANIFEST:NO /WX /LIBPATH:"third_party\paddle\lib" ^
+  /link /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll delayimp.lib /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^
   paddle_inference.lib common.lib phi.lib ^
   opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib opencv_flann500.lib opencv_features500.lib opencv_core500.lib ^
@@ -58,11 +62,16 @@ rem user's machine makes the process fail at load with 0xC0000142
 rem (STATUS_DLL_INIT_FAILED, "应用程序无法正常启动"). Copying the redistributable DLL
 rem next to the exe makes the app self-contained and takes precedence over a broken
 rem System32 copy. This file may be redistributed with the app.
+rem A missing copy is a hard error: without it mkldnn.dll fails to load on machines that
+rem have no matching VC++ Redistributable, which is exactly the 0xc0000142 this build is
+rem meant to prevent. Refuse to finish rather than silently produce a broken bundle.
 set "VC_OMP="
 if defined VCToolsRedistDir for /d %%d in ("%VCToolsRedistDir%x64\*OpenMP*") do set "VC_OMP=%%~d\vcomp140.dll"
-if defined VC_OMP (
-  copy /y "%VC_OMP%" build\ >nul
-  echo [OK] vcomp140.dll copied next to the exe
-) else (
-  echo [!] vcomp140.dll not found under the VC++ Redistributable; mkldnn.dll needs it at runtime.
+if not defined VC_OMP (
+  echo [X] vcomp140.dll not found under the VC++ Redistributable ^(VCToolsRedistDir^).
+  echo     mkldnn.dll needs it at runtime; the app would fail with 0xC0000142.
+  echo     Run this script from a Developer Command Prompt or set VCVARS64.
+  exit /b 1
 )
+copy /y "%VC_OMP%" build\ >nul
+echo [OK] vcomp140.dll copied next to the exe

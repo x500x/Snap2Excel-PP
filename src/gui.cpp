@@ -51,6 +51,7 @@
 
 #include "model_fetch.h"
 #include "recognizer.h"
+#include "runtime_check.h"
 #include "xlsx.h"
 
 #include "../resources/app_version.h"
@@ -2992,6 +2993,16 @@ void startRecognition() {
   const std::wstring modelsDir = g->modelsDir;
   g->worker = std::thread([dirs, image8, missingModels, modelsDir]() {
     try {
+      // Check the local engine before downloading models: the DLL is delay-loaded, so
+      // this is its first load attempt and the only place the reason (no AVX, missing
+      // vcomp140.dll, policy-blocked DLL) can be reported as an ordinary error instead of
+      // a loader crash. Runs on the worker thread because loading ~190 MB of DLLs would
+      // otherwise freeze the window.
+      if (!dirs.useTencentOcr) {
+        const std::wstring runtimeError = tr::checkLocalRuntime();
+        if (!runtimeError.empty()) throw std::runtime_error(wideToUtf8(runtimeError));
+      }
+
       auto postProgress = [](ProgressPhase phase, int pct, const std::wstring& stage) {
         auto* upd = new ProgressUpdate{pct, phase, stage};
         if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, 0, (LPARAM)upd)) delete upd;
