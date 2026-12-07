@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cwctype>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -132,14 +133,20 @@ struct SheetLayout {
   }
 };
 
-// rows[r][c] is the cell text. Missing/short rows are treated as empty. `spans`, when
-// given, is the same shape as `rows` and marks merged ranges (covered cells are skipped).
-inline void writeXlsx(const std::string& path, const std::vector<std::vector<std::string>>& rows,
-                      const std::string& sheetName = "Sheet1",
-                      const std::vector<std::vector<CellSpan>>* spans = nullptr,
-                      const SheetLayout* layout = nullptr) {
-  using namespace xlsx_detail;
+// One worksheet for the multi-sheet writer. Pointers must outlive the call.
+struct SheetSpec {
+  std::string name;
+  const std::vector<std::vector<std::string>>* rows = nullptr;
+  const std::vector<std::vector<CellSpan>>* spans = nullptr;
+  const SheetLayout* layout = nullptr;
+};
 
+namespace xlsx_detail {
+
+// Builds the <worksheet> XML for one table (shared by the single- and multi-sheet writers).
+inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>& rows,
+                                     const std::vector<std::vector<CellSpan>>* spans,
+                                     const SheetLayout* layout) {
   int maxCols = 0;
   for (const auto& r : rows) maxCols = std::max(maxCols, (int)r.size());
 
@@ -211,6 +218,76 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
                "</mergeCells>";
   }
   sheet += "</worksheet>";
+  return sheet;
+}
+
+// Writes a complete ZIP package from the given entries.
+inline void writeZipFile(const std::string& path, std::vector<ZipEntry>& entries) {
+  std::string out;
+  for (auto& e : entries) {
+    e.crc = crc32(e.data.data(), e.data.size());
+    e.offset = (uint32_t)out.size();
+    put32(out, 0x04034b50);
+    put16(out, 20);        // version needed
+    put16(out, 0x0800);    // flags: UTF-8 names
+    put16(out, 0);         // method: store
+    put16(out, 0);         // mod time
+    put16(out, 0x21);      // mod date (1980-01-01)
+    put32(out, e.crc);
+    put32(out, (uint32_t)e.data.size());
+    put32(out, (uint32_t)e.data.size());
+    put16(out, (uint16_t)e.name.size());
+    put16(out, 0);
+    out += e.name;
+    out += e.data;
+  }
+  uint32_t centralStart = (uint32_t)out.size();
+  for (const auto& e : entries) {
+    put32(out, 0x02014b50);
+    put16(out, 20);
+    put16(out, 20);
+    put16(out, 0x0800);
+    put16(out, 0);
+    put16(out, 0);
+    put16(out, 0x21);
+    put32(out, e.crc);
+    put32(out, (uint32_t)e.data.size());
+    put32(out, (uint32_t)e.data.size());
+    put16(out, (uint16_t)e.name.size());
+    put16(out, 0);
+    put16(out, 0);
+    put16(out, 0);
+    put16(out, 0);
+    put32(out, 0);
+    put32(out, e.offset);
+    out += e.name;
+  }
+  uint32_t centralSize = (uint32_t)out.size() - centralStart;
+  put32(out, 0x06054b50);
+  put16(out, 0);
+  put16(out, 0);
+  put16(out, (uint16_t)entries.size());
+  put16(out, (uint16_t)entries.size());
+  put32(out, centralSize);
+  put32(out, centralStart);
+  put16(out, 0);
+
+  std::wstring why;
+  if (!writeFileBytes(path, out.data(), out.size(), &why))
+    throw std::runtime_error("无法写入 xlsx：" + path + "（" +
+                             narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
+}
+
+}  // namespace xlsx_detail
+
+// rows[r][c] is the cell text. Missing/short rows are treated as empty. `spans`, when
+// given, is the same shape as `rows` and marks merged ranges (covered cells are skipped).
+inline void writeXlsx(const std::string& path, const std::vector<std::vector<std::string>>& rows,
+                      const std::string& sheetName = "Sheet1",
+                      const std::vector<std::vector<CellSpan>>* spans = nullptr,
+                      const SheetLayout* layout = nullptr) {
+  using namespace xlsx_detail;
+  std::string sheet = buildWorksheetXml(rows, spans, layout);
 
   std::string contentTypes =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -261,61 +338,113 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
       {"xl/worksheets/sheet1.xml", sheet},
   };
 
-  std::string out;
-  std::vector<uint32_t> centralOffsets;
-  for (auto& e : entries) {
-    e.crc = crc32(e.data.data(), e.data.size());
-    e.offset = (uint32_t)out.size();
-    // Local file header
-    put32(out, 0x04034b50);
-    put16(out, 20);        // version needed
-    put16(out, 0x0800);    // flags: UTF-8 names
-    put16(out, 0);         // method: store
-    put16(out, 0);         // mod time
-    put16(out, 0x21);      // mod date (1980-01-01)
-    put32(out, e.crc);
-    put32(out, (uint32_t)e.data.size());
-    put32(out, (uint32_t)e.data.size());
-    put16(out, (uint16_t)e.name.size());
-    put16(out, 0);
-    out += e.name;
-    out += e.data;
-  }
-  uint32_t centralStart = (uint32_t)out.size();
-  for (const auto& e : entries) {
-    put32(out, 0x02014b50);
-    put16(out, 20);
-    put16(out, 20);
-    put16(out, 0x0800);
-    put16(out, 0);
-    put16(out, 0);
-    put16(out, 0x21);
-    put32(out, e.crc);
-    put32(out, (uint32_t)e.data.size());
-    put32(out, (uint32_t)e.data.size());
-    put16(out, (uint16_t)e.name.size());
-    put16(out, 0);
-    put16(out, 0);
-    put16(out, 0);
-    put16(out, 0);
-    put32(out, 0);
-    put32(out, e.offset);
-    out += e.name;
-  }
-  uint32_t centralSize = (uint32_t)out.size() - centralStart;
-  put32(out, 0x06054b50);
-  put16(out, 0);
-  put16(out, 0);
-  put16(out, (uint16_t)entries.size());
-  put16(out, (uint16_t)entries.size());
-  put32(out, centralSize);
-  put32(out, centralStart);
-  put16(out, 0);
+  xlsx_detail::writeZipFile(path, entries);
+}
 
-  std::wstring why;
-  if (!writeFileBytes(path, out.data(), out.size(), &why))
-    throw std::runtime_error("无法写入 xlsx：" + path + "（" +
-                             narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
+// Writes one workbook with one worksheet per spec.
+inline void writeXlsxMultiSheet(const std::string& path,
+                                const std::vector<SheetSpec>& sheets) {
+  using namespace xlsx_detail;
+  if (sheets.empty()) throw std::runtime_error("没有可写入的工作表");
+
+  auto lower = [](std::wstring s) {
+    for (wchar_t& c : s) c = (wchar_t)towlower(c);
+    return s;
+  };
+  std::vector<std::wstring> usedNames;
+
+  std::string contentTypes =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+      "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+      "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+      "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+      "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>";
+  std::string workbook =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+      "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>";
+  std::string workbookRels =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
+  std::vector<ZipEntry> sheetEntries;
+
+  for (size_t i = 0; i < sheets.size(); ++i) {
+    const SheetSpec& spec = sheets[i];
+    if (!spec.rows) throw std::runtime_error("工作表缺少数据");
+    // Excel: max 31 UTF-16 chars, no : \ / ? * [ ], no leading/trailing apostrophe,
+    // unique names, and "History" is reserved.
+    std::wstring w = widenUtf8(spec.name);
+    for (wchar_t& c : w) {
+      if (c == L':' || c == L'\\' || c == L'/' || c == L'?' || c == L'*' || c == L'[' ||
+          c == L']')
+        c = L'_';
+    }
+    while (!w.empty() && (w.back() == L' ' || w.back() == L'\'')) w.pop_back();
+    while (!w.empty() && (w.front() == L' ' || w.front() == L'\'')) w.erase(w.begin());
+    if (w.size() > 31) w.resize(31);
+    if (w.empty() || lower(w) == L"history") w = L"Sheet" + std::to_wstring(i + 1);
+
+    std::wstring candidate = w;
+    for (int suffix = 2;; ++suffix) {
+      bool taken = false;
+      for (const auto& n : usedNames)
+        if (lower(n) == lower(candidate)) {
+          taken = true;
+          break;
+        }
+      if (!taken) break;
+      const std::wstring tag = L" (" + std::to_wstring(suffix) + L")";
+      candidate = w;
+      if (candidate.size() + tag.size() > 31) candidate.resize(31 - tag.size());
+      candidate += tag;
+    }
+    usedNames.push_back(candidate);
+    const std::string name = narrowUtf8(candidate);
+
+    const std::string target = "worksheets/sheet" + std::to_string(i + 1) + ".xml";
+    const std::string rid = "rId" + std::to_string(i + 1);
+    workbook += "<sheet name=\"" + xmlEscape(name) + "\" sheetId=\"" + std::to_string(i + 1) +
+                "\" r:id=\"" + rid + "\"/>";
+    workbookRels += "<Relationship Id=\"" + rid +
+                    "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"" +
+                    target + "\"/>";
+    contentTypes += "<Override PartName=\"/xl/" + target +
+                    "\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>";
+    sheetEntries.push_back({"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout)});
+  }
+
+  workbook += "</sheets></workbook>";
+  workbookRels += "<Relationship Id=\"rId" + std::to_string(sheets.size() + 1) +
+                  "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+                  "</Relationships>";
+  contentTypes += "</Types>";
+
+  const std::string rootRels =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+      "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+      "</Relationships>";
+  const std::string styles =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+      "<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
+      "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill>"
+      "<fill><patternFill patternType=\"gray125\"/></fill></fills>"
+      "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+      "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+      "<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>"
+      "</styleSheet>";
+
+  std::vector<ZipEntry> entries = {
+      {"[Content_Types].xml", contentTypes},
+      {"_rels/.rels", rootRels},
+      {"xl/workbook.xml", workbook},
+      {"xl/_rels/workbook.xml.rels", workbookRels},
+      {"xl/styles.xml", styles},
+  };
+  for (auto& e : sheetEntries) entries.push_back(std::move(e));
+  writeZipFile(path, entries);
 }
 
 }  // namespace tr

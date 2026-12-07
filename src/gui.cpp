@@ -199,6 +199,11 @@ constexpr int kCtrlAbout = 122;
 constexpr int kCtrlSettings = 123;
 constexpr int kCtrlCheckUpdate = 124;
 constexpr int kCtrlZoom100 = 125;
+constexpr int kCtrlTencentIdEdit = 126;
+constexpr int kCtrlTencentKeyEdit = 127;
+constexpr int kCtrlTencentSave = 128;
+constexpr int kCtrlTablePrev = 129;
+constexpr int kCtrlTableNext = 130;
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -259,22 +264,24 @@ std::string wideToUtf8(const std::wstring& w) {
   return s;
 }
 
-// Cloud token is stored per user as a DPAPI-protected blob.
+// Secrets are stored per user as DPAPI-protected blobs under one registry key.
 constexpr const wchar_t* kSettingsKey = L"Software\\PPTableOCR";
 constexpr const wchar_t* kTokenValue = L"CloudToken";
+constexpr const wchar_t* kTencentIdValue = L"TencentSecretId";
+constexpr const wchar_t* kTencentKeyValue = L"TencentSecretKey";
 
-std::string loadCloudToken() {
+std::string loadSecret(const wchar_t* valueName) {
   HKEY key = nullptr;
   if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
     return {};
   DWORD type = 0, size = 0;
-  if (RegQueryValueExW(key, kTokenValue, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+  if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
       type != REG_BINARY || size == 0) {
     RegCloseKey(key);
     return {};
   }
   std::vector<BYTE> blob(size);
-  if (RegQueryValueExW(key, kTokenValue, nullptr, nullptr, blob.data(), &size) != ERROR_SUCCESS) {
+  if (RegQueryValueExW(key, valueName, nullptr, nullptr, blob.data(), &size) != ERROR_SUCCESS) {
     RegCloseKey(key);
     return {};
   }
@@ -289,19 +296,19 @@ std::string loadCloudToken() {
   return token;
 }
 
-bool saveCloudToken(const std::string& token) {
+bool saveSecret(const wchar_t* valueName, const std::string& secret) {
   HKEY key = nullptr;
   if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
                       nullptr) != ERROR_SUCCESS)
     return false;
   bool ok = true;
-  if (token.empty()) {
-    RegDeleteValueW(key, kTokenValue);
+  if (secret.empty()) {
+    RegDeleteValueW(key, valueName);
   } else {
-    DATA_BLOB in{(DWORD)token.size(), (BYTE*)token.data()};
+    DATA_BLOB in{(DWORD)secret.size(), (BYTE*)secret.data()};
     DATA_BLOB out{};
     if (CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-      ok = RegSetValueExW(key, kTokenValue, 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
+      ok = RegSetValueExW(key, valueName, 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
       LocalFree(out.pbData);
     } else {
       ok = false;
@@ -310,6 +317,9 @@ bool saveCloudToken(const std::string& token) {
   RegCloseKey(key);
   return ok;
 }
+
+std::string loadCloudToken() { return loadSecret(kTokenValue); }
+bool saveCloudToken(const std::string& token) { return saveSecret(kTokenValue, token); }
 
 std::wstring fileNameFromPath(const std::wstring& path) {
   size_t pos = path.find_last_of(L"\\/");
@@ -596,9 +606,11 @@ struct Ctrl {
   bool visible = true;
   bool checked = false;  // toggled-on state (e.g. always-on-top pin)
   std::wstring text;     // Edit contents
+  std::wstring placeholder;  // shown when text is empty
   bool focused = false;
   int caret = 0;
   bool masked = true;
+  bool revealable = true;  // show the eye glyph / allow toggling the mask
   bool eyeHot = false;   // pointer over the inline reveal glyph
   bool hot = false;
   bool down = false;
@@ -796,7 +808,10 @@ struct AppState {
   D2D1_RECT_F settingsDoneBtn{};
   D2D1_RECT_F settingsCloseBtn{};
 
-  // Result DataGrid
+  // Result DataGrid: `tables` holds every detected table; `grid`/`spans`/... are a
+  // working copy of the active table so the existing drawing/selection code is unchanged.
+  std::vector<tr::TableResult> tables;
+  int activeTable = 0;
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<tr::CellSpan>> spans;  // merged ranges; empty when none
   tr::SheetLayout sheetLayout;                   // column/row sizes matching the image
@@ -1599,12 +1614,22 @@ Ctrl* findCtrl(int id) {
   return nullptr;
 }
 
-// The OCR source combo's "local" sentinel decides cloud vs local; do not assume it is
-// index 0 because config.json can reorder the list.
-bool sourceIsCloud() {
+// The OCR source combo has three states: local, Paddle cloud (AI Studio), Tencent.
+// Do not assume index 0 because config.json can reorder the list.
+std::wstring selectedSource() {
   Ctrl* c = findCtrl(kCtrlComboSource);
-  return c && c->items && c->sel >= 0 && c->sel < c->itemCount &&
-         c->items[c->sel].dir != L"local";
+  if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) return L"local";
+  return c->items[c->sel].dir;
+}
+
+bool sourceIsTencent() {
+  const std::wstring s = selectedSource();
+  return s.rfind(L"tencent-", 0) == 0;
+}
+
+bool sourceIsPaddleCloud() {
+  const std::wstring s = selectedSource();
+  return s != L"local" && !sourceIsTencent();
 }
 
 void initControls() {
@@ -1628,18 +1653,22 @@ void initControls() {
     c.sel = defaultChoiceIndex(c.items, c.itemCount);
     g->controls.push_back(std::move(c));
   };
-  auto addEdit = [&](int id, const wchar_t* caption) {
+  auto addEdit = [&](int id, const wchar_t* caption, const std::wstring& initial,
+                     const wchar_t* placeholder, bool masked, bool revealable) {
     Ctrl c{};
     c.id = id;
     c.kind = CtrlKind::Edit;
     c.captionLabel = caption;
-    c.text = utf8ToWide(loadCloudToken());
-    if (c.text.empty()) {
-      const char* env = std::getenv("PADDLEOCR_TOKEN");
-      if (env && *env) c.text = utf8ToWide(env);
-    }
+    c.text = initial;
+    c.placeholder = placeholder;
+    c.masked = masked;
+    c.revealable = revealable;
     c.caret = (int)c.text.size();
     g->controls.push_back(std::move(c));
+  };
+  auto envWide = [](const char* name) -> std::wstring {
+    const char* v = std::getenv(name);
+    return v && *v ? utf8ToWide(v) : std::wstring();
   };
 
   auto setTip = [&](int id, const wchar_t* tip) {
@@ -1665,13 +1694,28 @@ void initControls() {
   addCombo(kCtrlComboStruct, L"表格结构识别", g_config.structure);
   addCombo(kCtrlComboDet, L"文本检测", g_config.det);
   addCombo(kCtrlComboRec, L"文本识别", g_config.rec);
-  addEdit(kCtrlCloudTokenEdit, L"云端 Token");
+  {
+    std::wstring token = utf8ToWide(loadCloudToken());
+    if (token.empty()) token = envWide("PADDLEOCR_TOKEN");
+    addEdit(kCtrlCloudTokenEdit, L"云端 Token", token, L"粘贴访问令牌", true, true);
+  }
   addBtn(kCtrlCloudTokenSave, L"保存 Token", BtnVariant::Subtle, IconKind::Check);
+  {
+    std::wstring id = utf8ToWide(loadSecret(kTencentIdValue));
+    if (id.empty()) id = envWide("TENCENTCLOUD_SECRET_ID");
+    addEdit(kCtrlTencentIdEdit, L"腾讯云 SecretId", id, L"SecretId", false, false);
+    std::wstring key = utf8ToWide(loadSecret(kTencentKeyValue));
+    if (key.empty()) key = envWide("TENCENTCLOUD_SECRET_KEY");
+    addEdit(kCtrlTencentKeyEdit, L"腾讯云 SecretKey", key, L"SecretKey", true, true);
+  }
+  addBtn(kCtrlTencentSave, L"保存腾讯云密钥", BtnVariant::Subtle, IconKind::Check);
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
   addBtn(kCtrlCopyTable, L"复制表格 (TSV)", BtnVariant::Standard, IconKind::Copy);
   addBtn(kCtrlSendToWps, L"写入 WPS", BtnVariant::Standard, IconKind::Export);
+  addBtn(kCtrlTablePrev, L"<", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlTableNext, L">", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoom100, L"1:1", BtnVariant::Subtle, IconKind::None);
@@ -1693,16 +1737,24 @@ void syncControlStates() {
 
   const bool hasImg = !g->imagePath.empty();
   const bool hasGrid = !g->grid.empty();
-  const bool cloud = sourceIsCloud();
+  const bool paddleCloud = sourceIsPaddleCloud();
+  const bool tencent = sourceIsTencent();
+  const bool cloud = paddleCloud || tencent;
 
   setState(kCtrlOpenImage, !g->busy);
   setState(kCtrlPasteImage, !g->busy);
   setState(kCtrlComboSource, !g->busy);
-  setState(kCtrlComboStruct, !g->busy);
+  setState(kCtrlComboStruct, !g->busy, !tencent);
   setState(kCtrlComboDet, !g->busy && !cloud, !cloud);
   setState(kCtrlComboRec, !g->busy && !cloud, !cloud);
-  setState(kCtrlCloudTokenEdit, !g->busy, cloud);
-  setState(kCtrlCloudTokenSave, !g->busy, cloud);
+  setState(kCtrlCloudTokenEdit, !g->busy, paddleCloud);
+  setState(kCtrlCloudTokenSave, !g->busy, paddleCloud);
+  setState(kCtrlTencentIdEdit, !g->busy, tencent);
+  setState(kCtrlTencentKeyEdit, !g->busy, tencent);
+  setState(kCtrlTencentSave, !g->busy, tencent);
+  const bool multiTables = g->tables.size() > 1;
+  setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
+  setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
@@ -1809,21 +1861,31 @@ void layoutUI() {
     if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
     cy += 34.0f + 8.0f;
   };
-  const bool cloud = sourceIsCloud();
+  const bool paddleCloud = sourceIsPaddleCloud();
+  const bool tencent = sourceIsTencent();
+
+  auto placeEdit = [&](int id) {
+    cy += 20.0f;
+    if (Ctrl* e = findCtrl(id)) e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
+    cy += 34.0f + 8.0f;
+  };
 
   placeCombo(kCtrlComboSource);
-  if (cloud) {
-    if (Ctrl* e = findCtrl(kCtrlCloudTokenEdit)) {
-      cy += 20.0f;
-      e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
-      cy += 34.0f + 8.0f;
-    }
+  if (paddleCloud) {
+    placeEdit(kCtrlCloudTokenEdit);
     if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
       b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
     cy += 32.0f + 8.0f;
   }
-  placeCombo(kCtrlComboStruct);
-  if (!cloud) {
+  if (tencent) {
+    placeEdit(kCtrlTencentIdEdit);
+    placeEdit(kCtrlTencentKeyEdit);
+    if (Ctrl* b = findCtrl(kCtrlTencentSave))
+      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
+    cy += 32.0f + 8.0f;
+  }
+  if (!tencent) placeCombo(kCtrlComboStruct);
+  if (!paddleCloud && !tencent) {
     placeCombo(kCtrlComboDet);
     placeCombo(kCtrlComboRec);
   }
@@ -1921,6 +1983,17 @@ void layoutUI() {
   g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
   g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
   g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
+  if (g->tables.size() > 1) {
+    const float bw = 26.0f, gap = 4.0f;
+    const float midY = ry + cardHdrH * 0.5f;
+    float right = rightR - 12.0f;
+    if (Ctrl* next = findCtrl(kCtrlTableNext)) {
+      next->rect = D2D1::RectF(right - bw, midY - 13.0f, right, midY + 13.0f);
+      right -= bw + gap;
+    }
+    if (Ctrl* prev = findCtrl(kCtrlTablePrev))
+      prev->rect = D2D1::RectF(right - bw, midY - 13.0f, right, midY + 13.0f);
+  }
 
   layoutModals();
 
@@ -2545,6 +2618,8 @@ void loadImageFromPath(const std::wstring& path) {
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
+  g->tables.clear();
+  g->activeTable = 0;
   g->grid.clear();
   g->spans.clear();
   g->sheetLayout = tr::SheetLayout{};
@@ -2562,6 +2637,31 @@ void loadImageFromPath(const std::wstring& path) {
   clearInfoBar();
   syncControlStates();
   InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+// Copies one of the detected tables into the existing working fields so all the drawing,
+// selection and clipboard/WPS code keeps operating on a single active grid.
+void activateTable(int idx) {
+  if (idx < 0 || idx >= (int)g->tables.size()) return;
+  g->activeTable = idx;
+  const tr::TableResult& t = g->tables[(size_t)idx];
+  g->grid = t.grid;
+  g->spans = t.spans;
+  g->rawColPx.clear();
+  g->rawColPx.reserve(t.colPx.size());
+  for (double v : t.colPx) g->rawColPx.push_back((float)v);
+  g->rawRowPx.clear();
+  g->rawRowPx.reserve(t.rowPx.size());
+  for (double v : t.rowPx) g->rawRowPx.push_back((float)v);
+  g->sheetLayout = tr::SheetLayout::fromPixels(t.colPx, t.rowPx);
+  recomputeColumnWidths();
+  g->scrollX = g->scrollY = 0.0f;
+  g->hoverRow = g->hoverCol = -1;
+  g->selRow = g->selCol = -1;
+  syncControlStates();
+  layoutUI();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+  if (g->popupHwnd) InvalidateRect(g->popupHwnd, nullptr, FALSE);
 }
 
 bool saveHBitmapToPng(HBITMAP hBmp, const std::wstring& outPath) {
@@ -2699,6 +2799,29 @@ void openImageDialog() {
   release(dlg);
 }
 
+// Writes every detected table: one worksheet per table, or the single-sheet writer when
+// there is only one (keeps the Golden-equivalent output path).
+bool writeAllTablesXlsx(const std::wstring& path) {
+  if (g->tables.empty()) return false;
+  std::vector<tr::SheetLayout> layouts;
+  layouts.reserve(g->tables.size());
+  std::vector<tr::SheetSpec> sheets;
+  sheets.reserve(g->tables.size());
+  for (size_t i = 0; i < g->tables.size(); ++i) {
+    layouts.push_back(tr::SheetLayout::fromPixels(g->tables[i].colPx, g->tables[i].rowPx));
+    const std::string name =
+        g->tables.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(i + 1);
+    sheets.push_back(
+        {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i]});
+  }
+  if (sheets.size() == 1)
+    tr::writeXlsx(wideToUtf8(path), g->tables[0].grid, "Sheet1", &g->tables[0].spans,
+                  &layouts[0]);
+  else
+    tr::writeXlsxMultiSheet(wideToUtf8(path), sheets);
+  return true;
+}
+
 bool exportXlsxDialog() {
   if (g->grid.empty()) return false;
   IFileSaveDialog* dlg = nullptr;
@@ -2734,7 +2857,7 @@ bool exportXlsxDialog() {
         std::wstring outPath = path;
         CoTaskMemFree(path);
         try {
-          tr::writeXlsx(wideToUtf8(outPath), g->grid, "Sheet1", &g->spans, &g->sheetLayout);
+          writeAllTablesXlsx(outPath);
           setInfoBar(InfoSeverity::Success, L"已导出到：" + fileNameFromPath(outPath));
           exported = true;
         } catch (const std::exception& e) {
@@ -2763,23 +2886,52 @@ void startRecognition() {
     return choices.empty() ? std::wstring() : choices[0].dir;
   };
 
-  const std::string structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
-  const std::string detId = wideToUtf8(selDir(kCtrlComboDet, g_config.det));
-  const std::string recId = wideToUtf8(selDir(kCtrlComboRec, g_config.rec));
-  if (structId.empty() || detId.empty() || recId.empty()) {
-    setInfoBar(InfoSeverity::Error, L"模型配置无效（缺少结构/检测/识别模型）。");
-    return;
-  }
-  tr::ModelDirs dirs;
-  dirs.structure = join(structId);
-  dirs.det = join(detId);
-  dirs.rec = join(recId);
-  dirs.tableCls = join(g_config.auxTableCls);
-  dirs.wiredCell = join(g_config.auxCellWired);
-  dirs.wirelessCell = join(g_config.auxCellWireless);
-
   const std::wstring source = selDir(kCtrlComboSource, g_config.ocrSources);
-  if (source != L"local") {
+  const std::string sourceUtf8 = wideToUtf8(source);
+  const bool tencent = source.rfind(L"tencent-", 0) == 0;
+
+  std::string structId, detId, recId;
+  tr::ModelDirs dirs;
+  if (!tencent) {
+    structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
+    detId = wideToUtf8(selDir(kCtrlComboDet, g_config.det));
+    recId = wideToUtf8(selDir(kCtrlComboRec, g_config.rec));
+    if (structId.empty() || detId.empty() || recId.empty()) {
+      setInfoBar(InfoSeverity::Error, L"模型配置无效（缺少结构/检测/识别模型）。");
+      return;
+    }
+    dirs.structure = join(structId);
+    dirs.det = join(detId);
+    dirs.rec = join(recId);
+    dirs.tableCls = join(g_config.auxTableCls);
+    dirs.wiredCell = join(g_config.auxCellWired);
+    dirs.wirelessCell = join(g_config.auxCellWireless);
+  }
+
+  if (tencent) {
+    std::string id, key;
+    if (Ctrl* edit = findCtrl(kCtrlTencentIdEdit)) id = wideToUtf8(edit->text);
+    if (Ctrl* edit = findCtrl(kCtrlTencentKeyEdit)) key = wideToUtf8(edit->text);
+    if (id.empty()) {
+      const char* env = std::getenv("TENCENTCLOUD_SECRET_ID");
+      if (env && *env) id = env;
+    }
+    if (key.empty()) {
+      const char* env = std::getenv("TENCENTCLOUD_SECRET_KEY");
+      if (env && *env) key = env;
+    }
+    if (id.empty() || key.empty()) {
+      setInfoBar(InfoSeverity::Error,
+                 L"请先在「腾讯云 SecretId / SecretKey」中填写密钥，或设置 "
+                 L"TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY。");
+      return;
+    }
+    dirs.useTencentOcr = true;
+    dirs.tencentVersion = sourceUtf8.size() > 8 ? sourceUtf8.substr(8) : "v3";
+    dirs.tencentSecretId = std::move(id);
+    dirs.tencentSecretKey = std::move(key);
+    if (const char* region = std::getenv("TENCENTCLOUD_REGION")) dirs.tencentRegion = region;
+  } else if (source != L"local") {
     std::string token;
     if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) token = wideToUtf8(edit->text);
     if (token.empty()) {
@@ -2793,7 +2945,7 @@ void startRecognition() {
     }
     dirs.useCloudOcr = true;
     dirs.cloudToken = std::move(token);
-    dirs.cloudModel = wideToUtf8(source);
+    dirs.cloudModel = sourceUtf8;
   }
 
   // Model folders this run needs up front: the selected structure, table classification,
@@ -2801,7 +2953,7 @@ void startRecognition() {
   // table type, which is only known after classification — so it is downloaded later,
   // once recognised, and only the wired or wireless variant that is actually used.
   std::vector<std::string> missingModels;
-  {
+  if (!dirs.useTencentOcr) {
     std::vector<std::string> required = {structId, g_config.auxTableCls};
     if (!dirs.useCloudOcr) {
       required.push_back(detId);
@@ -2885,8 +3037,8 @@ void startRecognition() {
       };
 
       tr::Recognizer rec(dirs, provision);
-      tr::TableResult result = rec.run(image8, recProgress, &g->cancel);
-      auto* payload = new tr::TableResult(std::move(result));
+      std::vector<tr::TableResult> results = rec.run(image8, recProgress, &g->cancel);
+      auto* payload = new std::vector<tr::TableResult>(std::move(results));
       if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
     } catch (const tr::Cancelled&) {
       PostMessageW(g->hwnd, WM_APP_CANCELLED, 0, 0);
@@ -3496,9 +3648,13 @@ void paintTableCard() {
       }
     }
 
-    if (hdr.right - (nextX + 4.0f) > 100.0f) {
+    float hintRight = hdr.right - 14.0f;
+    if (g->tables.size() > 1) {
+      if (Ctrl* prev = findCtrl(kCtrlTablePrev)) hintRight = prev->rect.left - 100.0f;
+    }
+    if (hintRight - (nextX + 4.0f) > 100.0f) {
       drawText(L"双击单元格复制 · Shift+滚轮横向滚动", g->fmtCaption,
-               D2D1::RectF(nextX + 2.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
+               D2D1::RectF(nextX + 2.0f, hdr.top, hintRight, hdr.bottom),
                g->theme.textTertiary);
     }
   } else {
@@ -3510,6 +3666,17 @@ void paintTableCard() {
   setBrush(g->theme.divider);
   g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
                   D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
+
+  if (g->tables.size() > 1) {
+    if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
+      std::wstring label = L"第 " + std::to_wstring(g->activeTable + 1) + L"/" +
+                           std::to_wstring(g->tables.size()) + L" 张";
+      const float w = textWidth(label, g->fmtMicro) + 8.0f;
+      drawText(label, g->fmtMicro,
+               D2D1::RectF(prev->rect.left - w, hdr.top, prev->rect.left - 4.0f, hdr.bottom),
+               g->theme.textSecondary);
+    }
+  }
 
   if (g->grid.empty()) {
     if (g->busy) {
@@ -3757,7 +3924,7 @@ void paintControls() {
                         D2D1::Point2F(r.right - 4.0f, r.bottom - 0.5f), g->brush, 1.0f);
       }
 
-      const bool hasReveal = c.enabled && !c.text.empty();
+      const bool hasReveal = c.enabled && c.revealable && !c.text.empty();
       const float eyeW = hasReveal ? 30.0f : 0.0f;
       const float pad = 10.0f;
       const std::wstring shown = c.masked ? std::wstring(c.text.size(), L'\x25CF') : c.text;
@@ -3770,7 +3937,7 @@ void paintControls() {
       g->dc->PushAxisAlignedClip(D2D1::RectF(r.left, r.top, r.right - eyeW, r.bottom),
                                  D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
       if (c.text.empty()) {
-        drawText(L"粘贴访问令牌", g->fmtBody,
+        drawText(c.placeholder, g->fmtBody,
                  D2D1::RectF(r.left + pad, r.top, r.right - pad, r.bottom),
                  g->theme.textTertiary);
       } else {
@@ -5688,6 +5855,30 @@ void onCommand(int id) {
       }
       break;
     }
+    case kCtrlTencentSave: {
+      Ctrl* idEdit = findCtrl(kCtrlTencentIdEdit);
+      Ctrl* keyEdit = findCtrl(kCtrlTencentKeyEdit);
+      const bool okId = idEdit && saveSecret(kTencentIdValue, wideToUtf8(idEdit->text));
+      const bool okKey = keyEdit && saveSecret(kTencentKeyValue, wideToUtf8(keyEdit->text));
+      if (!okId || !okKey) {
+        setInfoBar(InfoSeverity::Error, L"腾讯云密钥保存失败。");
+      } else if ((idEdit && idEdit->text.empty()) && (keyEdit && keyEdit->text.empty())) {
+        setInfoBar(InfoSeverity::Info, L"已清除腾讯云密钥。");
+      } else {
+        setInfoBar(InfoSeverity::Success, L"腾讯云密钥已保存（DPAPI 加密）。");
+      }
+      break;
+    }
+    case kCtrlTablePrev:
+    case kCtrlTableNext: {
+      if (g->tables.size() > 1) {
+        const int n = (int)g->tables.size();
+        int next = g->activeTable + (id == kCtrlTableNext ? 1 : -1);
+        next = (next % n + n) % n;
+        activateTable(next);
+      }
+      break;
+    }
     case kCtrlResetModels:
       for (Ctrl& c : g->controls) {
         if (c.kind == CtrlKind::Combo) c.sel = defaultChoiceIndex(c.items, c.itemCount);
@@ -5786,7 +5977,30 @@ void onSelectComboItem(int comboIdx, int item) {
   if (item < 0 || item >= c.itemCount) return;
   c.sel = item;
   if (c.id == kCtrlComboSource) {
-    if (c.items[item].dir != L"local") {
+    const std::wstring dir = c.items[item].dir;
+    const bool tencent = dir.rfind(L"tencent-", 0) == 0;
+    if (tencent) {
+      Ctrl* idEdit = findCtrl(kCtrlTencentIdEdit);
+      if (idEdit && idEdit->text.empty()) {
+        idEdit->text = utf8ToWide(loadSecret(kTencentIdValue));
+        if (idEdit->text.empty()) {
+          const char* env = std::getenv("TENCENTCLOUD_SECRET_ID");
+          if (env && *env) idEdit->text = utf8ToWide(env);
+        }
+        idEdit->caret = (int)idEdit->text.size();
+      }
+      Ctrl* keyEdit = findCtrl(kCtrlTencentKeyEdit);
+      if (keyEdit && keyEdit->text.empty()) {
+        keyEdit->text = utf8ToWide(loadSecret(kTencentKeyValue));
+        if (keyEdit->text.empty()) {
+          const char* env = std::getenv("TENCENTCLOUD_SECRET_KEY");
+          if (env && *env) keyEdit->text = utf8ToWide(env);
+        }
+        keyEdit->caret = (int)keyEdit->text.size();
+      }
+      setInfoBar(InfoSeverity::Info,
+                 L"腾讯云模式：图片将上传至腾讯云表格识别；请填写 SecretId / SecretKey。");
+    } else if (dir != L"local") {
       if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) {
         if (edit->text.empty()) {
           edit->text = utf8ToWide(loadCloudToken());
@@ -6164,7 +6378,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       for (Ctrl& e : g->controls) {
         if (e.kind != CtrlKind::Edit) continue;
-        bool eh = e.visible && e.enabled && !e.text.empty() && dp.x >= e.rect.right - 30.0f &&
+        bool eh = e.visible && e.enabled && e.revealable && !e.text.empty() &&
+                  dp.x >= e.rect.right - 30.0f &&
                   dp.x <= e.rect.right && dp.y >= e.rect.top && dp.y <= e.rect.bottom;
         if (eh != e.eyeHot) {
           e.eyeHot = eh;
@@ -6338,7 +6553,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (ctrl >= 0 && g->controls[ctrl].kind == CtrlKind::Edit && g->controls[ctrl].enabled) {
         Ctrl& e = g->controls[ctrl];
-        if (!e.text.empty() && dp.x >= e.rect.right - 30.0f) {
+        if (e.revealable && !e.text.empty() && dp.x >= e.rect.right - 30.0f) {
           // Inline reveal glyph: toggle masking without stealing focus.
           e.masked = !e.masked;
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -6643,12 +6858,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (wParam == VK_END) {
           e.caret = (int)e.text.size();
         } else if (wParam == VK_RETURN) {
-          onCommand(kCtrlCloudTokenSave);
+          onCommand(e.id == kCtrlTencentIdEdit || e.id == kCtrlTencentKeyEdit
+                        ? kCtrlTencentSave
+                        : kCtrlCloudTokenSave);
         } else if (wParam == VK_ESCAPE) {
-          e.text = utf8ToWide(loadCloudToken());
-          if (e.text.empty()) {
-            const char* env = std::getenv("PADDLEOCR_TOKEN");
-            if (env && *env) e.text = utf8ToWide(env);
+          if (e.id == kCtrlTencentIdEdit || e.id == kCtrlTencentKeyEdit) {
+            const bool isId = e.id == kCtrlTencentIdEdit;
+            e.text = utf8ToWide(loadSecret(isId ? kTencentIdValue : kTencentKeyValue));
+            if (e.text.empty()) {
+              const char* env =
+                  std::getenv(isId ? "TENCENTCLOUD_SECRET_ID" : "TENCENTCLOUD_SECRET_KEY");
+              if (env && *env) e.text = utf8ToWide(env);
+            }
+          } else {
+            e.text = utf8ToWide(loadCloudToken());
+            if (e.text.empty()) {
+              const char* env = std::getenv("PADDLEOCR_TOKEN");
+              if (env && *env) e.text = utf8ToWide(env);
+            }
           }
           e.caret = (int)e.text.size();
           e.focused = false;
@@ -6710,7 +6937,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!g->busy) {
           for (int i = 0; i < (int)g->controls.size(); ++i) {
             Ctrl& c = g->controls[i];
-            if (c.id == kCtrlCloudTokenEdit && c.visible && c.enabled) {
+            if ((c.id == kCtrlCloudTokenEdit || c.id == kCtrlTencentIdEdit) && c.visible &&
+                c.enabled) {
               g->focusEdit = i;
               c.focused = true;
               c.caret = (int)c.text.size();
@@ -6822,21 +7050,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_APP_DONE: {
-      auto* result = reinterpret_cast<tr::TableResult*>(lParam);
-      g->grid = std::move(result->grid);
-      g->spans = std::move(result->spans);
-      g->rawColPx.clear();
-      g->rawColPx.reserve(result->colPx.size());
-      for (double v : result->colPx) g->rawColPx.push_back(static_cast<float>(v));
-      g->rawRowPx.clear();
-      g->rawRowPx.reserve(result->rowPx.size());
-      for (double v : result->rowPx) g->rawRowPx.push_back(static_cast<float>(v));
-      g->sheetLayout = tr::SheetLayout::fromPixels(result->colPx, result->rowPx);
-      delete result;
-      recomputeColumnWidths();
-      g->scrollX = g->scrollY = 0.0f;
-      g->hoverRow = g->hoverCol = -1;
-      g->selRow = g->selCol = -1;
+      auto* payload = reinterpret_cast<std::vector<tr::TableResult>*>(lParam);
+      g->tables = std::move(*payload);
+      delete payload;
+      g->activeTable = 0;
+      if (!g->tables.empty()) {
+        activateTable(0);
+      } else {
+        g->grid.clear();
+        g->spans.clear();
+        g->rawColPx.clear();
+        g->rawRowPx.clear();
+        g->sheetLayout = tr::SheetLayout{};
+      }
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 100;
       g->animProgressPct = 100.0f;
@@ -6845,17 +7071,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (g->worker.joinable()) g->worker.join();
       g->busy = false;
       syncControlStates();
+      layoutUI();
       if (g->grid.empty()) {
         setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
       } else {
-        setInfoBar(InfoSeverity::Success,
-                   L"识别完成，共提取 " + std::to_wstring(g->grid.size()) + L" 行 × " +
-                       std::to_wstring(g->colWidths.size()) + L" 列。");
+        std::wstring doneMsg = L"识别完成，共 " + std::to_wstring(g->tables.size()) +
+                               L" 张表；当前 " + std::to_wstring(g->grid.size()) + L" 行 × " +
+                               std::to_wstring(g->colWidths.size()) + L" 列。";
+        setInfoBar(InfoSeverity::Success, doneMsg);
       }
       if (!g->autoExportPath.empty()) {
         try {
-          tr::writeXlsx(wideToUtf8(g->autoExportPath), g->grid, "Sheet1", &g->spans,
-                        &g->sheetLayout);
+          writeAllTablesXlsx(g->autoExportPath);
           DestroyWindow(hwnd);
         } catch (const std::exception& e) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));

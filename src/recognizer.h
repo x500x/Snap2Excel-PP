@@ -24,6 +24,14 @@ struct ModelDirs {
   bool useCloudOcr = false;
   std::string cloudToken;
   std::string cloudModel = "PP-OCRv6";
+
+  // Optional Tencent Cloud table-recognition backend (v1/v2/v3). When enabled the
+  // whole table comes from the Tencent API; no local model is loaded.
+  bool useTencentOcr = false;
+  std::string tencentVersion = "v3";
+  std::string tencentSecretId;
+  std::string tencentSecretKey;
+  std::string tencentRegion;
 };
 
 struct TableResult {
@@ -60,9 +68,10 @@ class Recognizer {
                       bool reuseModels = false);
 
   // Runs the full pipeline on one image. `cancel` may be null. Throws Cancelled or
-  // std::runtime_error. Returns cell text as a rectangular grid.
-  TableResult run(const std::string& imagePath, const ProgressFn& progress,
-                  const std::atomic<bool>* cancel) const;
+  // std::runtime_error. Returns one entry per detected table (local pipeline yields one;
+  // the Tencent backend can yield several), each with cell text as a rectangular grid.
+  std::vector<TableResult> run(const std::string& imagePath, const ProgressFn& progress,
+                               const std::atomic<bool>* cancel) const;
 
  private:
   struct Impl;

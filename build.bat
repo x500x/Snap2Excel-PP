@@ -35,20 +35,20 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
   /I"third_party\paddle\include" ^
   /I"third_party\opencv5_install\include" ^
   /Fo:build\ /Fd:build\vc.pdb ^
-  /c src\main.cpp src\recognizer.cpp src\cloud_ocr.cpp
+  /c src\main.cpp src\recognizer.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp
 cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /I"src" /I"third_party" ^
   /Fo:build\clipper.obj /c third_party\clipper.cpp
 rem CLI exe icon: same resources/app.rc as the GUI (resources/app.ico).
 rc /nologo /I resources /fo build\app.res resources\app.rc
 cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
-  build\main.obj build\recognizer.obj build\cloud_ocr.obj build\clipper.obj ^
+  build\main.obj build\recognizer.obj build\cloud_ocr.obj build\tencent_ocr.obj build\clipper.obj ^
   build\app.res ^
   /link /MANIFEST:NO /WX /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^
   paddle_inference.lib common.lib phi.lib ^
   opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib opencv_flann500.lib opencv_features500.lib opencv_core500.lib ^
-  libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib ^
+  libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib bcrypt.lib ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib
 
 rem --- Ship the VC++ OpenMP runtime app-local -----------------------------------

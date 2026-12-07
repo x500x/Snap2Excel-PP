@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "github": {
     "owner": "x500x",
     "repo": "Snap2Excel-PP",
@@ -9,7 +9,10 @@
   "ocr_sources": [
     { "label": "本地模型（默认）", "value": "local", "default": true },
     { "label": "云端 PP-OCRv6", "value": "PP-OCRv6" },
-    { "label": "云端 PP-OCRv5", "value": "PP-OCRv5" }
+    { "label": "云端 PP-OCRv5", "value": "PP-OCRv5" },
+    { "label": "腾讯云表格识别 V3（推荐）", "value": "tencent-v3" },
+    { "label": "腾讯云表格识别 V2", "value": "tencent-v2" },
+    { "label": "腾讯云表格识别 V1", "value": "tencent-v1" }
   ],
   "structure": [
     { "label": "SLANet_plus（推荐）", "dir": "SLANet_plus", "default": true },

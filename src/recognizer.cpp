@@ -11,6 +11,7 @@
 #include "cloud_ocr.h"
 #include "image_decode.h"
 #include "pipeline.h"
+#include "tencent_ocr.h"
 #include "win_path.h"
 
 namespace tr {
@@ -157,8 +158,9 @@ void deriveGeometry(const std::vector<std::string>& structure,
 
 }  // namespace
 
-TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& progress,
-                            const std::atomic<bool>* cancel) const {
+std::vector<TableResult> Recognizer::run(const std::string& imagePath,
+                                         const ProgressFn& progress,
+                                         const std::atomic<bool>* cancel) const {
   auto report = [&](int pct, const wchar_t* stage) {
     if (progress) progress(pct, stage);
   };
@@ -172,6 +174,14 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
   if (bgr.empty())
     throw std::runtime_error("无法读取图片：" + narrowUtf8(why.empty() ? L"未知原因" : why));
   checkCancel(cancel);
+
+  // Tencent's table API returns the whole table, so it bypasses structure/classification/
+  // cell detection entirely and can return several tables for one image.
+  if (impl_->dirs.useTencentOcr) {
+    TencentOcr tencent(TencentConfig{impl_->dirs.tencentVersion, impl_->dirs.tencentSecretId,
+                                     impl_->dirs.tencentSecretKey, impl_->dirs.tencentRegion});
+    return tencent.run(bgr, progress, cancel);
+  }
 
   TableResult result;
 
@@ -414,7 +424,9 @@ TableResult Recognizer::run(const std::string& imagePath, const ProgressFn& prog
     result.rowPx.clear();
   }
   report(100, L"完成");
-  return result;
+  std::vector<TableResult> out;
+  out.push_back(std::move(result));
+  return out;
 }
 
 // ---------------------------------------------------------------------------

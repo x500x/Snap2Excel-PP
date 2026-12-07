@@ -1,8 +1,8 @@
 // Table recognition CLI: image -> xlsx, matching paddlex 3.8.0 TableRecognitionPipelineV2.
 //
 // Usage:
-//   Snap2Excel-PP-cli <image>... --models <dir> [--out out.xlsx | --out-dir <dir>]
-//                       [--list <file>] [--cloud PP-OCRv6|PP-OCRv5]
+//   Snap2Excel-PP-cli <image>... [--models <dir>] [--out out.xlsx | --out-dir <dir>]
+//                       [--list <file>] [--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3]
 //
 // One image writes --out (default out.xlsx). Several images run in one process and load
 // each model once: --out-dir names the folder for <image-stem>.xlsx, otherwise every
@@ -11,10 +11,16 @@
 // --cloud replaces local det+rec with the PaddleOCR AI Studio API; PADDLEOCR_TOKEN
 // must be set. Table structure / classification / cell detection stay local.
 //
+// --tencent sends the whole image to Tencent Cloud table recognition (v1/v2/v3) and
+// bypasses all local models; TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY are
+// required (TENCENTCLOUD_REGION optional). One workbook is written per image, with one
+// worksheet per detected table.
+//
 // <dir> must contain subdirectories:
 //   SLANet_plus, PP-OCRv6_medium_det, PP-OCRv6_small_rec,
 //   PP-LCNet_x1_0_table_cls, RT-DETR-L_wired_table_cell_det, RT-DETR-L_wireless_table_cell_det
 // (tools/fetch_models.py produces exactly this layout).
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +41,7 @@ struct Args {
   std::string list;     // file with one image path per line
   std::string models;
   std::string cloud;    // PP-OCRv6 / PP-OCRv5; empty = local det+rec
+  std::string tencent;  // v1 / v2 / v3; empty = not Tencent
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -46,6 +53,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--list" && i + 1 < argc) a.list = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--models" && i + 1 < argc) a.models = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--cloud" && i + 1 < argc) a.cloud = argv[++i];
+    else if (s == "--tencent" && i + 1 < argc) a.tencent = argv[++i];
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -126,11 +134,15 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (args.images.empty() || args.models.empty()) {
+  if (args.images.empty() || (args.models.empty() && args.tencent.empty())) {
     std::fprintf(stderr,
                  "usage: Snap2Excel-PP-cli <image>... --models <dir> "
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
-                 "[--cloud PP-OCRv6|PP-OCRv5]\n");
+                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3]\n");
+    return 2;
+  }
+  if (!args.cloud.empty() && !args.tencent.empty()) {
+    std::fprintf(stderr, "--cloud 与 --tencent 不能同时使用\n");
     return 2;
   }
   const bool multi = args.images.size() > 1;
@@ -146,12 +158,14 @@ int main(int argc, char** argv) {
   }
 
   tr::ModelDirs dirs;
-  dirs.structure = joinPath(args.models, "SLANet_plus");
-  dirs.det = joinPath(args.models, "PP-OCRv6_medium_det");
-  dirs.rec = joinPath(args.models, "PP-OCRv6_small_rec");
-  dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
-  dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
-  dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
+  if (!args.models.empty()) {
+    dirs.structure = joinPath(args.models, "SLANet_plus");
+    dirs.det = joinPath(args.models, "PP-OCRv6_medium_det");
+    dirs.rec = joinPath(args.models, "PP-OCRv6_small_rec");
+    dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
+    dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
+    dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
+  }
 
   if (!args.cloud.empty()) {
     const char* token = std::getenv("PADDLEOCR_TOKEN");
@@ -162,6 +176,26 @@ int main(int argc, char** argv) {
     dirs.useCloudOcr = true;
     dirs.cloudToken = token;
     dirs.cloudModel = args.cloud;
+  }
+
+  if (!args.tencent.empty()) {
+    std::string version = args.tencent;
+    for (char& c : version) c = (char)std::tolower((unsigned char)c);
+    if (version != "v1" && version != "v2" && version != "v3") {
+      std::fprintf(stderr, "--tencent 只能取 v1、v2 或 v3\n");
+      return 2;
+    }
+    const char* secretId = std::getenv("TENCENTCLOUD_SECRET_ID");
+    const char* secretKey = std::getenv("TENCENTCLOUD_SECRET_KEY");
+    if (!secretId || !*secretId || !secretKey || !*secretKey) {
+      std::fprintf(stderr, "TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY is not set\n");
+      return 2;
+    }
+    dirs.useTencentOcr = true;
+    dirs.tencentVersion = version;
+    dirs.tencentSecretId = secretId;
+    dirs.tencentSecretKey = secretKey;
+    if (const char* region = std::getenv("TENCENTCLOUD_REGION")) dirs.tencentRegion = region;
   }
 
   // Batch mode keeps every stage's predictor loaded so the model-load time is paid once
@@ -198,18 +232,38 @@ int main(int argc, char** argv) {
     // missing model, …) escapes main and terminates the process with 0xC0000409,
     // printing nothing. In batch mode one bad image must not stop the rest.
     try {
-      tr::TableResult result = recognizer.run(image, nullptr, nullptr);
+      std::vector<tr::TableResult> results = recognizer.run(image, nullptr, nullptr);
       const auto tEnd = std::chrono::steady_clock::now();
+      if (results.empty()) throw std::runtime_error("未识别出表格内容");
 
-      tr::SheetLayout layout = tr::SheetLayout::fromPixels(result.colPx, result.rowPx);
-      tr::writeXlsx(outPath, result.grid, "Sheet1", &result.spans, &layout);
+      std::vector<tr::SheetLayout> layouts;
+      layouts.reserve(results.size());
+      std::vector<tr::SheetSpec> sheets;
+      sheets.reserve(results.size());
+      for (size_t ti = 0; ti < results.size(); ++ti) {
+        layouts.push_back(tr::SheetLayout::fromPixels(results[ti].colPx, results[ti].rowPx));
+        const std::string name =
+            results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1);
+        sheets.push_back(tr::SheetSpec{name, &results[ti].grid, &results[ti].spans, &layouts[ti]});
+      }
+      if (sheets.size() == 1)
+        tr::writeXlsx(outPath, results[0].grid, "Sheet1", &results[0].spans, &layouts[0]);
+      else
+        tr::writeXlsxMultiSheet(outPath, sheets);
 
       const auto ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - t0).count();
       std::printf("total %lld ms\n", (long long)ms);
-      std::printf("table_cls=%s rows=%zu cols=%zu\n", result.tableCls.c_str(),
-                  result.grid.size(), result.grid.empty() ? 0 : result.grid[0].size());
-      if (result.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
+      const tr::TableResult& first = results.front();
+      std::printf("table_cls=%s rows=%zu cols=%zu tables=%zu\n", first.tableCls.c_str(),
+                  first.grid.size(), first.grid.empty() ? 0 : first.grid[0].size(),
+                  results.size());
+      if (results.size() > 1) {
+        for (size_t ti = 0; ti < results.size(); ++ti)
+          std::printf("  table[%zu] rows=%zu cols=%zu\n", ti + 1, results[ti].grid.size(),
+                      results[ti].grid.empty() ? 0 : results[ti].grid[0].size());
+      }
+      if (first.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
       ++ok;
     } catch (const std::exception& e) {
       if (multi) std::fprintf(stderr, "  失败：%s\n", e.what());

@@ -243,6 +243,34 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 - **数据隐私**：云端模式会将图片上传至百度 AI Studio，请勿用于敏感数据。
 - **测试范围**：云端结果不保证与本地 Golden Test 逐格一致，`tools\verify_golden.py` 仅针对本地模型。
 
+## 腾讯云表格识别（可选）
+
+除了本地模型与 PaddleOCR AI Studio 文本通道，还支持把整张表交给腾讯云**表格识别**接口：V3 `RecognizeTableAccurateOCR`、V2 `RecognizeTableOCR`、V1 `TableOCR`（旧版，仅老客户可继续使用）。该模式直接返回单元格行列号、合并范围与文字，因此不再加载本地的表格结构 / 分类 / 单元格检测模型。
+
+**V2/V3 支持一张图片内多张表**：每张表写入独立工作表（`Sheet1`、`Sheet2`…），GUI 结果区右上角可用 `<` / `>` 切换预览；导出 XLSX 写出全部工作表，复制 TSV 与写入 WPS 针对当前选中的表。
+
+1. **获取密钥**：在腾讯云控制台「访问管理 → API 密钥管理」创建 `SecretId` / `SecretKey`，并确认已开通文字识别服务。
+2. **GUI 配置**：在 **文本来源** 中选择「腾讯云表格识别 V3/V2/V1」，填写 `SecretId` / `SecretKey` 后点击 **保存腾讯云密钥**（或按 `Enter`）。密钥通过 Windows DPAPI 加密保存在 `HKCU\Software\PPTableOCR`，仅当前用户可解密；未保存时回退读取环境变量。
+3. **CLI / 脚本化调用**：
+
+```bat
+set TENCENTCLOUD_SECRET_ID=你的SecretId
+set TENCENTCLOUD_SECRET_KEY=你的SecretKey
+rem 可选：set TENCENTCLOUD_REGION=ap-guangzhou
+build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
+```
+
+腾讯云模式不需要 `--models`，也不能与 `--cloud` 同时使用。
+
+**注意事项：**
+
+- **图片大小**：`ImageBase64` 上限 V3 10 MB、V2 7 MB、V1 3 MB；客户端会先尝试 PNG，超限再降 JPEG 质量并等比缩小，仍超限则报错。
+- **频率限制**：V3 默认 2 次/秒，V2/V1 10 次/秒；批量识别遇到限频会自动退避重试。
+- **V1 限制**：V1 是旧版接口，官方不再升级，新账号可能无法调用（返回 `FailedOperation.UnOpenError`）；表头单元格可能不带行列坐标，客户端会跳过这些无法定位的单元格。
+- **多表与工作表**：V1 为单表；V2/V3 返回多张表时每张表一个工作表。表名按 `Sheet1..SheetN` 命名。
+- **测试范围**：腾讯云结果不参与 `tools\verify_golden.py`（该脚本只覆盖本地模型）；其单元格位置依赖腾讯云返回的行列索引。
+- **数据隐私与计费**：图片会上传至腾讯云，接口按调用计费，请勿用于敏感数据。
+
 ## 常见失败与原因
 
 识别流程抛出的错误会原样显示在界面顶部信息条（`识别失败：<原因>`），CLI 则输出到 stderr 并以退出码 `1` 结束。下面按失败点说明具体原因与处理办法。
@@ -275,6 +303,9 @@ build\Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run
 | 云端识别失败：`<errorMsg>` | AI Studio 返回任务失败（配额、图片过大、模型不匹配） | 按 `errorMsg` 处理；单文件上限 50 MB |
 | 云端任务超时，仍在排队 | `PP-OCRv6` 高峰排队超过 10 分钟 | 稍后重试，或切换 `PP-OCRv5` / 本地模型 |
 | 无法连接云端服务 / 云端请求发送失败 | 无网络、代理或防火墙拦截 | 检查网络；确认可访问 `paddleocr.aistudio-app.com` |
+| 腾讯云识别失败：`<Message>`（`<Code>`） | 密钥错误、服务未开通、欠费、限频或图片过大 | 按 Code 处理；确认已开通文字识别并检查 `TENCENTCLOUD_REGION` |
+| 未配置腾讯云 SecretId / SecretKey | 选择腾讯云来源但未填写或未设置环境变量 | 在 GUI 填写并保存，或设置 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` |
+| 腾讯云未返回单元格坐标 | V2/V3 响应没有可用的 Cells（或 V1 只有无坐标表头） | 改用 V2/V3，或检查图片是否包含可识别表格 |
 | 导出失败 / cannot write xlsx | 目标路径不可写、文件被 Excel/WPS 占用 | 关闭已打开的同名文件，或换保存位置 |
 
 > 提示：CLI 会把异常打印到 stderr 并返回 `1`。旧版本中这类异常未被捕获，进程会以 `0xC0000409` 直接终止且没有任何输出，排查时容易误以为是程序崩溃。
@@ -348,6 +379,8 @@ Snap2Excel-PP/
 │   ├── pipeline.h         # 表格分类、RT-DETR 单元格检测、OCR 流水线、单元格匹配与 HTML 生成
 │   ├── recognizer.h/.cpp  # 可复用的端到端识别流水线（CLI 与 GUI 共用）
 │   ├── cloud_ocr.h/.cpp   # 可选云端 OCR（PaddleOCR AI Studio 异步任务 API）
+│   ├── http_client.h      # WinHTTP 请求封装（云端 OCR 共用）
+│   ├── tencent_ocr.h/.cpp # 腾讯云表格识别 v1/v2/v3（TC3 签名、单元格 → TableResult）
 │   ├── model_fetch.cpp/.h # 模型清单、校验、解包与断点续传
 │   ├── mirror_fetch.cpp/.h # GitHub 镜像测速、分段下载与清单多源校验
 │   ├── xlsx.h             # 无依赖 XLSX 写出器（inline string + stored ZIP）

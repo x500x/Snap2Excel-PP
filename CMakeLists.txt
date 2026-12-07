@@ -27,6 +27,7 @@ endif()
 add_library(table_rec_core STATIC
   src/recognizer.cpp
   src/cloud_ocr.cpp
+  src/tencent_ocr.cpp
   third_party/clipper.cpp)
 
 target_include_directories(table_rec_core PUBLIC
@@ -44,7 +45,7 @@ target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
 # /W4 /WX makes the highest warning level fatal for our code. It is applied per source
 # so vendored translation units can stay at /W0 without cl's "overriding /W4 with /W0"
 # command-line warning. /utf-8 is also per source: clipper.cpp is Latin-1, not UTF-8.
-set_source_files_properties(src/main.cpp src/recognizer.cpp src/cloud_ocr.cpp
+set_source_files_properties(src/main.cpp src/recognizer.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp
   PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
 set_source_files_properties(third_party/clipper.cpp PROPERTIES COMPILE_OPTIONS "/W0")
 
@@ -54,7 +55,7 @@ target_link_libraries(table_rec_core PUBLIC
   paddle_inference common phi
   opencv_imgcodecs500 opencv_imgproc500 opencv_geometry500
   opencv_flann500 opencv_features500 opencv_core500
-  winhttp windowscodecs ole32
+  winhttp windowscodecs ole32 bcrypt
   libjpeg-turbo libpng zlib libclapack)
 
 # Command-line tool. resources/app.rc gives the console exe the same icon as the GUI
