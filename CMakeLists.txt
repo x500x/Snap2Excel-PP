@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Dependencies are vendored under third_party/ (see README.md for how they were produced):
-#   third_party/paddle          - Paddle Inference 3.3.1 prebuilt (Windows CPU, VS2019 x64)
+#   third_party/paddle          - Paddle Inference 3.2.2 prebuilt (Windows CPU, VS2019 x64)
 #   third_party/opencv5_install - OpenCV 5.0.0 static build (core/geometry/imgproc/imgcodecs)
 #   third_party/clipper.{hpp,cpp} - Clipper 6.4.2 (pyclipper's copy, for DB unclip parity)
 set(PADDLE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/paddle")

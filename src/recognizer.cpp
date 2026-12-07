@@ -59,16 +59,18 @@ struct Recognizer::Impl {
 };
 
 namespace {
-// oneDNN is off for every model by default. The det, struct and cell models abort with
-// "ConvertPirAttribute2RuntimeAttribute not support [ArrayAttribute<DoubleAttribute>]"
-// in Paddle Inference 3.3.1's PIR oneDNN executor, and for rec it is slower than the
-// clone-based parallel path (oneDNN serializes better than it parallelizes tiny crops).
-// SNAP2EXCEL_ONEDNN="rec" re-enables it per model for measurement; "none"/"all" are
-// also accepted.
+// oneDNN is enabled for det and cell only. On Paddle 3.2.2 both are several times faster
+// with bit-identical output (det 10.5 s -> 3.1 s, cell 4.1 s -> 1.9 s on the dense golden
+// sheet). It stays off for rec (the clone-based parallel path is faster: oneDNN does not
+// parallelize tiny 48-px crops well) and for struct (slower once the branches run
+// concurrently). SNAP2EXCEL_ONEDNN="none" / "all" / a comma list overrides the defaults
+// for measurement.
 ModelEngineOptions defaultEngineOptions() {
   ModelEngineOptions o;
+  o.det.enableOnednn = true;
+  o.cell.enableOnednn = true;
   const char* env = std::getenv("SNAP2EXCEL_ONEDNN");
-  if (!env || !*env) return o;  // oneDNN off by default: the clone-based rec path is faster
+  if (!env || !*env) return o;
   const std::string list = env;
   auto has = [&](const char* name) {
     if (list == "all") return true;

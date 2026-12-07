@@ -55,6 +55,19 @@ cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
   libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib bcrypt.lib ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib
 
+rem --- Ship the Paddle Inference runtime next to the exes -----------------------
+rem The prebuilt package's own DLLs (paddle_inference/phi/common) and the oneDNN/MKL
+rem runtimes it needs must sit beside the exe. Copying them here means a fresh checkout
+rem (where build\ starts empty) still produces a runnable bundle instead of relying on
+rem stale files from a previous build.
+copy /y third_party\paddle\lib\paddle_inference.dll build\ >nul
+copy /y third_party\paddle\lib\phi.dll build\ >nul
+copy /y third_party\paddle\lib\common.dll build\ >nul
+copy /y third_party\third_party\install\onednn\lib\mkldnn.dll build\ >nul
+copy /y third_party\third_party\install\mklml\lib\mklml.dll build\ >nul
+copy /y third_party\third_party\install\mklml\lib\libiomp5md.dll build\ >nul
+echo [OK] Paddle runtime DLLs copied next to the exe
+
 rem --- Ship the VC++ OpenMP runtime app-local -----------------------------------
 rem mkldnn.dll (pulled in by paddle_inference.dll) imports VCOMP140.DLL from the VC++
 rem Redistributable, which is not part of Windows. A missing or mismatched copy on the

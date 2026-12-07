@@ -1,6 +1,6 @@
 # Snap2Excel-PP
 
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.3.1%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-Apache%202.0-green)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.2.2%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-Apache%202.0-green)
 
 **Snap2Excel-PP** 是一款默认完全离线的 Windows 表格图片识别工具：把截图、照片或剪贴板里的表格，直接变成可编辑的 Excel。底层使用 Paddle Inference C++ 推理，前后处理与 PaddleX / PaddleOCR 逐行对齐，**逐单元格**还原文字、合并单元格、列宽与行高；提供原生 Win32 + Direct2D 图形界面与命令行工具，运行时零 Python 依赖。
 
@@ -27,7 +27,7 @@
 
 ### 准：与 PaddleX / PaddleOCR 逐单元格对齐
 
-- **同版本推理与图像处理**：Paddle Inference 3.3.1（FP32，无 ONNX 转换、无量化）+ OpenCV 5.0.0，保证轮廓、`minAreaRect`、`unclip` 等数值与 Python 端一致。
+- **同版本推理与图像处理**：Paddle Inference 3.2.2（FP32，无 ONNX 转换、无量化）+ OpenCV 5.0.0，保证轮廓、`minAreaRect`、`unclip` 等数值与 Python 端一致。
 - **逐行对齐前后处理**：以 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 为基准实现，包含文本检测、CTC 识别、表格结构、单元格检测与文本匹配。
 - **Golden Test 不是抽样**：`verify/` 语料逐单元格比对，当前 **4/4 图片、0 mismatched cell(s)**。任一格文字、合并区域或行列结构变化都会被判为回归。
 - **合并与网格异常有兜底**：结构模型漏判 `rowspan`、检测框误合并相邻行、检测框多出一行时，会按检测框与结构 token 的几何关系重建网格，而不是把错误直接写进 Excel。
@@ -334,7 +334,7 @@ build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 
 | 依赖 | 说明 / 来源 |
 | --- | --- |
-| Paddle Inference 3.3.1 (Windows CPU, VS2019 x64) | [paddle_inference.zip](https://paddle-inference-lib.bj.bcebos.com/3.3.1/cxx_c/Windows/CPU/x86-64_avx-mkl-vs2019/paddle_inference.zip) |
+| Paddle Inference 3.2.2 (Windows CPU, VS2019 x64) | [paddle_inference.zip](https://paddle-inference-lib.bj.bcebos.com/3.2.2/cxx_c/Windows/CPU/x86-64_avx-mkl-vs2019/paddle_inference.zip) |
 | OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
 | Clipper 6.4.2 | 来自 `pyclipper 1.3.0.post6` sdist 的 `clipper.cpp` / `clipper.hpp` |
 | nlohmann/json 3.11.3 | 单头文件 |
@@ -367,7 +367,7 @@ set SNAP2EXCEL_PROFILE=1
 build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
 
-未设置该变量时行为与输出完全不变。`SNAP2EXCEL_ONEDNN=rec|det|cell|cls|struct|all|none` 可逐模型开启/关闭 oneDNN（默认全关：Paddle 3.3.1 的 PIR oneDNN 执行器对 det/struct/cell 会抛 `ConvertPirAttribute2RuntimeAttribute not support`，而 rec 在克隆并行路径下反而更慢）。
+未设置该变量时行为与输出完全不变。`SNAP2EXCEL_ONEDNN=det|rec|cell|cls|struct|all|none` 可逐模型开启/关闭 oneDNN。默认仅对 **det 与 cell** 开启（Paddle 3.2.2 上二者提速数倍且输出逐位一致：密集表上 det 约 10.5 s → 3.1 s，cell 约 4.1 s → 1.9 s）；**rec 保持关闭**（克隆并行路径比 oneDNN 快），struct 在并发下也略慢。Paddle 3.3.1 的 PIR oneDNN 执行器曾对 det/struct/cell 抛 `ConvertPirAttribute2RuntimeAttribute not support`，该问题在 3.2.2 上不存在，因此运行时版本锁定为 3.2.2。
 
 **CPU 并发模型**：识别分两条只读 `bgr` 的独立支路——文本支路（检测→识别）与表格支路（分类→结构→单元格）。物理核心 ≥ 4 时两条支路并发执行（表格支路分得一半核心）；文本识别把每个裁剪按原始 `recPreprocessOne` 预处理成单张后，由多个 `Predictor::Clone()` 并行识别，因此结果与串行逐条识别逐位一致。
 
@@ -463,7 +463,7 @@ Snap2Excel-PP/
 9. **单元格检测框误合并时的修正**：与上一条相反，RT-DETR 偶尔把上下相邻的两格检测成一个跨两行的框（如 6×4 文件列表中最后一列，第 1、2 行的框被合并）。两行的文字都会匹配进这个框，于是挤进同一格。token 结构规整且每格都是普通 1×1 时，结构模型每个 `<td>` 的 bbox 正好一一对应网格；若某个检测框与两个以上网格格都有大半重叠，就判定为误合并，改用结构模型的 bbox 重建网格（复用同一套几何逻辑），否则保持原路径。
 10. **检测框多出一行导致整行丢失时的修正**：RT-DETR 有时在表格范围外多检出一行（如最后一行下方的边框带，或标题上方的碎片），检测行数比 token 行数多一行。`mapAndGetMax` 会把多出的这一行整体并入最后一个 token 行，于是该行的文字整行丢失（销售明细表中 `5 / 蓝牙耳机 / 199.00 / 30 / 5970.00` 消失，其序号 `5` 被粘进上一行）。当 token 各行等宽、且按每行中心 y 落在结构 bbox 的纵向范围内筛选后，检测行数恰好等于 token 行数时，改为与 token 一一对应（丢弃范围外的行），不再走 `mapAndGetMax` 的重排。该分支与上一条的误合并判定互斥。
 11. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取张量时需按 dtype 分派，不可统一按 `float32` 解析。
-12. **Paddle 3.3.1 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
+12. **Paddle 3.2.2 新 IR 配置**：必须显式开启 `EnableNewIR`、`EnableNewExecutor` 与 `SetOptimizationLevel(3)`，否则加载 PIR 模型会触发 `memory_optimize_pass` 报错。
 13. **非 ASCII（中文）路径**：所有文件读写都经 `src/win_path.h` 的宽字符 Win32 API，不依赖进程代码页；OpenCV `imread` 改为读入字节后 `imdecode`；Paddle 用 `SetProgFile` / `SetParamsFile` 并传入 `CP_ACP` 编码的路径（两参数 `SetModel` 在 ANSI 编码的路径上会 fastfail，`SetModelBuffer` 在此预编译包中对 PIR 模型会段错误）；CLI 的 `argv` 按 `CP_ACP` 转成 UTF-8。程序仍内嵌 `<activeCodePage>UTF-8</activeCodePage>` manifest（Windows 10 1803+ 生效），此时 `CP_ACP` 即 UTF-8，上述转换退化为无操作。
 14. **WebP / TIFF 解码回退**：随包 OpenCV 5.0.0 只编译了 JPEG / PNG 解码器（`cvconfig.h` 中无 `HAVE_TIFF` / `HAVE_WEBP`），而 GUI 预览走 WIC，能显示 WebP / TIFF。若识别阶段只调用 `cv::imdecode`，用户会看到预览正常、识别却报「无法读取图片」。`src/image_decode.h` 在 `imdecode` 返回空时回退到 WIC（`IWICImagingFactory` + `GUID_WICPixelFormat24bppBGR`），并按 `System.Photo.Orientation` 应用 EXIF 方向，与 OpenCV 的默认行为一致。WIC 需要 COM，GUI 的工作线程未初始化 COM，因此解码时用 `CoInitializeEx(COINIT_MULTITHREADED)` 自行初始化（`RPC_E_CHANGED_MODE` 时不反初始化）。
 15. **超宽 / 密集有线表的结构重建**：`SLANet_plus` 会把输入长边缩放到 488 px；对 1200×850、约 43 行的宽表，每行只剩约 8 px，相邻行会被合并（43 行只识别出 28 行，多行文字挤进同一格）。当表格为有线表、OCR 文本行数 ≥ 6 且整图结构行数低于其 85% 时，先用原图分辨率重建结构：`src/wired_grid.h` 融合中性色与局部自适应阈值提取横 / 竖框线掩码（深色表头内的浅色线也能命中，色带等粗填充被过滤），投影聚簇得到行列线；相邻原子格之间的边界在线段掩码中缺失即视为合并单元格，用并查集还原任意位置的 `rowspan` / `colspan`。文字直接复用整图 OCR 框，先按“框面积 70% 落在格内”归位，压线的孤立框再按中心点兜底。该路径只做毫秒级 CV，不再重跑任何模型。只有当行数确有恢复（至少 +2 行且与 OCR 行数匹配）、所有合并区域为严格矩形、且匹配框数与字符总量均不低于原结果的 95% 时才替换。CV 提线失败（极淡虚线、无内竖线等）时，回退到分栏兜底：沿竖线切出约 5 列的窄条，复用常驻的结构 / 单元格模型和整图 OCR 框（不重跑文本检测与识别、不重跑分类），再按列拼接；各段行数一致且比原结果至少多 2 行时才采用，普通表格不受影响。
