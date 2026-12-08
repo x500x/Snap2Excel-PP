@@ -1,11 +1,13 @@
 # GitHub Pages 与 Cloudflare Pages 部署说明
 
-本仓库的官网静态页面位于 `docs/`，Cloudflare Pages 内嵌 Functions 位于仓库根目录 `functions/`，两套平台共用同一套前端源码，页面加载时会自动探测是否启用了 Cloudflare Pages 中转。
+本仓库的官网静态页面位于 `docs/`，Cloudflare Pages 内嵌 Functions 位于仓库根目录 `functions/`，两套平台共用同一套前端源码，差异只体现在构建时生成的 `docs/release-meta.json` 里。
 
 **零 GitHub API 依赖**：无论是 Cloudflare Pages 还是 GitHub Pages，服务端与前端代码均**完全不调用 `api.github.com`**，不存在匿名配额限流或令牌配置问题。
 
-- **Cloudflare Pages**：通过同源 `/releases/latest/download/update.json` 读取最新版本号、压缩包名与 `sha256` 校验值，并通过 `HEAD` 请求获取各发布文件的实时体积。
-- **GitHub Pages / 静态托管**：构建时由 `scripts/build-pages.sh` 从 `resources/app_version.h` 自动生成 `docs/release-meta.json`，下载链接直接指向 `github.com/x500x/Snap2Excel-PP/releases/latest/download/...`。
+**页面加载不消耗 Workers 请求**：两套平台都在构建时由 `scripts/build-pages.sh` 直接从 GitHub 拉取最新 Release 的 `update.json` 与各资产 `Content-Length`，写入 `docs/release-meta.json`（版本号、zip 名、`sha256`、发布时间、资产体积、是否启用中转）。前端只读这个同源静态文件，打开页面不会触发任何 `/releases/*` 请求；**只有真正点击下载时才消耗 1 次 Workers 请求**。Cloudflare Pages 构建时以 `CF_PROXY=1` 运行该脚本，前端据此显示「CF 中转」线路，无需探测请求。
+
+- **Cloudflare Pages**：下载链接走同源 `/releases/*` 中转（支持 Range 断点续传）。
+- **GitHub Pages / 静态托管**：下载链接直接指向 `github.com/x500x/Snap2Excel-PP/releases/latest/download/...`。
 
 ## 1. GitHub Pages 部署（推荐 Actions）
 
@@ -27,9 +29,9 @@
 
 Account ID 直接写在 workflow 里（`5d7a2bed9260511d5301ed81d018aa6f`），不是机密。
 
-无需配置任何 GitHub 令牌。CF 侧唯一的服务端代码就是 `/releases/*` 下载中转，绝不调用 `api.github.com`。版本号、校验值与文件大小均直接来自中转回来的 `update.json` 与资产响应头。
+无需配置任何 GitHub 令牌。CF 侧唯一的服务端代码就是 `/releases/*` 下载中转，绝不调用 `api.github.com`。版本号、校验值与文件大小由构建时的 `scripts/build-pages.sh` 直接从 GitHub 抓取并写入静态 `release-meta.json`，页面加载不再经过中转。
 
-> 若不使用 Actions，也可以在 Cloudflare Dashboard 用 **Connect to Git** 方式部署（Build command `sh scripts/build-pages.sh`，Build output directory `docs`，Root directory 留空），两者效果相同，不要同时启用。
+> 若不使用 Actions，也可以在 Cloudflare Dashboard 用 **Connect to Git** 方式部署（Build command `CF_PROXY=1 sh scripts/build-pages.sh`，Build output directory `docs`，Root directory 留空），两者效果相同，不要同时启用。漏写 `CF_PROXY=1` 只会让页面默认走 GitHub 直连，下载仍可用。
 
 ### 内嵌 Functions 路由与安全边界
 

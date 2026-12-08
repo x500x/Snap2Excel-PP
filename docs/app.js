@@ -355,66 +355,32 @@
   }
 
   /**
-   * Release metadata resolution (ZERO GitHub REST API calls anywhere):
-   * 1. On Cloudflare Pages: read /releases/latest/download/update.json via the
-   *    same-origin /releases/* download relay (verified by X-CF-Pages-Proxy: 1),
-   *    extracting version, zip name, sha256, Last-Modified, and asset sizes via HEAD.
-   * 2. On static hosting (GitHub Pages / local preview): read build-time ./release-meta.json
-   *    generated from resources/app_version.h, keeping direct GitHub Releases download links.
+   * Release metadata comes from ./release-meta.json, written at build time by
+   * scripts/build-pages.sh straight from GitHub. The page therefore issues no
+   * /releases/* requests while loading (each one would bill a Workers request);
+   * only an actual download goes through the relay, and only when the build
+   * marked the relay as available.
    */
   async function initReleases() {
-    // Step 1: Probe same-origin Cloudflare Pages download relay
     try {
-      const manifestResp = await fetch(`${CF_PROXY_LATEST}update.json`, {
-        headers: { Accept: "application/json" },
-      });
-      if (manifestResp.ok && manifestResp.headers.get("X-CF-Pages-Proxy") === "1") {
-        const manifest = await manifestResp.json();
-        const zipName =
-          typeof manifest.zip === "string" && manifest.zip.trim()
-            ? manifest.zip.trim()
-            : "Snap2Excel-PP-win64.zip";
-        const assetNames = [zipName, "update.json", "config.json", "models.json"];
-        const sizes = await Promise.all(
-          assetNames.map((name) =>
-            fetch(`${CF_PROXY_LATEST}${encodeURIComponent(name)}`, { method: "HEAD" })
-              .then((r) => Number(r.headers.get("content-length")) || 0)
-              .catch(() => 0)
-          )
-        );
-
-        state.proxyAvailable = true;
-        state.routeMode = "proxy";
-        state.tag = normalizeTag(manifest.version) || state.tag;
-        state.zipName = zipName;
-        state.sha256 = typeof manifest.sha256 === "string" ? manifest.sha256.trim() : "";
-        state.publishedAt = manifestResp.headers.get("last-modified") || "";
-        state.assets = assetNames.map((name, idx) => ({
-          name,
-          size: sizes[idx],
-        }));
-        renderDownloads();
-        return;
-      }
-    } catch {
-      // Not running behind Cloudflare Pages Functions — fall through to build-time metadata
-    }
-
-    // Step 2: Static hosting fallback (build-time release-meta.json, never api.github.com)
-    try {
-      const metaResp = await fetch("release-meta.json", {
-        headers: { Accept: "application/json" },
-      });
+      const metaResp = await fetch("release-meta.json", { headers: { Accept: "application/json" } });
       if (metaResp.ok) {
         const meta = await metaResp.json();
         const tag = normalizeTag(meta.version);
         if (tag) state.tag = tag;
-        if (typeof meta.built_at === "string" && meta.built_at) {
-          state.publishedAt = meta.built_at;
+        if (typeof meta.zip === "string" && meta.zip.trim()) state.zipName = meta.zip.trim();
+        if (typeof meta.sha256 === "string") state.sha256 = meta.sha256.trim();
+        if (typeof meta.published_at === "string") state.publishedAt = meta.published_at;
+        if (Array.isArray(meta.assets) && meta.assets.length > 0) {
+          state.assets = meta.assets
+            .filter((a) => a && typeof a.name === "string" && a.name)
+            .map((a) => ({ name: a.name, size: Number(a.size) || 0 }));
         }
+        state.proxyAvailable = meta.proxy === true;
+        state.routeMode = state.proxyAvailable ? "proxy" : "direct";
       }
     } catch {
-      // Keep embedded defaults
+      // Keep embedded defaults; direct GitHub links still work
     }
 
     renderDownloads();
