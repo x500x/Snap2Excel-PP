@@ -617,7 +617,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     // straight from it (exact text / spacing / wrapping) instead of rasterising
     // and OCR-ing, which cannot reproduce full-width punctuation or cell line
     // breaks. Scanned PDFs have no text layer and fall through to OCR below.
-    {
+    if (impl_->dirs.pdf.textLayer) {
       std::vector<PdfTextTable> textTables;
       std::wstring textWhy;
       if (extractPdfTextTables(imagePath, impl_->dirs.pdf.password, impl_->dirs.pdf.pageRange,
@@ -714,6 +714,8 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         pt.tableCls = std::move(trRes.tableCls);
         pt.pageStart = pageNum;
         pt.pageEnd = pageNum;
+        cleanOcrPageTable(&pt);  // strip title/account/footer rows, split merged header
+        if (pt.grid.empty()) continue;
         collected.push_back(std::move(pt));
       }
     }

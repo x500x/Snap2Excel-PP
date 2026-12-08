@@ -63,11 +63,12 @@ struct PdfOptions {
   std::string password;        // optional password for encrypted PDF statements
   bool mergePages = true;      // stitch compatible consecutive page tables & dedupe headers
   bool stripPageNoise = true;  // strip page-number / print-timestamp footer rows on merge
+  bool textLayer = true;       // use the PDF text layer for electronic PDFs; false forces render+OCR
 
   bool operator==(const PdfOptions& o) const {
     return dpi == o.dpi && maxLongEdgePx == o.maxLongEdgePx && pageRange == o.pageRange &&
            password == o.password && mergePages == o.mergePages &&
-           stripPageNoise == o.stripPageNoise;
+           stripPageNoise == o.stripPageNoise && textLayer == o.textLayer;
   }
   bool operator!=(const PdfOptions& o) const { return !(*this == o); }
 };

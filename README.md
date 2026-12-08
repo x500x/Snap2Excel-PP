@@ -227,6 +227,7 @@ build\Snap2Excel-PP-cli.exe a.png b.png --models models
   - `--pdf-dpi <72..400>`：页面渲染分辨率（默认 `200` DPI，兼顾密集流水字形清晰度与内存）；
   - `--pdf-no-merge`：关闭跨页合并，每页输出为独立工作表；
   - `--pdf-keep-noise`：跨页合并时保留页码 / 打印时间等页脚行。
+  - `--pdf-force-ocr`：强制对 PDF 走「渲染成图 + OCR」（默认电子版 PDF 优先读文本层，最精确）。
   - 提示：线下自助终端打印/扫描的带水印或轻微倾斜流水，建议配合 `--enhance-watermark --enhance-deskew --enhance-crop --styled` 使用。
 
 ### 4. 卸载

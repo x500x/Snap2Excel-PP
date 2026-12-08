@@ -72,6 +72,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--pdf-dpi" && i + 1 < argc) a.pdf.dpi = std::atoi(argv[++i]);
     else if (s == "--pdf-no-merge") a.pdf.mergePages = false;
     else if (s == "--pdf-keep-noise") a.pdf.stripPageNoise = false;
+    else if (s == "--pdf-force-ocr") a.pdf.textLayer = false;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -160,7 +161,7 @@ int main(int argc, char** argv) {
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
-                 "[--pdf-no-merge] [--pdf-keep-noise]\n");
+                 "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr]\n");
     return 2;
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {

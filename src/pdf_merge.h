@@ -263,6 +263,10 @@ inline bool isPageNoiseRow(const std::vector<std::string>& row) {
   if (containsAny(joined, {"合计", "小计", "总计", "收入笔数", "支出笔数", "本期发生"}))
     return false;
 
+  // Long footer/legend lines ("说明：本文件为...", "本明细仅供参考") that the length
+  // gate below would otherwise keep because they exceed 48 chars.
+  if (containsAny(joined, {"说明：", "本文件为", "仅供参考", "本明细仅供"})) return true;
+
   // Page-number indicators: "第1页", "第1页共8页", "共8页第1页", "page1of8", "1/8".
   const bool hasChinesePage =
       (joined.find("第") != std::string::npos && joined.find("页") != std::string::npos) ||
@@ -610,7 +614,241 @@ inline void appendRowsToTable(PdfPageTable* acc, const PdfPageTable& next, int s
   if (next.pageEnd > 0) acc->pageEnd = next.pageEnd;
 }
 
+// ---- OCR-page structural cleanup helpers ----------------------------------
+// These operate on OCR results for PDF pages, which (unlike the text layer) come
+// back with the page title / account block / blank rows / footer absorbed into the
+// table and with the column header often merged into a single cell. Cleanup turns
+// such a page into a proper header row + data rows so it can be merged/deduped and
+// compared cleanly. (It cannot fix OCR mis-recognised characters — only layout.)
+inline bool ocrIsDateCell(const std::string& raw) {
+  size_t b = 0, e = raw.size();
+  while (b < e && (unsigned char)raw[b] <= ' ') ++b;
+  while (e > b && (unsigned char)raw[e - 1] <= ' ') --e;
+  if (e - b < 8 || e - b > 10) return false;
+  int digits = 0;
+  for (size_t i = b; i < e; ++i) {
+    const size_t rel = i - b;
+    const char c = raw[i];
+    if (rel == 4 || rel == 7) {
+      if (c != '-') return false;
+    } else if (c >= '0' && c <= '9') {
+      ++digits;
+    } else {
+      return false;
+    }
+  }
+  return digits >= 6;
+}
+
+inline int ocrNonEmptyCount(const std::vector<std::string>& row) {
+  int n = 0;
+  for (const auto& c : row) {
+    for (unsigned char ch : c) {
+      if (!std::isspace(ch)) { ++n; break; }
+    }
+  }
+  return n;
+}
+
+inline int ocrHeaderScore(const std::vector<std::string>& row) {
+  std::string j;
+  for (const auto& c : row) j += c;
+  static const char* kKw[] = {"交易日期", "记账日期", "交易时间", "币种", "金额",
+                              "余额", "摘要", "户名", "借方", "贷方", "账户",
+                              "序号", "对方", "渠道"};
+  int s = 0;
+  for (const char* k : kKw) {
+    if (j.find(k) != std::string::npos) ++s;
+  }
+  return s;
+}
+
+inline std::vector<std::string> ocrSplitWs(const std::string& s) {
+  std::vector<std::string> toks;
+  std::string cur;
+  for (unsigned char ch : s) {
+    if (std::isspace(ch)) {
+      if (!cur.empty()) { toks.push_back(cur); cur.clear(); }
+    } else {
+      cur.push_back((char)ch);
+    }
+  }
+  if (!cur.empty()) toks.push_back(cur);
+  return toks;
+}
+
+// "A/B" -> "A / B": reference headers render the slash with surrounding spaces.
+inline std::string ocrSpaceSlash(const std::string& t) {
+  std::string o;
+  for (char c : t) {
+    if (c == '/') o += " / ";
+    else o.push_back(c);
+  }
+  std::string r;
+  bool prevSp = false;
+  for (char c : o) {
+    const bool sp = (c == ' ');
+    if (sp && prevSp) continue;
+    r.push_back(c);
+    prevSp = sp;
+  }
+  return r;
+}
+
+inline std::vector<std::string> ocrReduceToK(std::vector<std::string> t, int K) {
+  while ((int)t.size() > K && t.size() > 1) {
+    int pi = -1;
+    for (int i = 1; i + 1 < (int)t.size(); ++i) {
+      if (t[(size_t)i].size() <= 3 &&
+          t[(size_t)i].find_first_not_of(" /\\-_.|") == std::string::npos) {
+        pi = i;
+        break;
+      }
+    }
+    if (pi >= 0) {
+      std::string merged = t[(size_t)(pi - 1)] + " " + t[(size_t)pi] + " " + t[(size_t)(pi + 1)];
+      t[(size_t)(pi - 1)] = merged;
+      t.erase(t.begin() + pi, t.begin() + pi + 2);
+    } else {
+      size_t bi = 0, bl = (size_t)-1;
+      for (int i = 0; i + 1 < (int)t.size(); ++i) {
+        const size_t l = t[(size_t)i].size() + t[(size_t)(i + 1)].size();
+        if (l < bl) { bl = l; bi = (size_t)i; }
+      }
+      t[bi] = t[bi] + " " + t[bi + 1];
+      t.erase(t.begin() + (std::ptrdiff_t)bi + 1);
+    }
+  }
+  while ((int)t.size() < K) t.push_back(std::string());
+  return t;
+}
+
+// Normalises an OCR cell: collapse whitespace, trim, and render parentheses in the
+// full-width form used by the reference tables (OCR often returns half-width "()"
+// with a stray space, e.g. "李建国 (房租)" -> "李建国（房租）").
+inline std::string ocrNormalizeCell(const std::string& in) {
+  std::string s;
+  bool prevSp = true;  // trims leading whitespace
+  for (unsigned char ch : in) {
+    if (ch == ' ' || ch == '\t') {
+      if (!prevSp) { s.push_back(' '); prevSp = true; }
+    } else {
+      s.push_back((char)ch);
+      prevSp = false;
+    }
+  }
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+
+  std::string t;
+  for (char c : s) {
+    if (c == '(') t += "\xEF\xBC\x88";       // （
+    else if (c == ')') t += "\xEF\xBC\x89";  // ）
+    else t.push_back(c);
+  }
+  auto replaceAll = [](std::string& str, const std::string& a, const std::string& b) {
+    size_t p = 0;
+    while ((p = str.find(a, p)) != std::string::npos) {
+      str.replace(p, a.size(), b);
+      p += b.size();
+    }
+  };
+  replaceAll(t, " \xEF\xBC\x88", "\xEF\xBC\x88");  // " （" -> "（"
+  replaceAll(t, "\xEF\xBC\x89 ", "\xEF\xBC\x89");  // "） " -> "）"
+  return t;
+}
+
 }  // namespace pdf_merge_detail
+
+// Cleans one OCR-recognised PDF page table: strips the leading title/account block
+// and trailing page footer, drops fully-empty rows/columns, and splits a merged
+// single-cell column header into the data's column count. No-op when the page has
+// no recognisable header and no leading noise.
+inline void cleanOcrPageTable(PdfPageTable* t) {
+  using namespace pdf_merge_detail;
+  if (!t || t->grid.empty()) return;
+  ensureRectangular(t);
+  std::vector<std::vector<std::string>>& g = t->grid;
+
+  int limit = (int)g.size() < 12 ? (int)g.size() : 12;
+  int hdr = -1, best = 0;
+  for (int i = 0; i < limit; ++i) {
+    const int sc = ocrHeaderScore(g[(size_t)i]);
+    if (sc > best) { best = sc; hdr = i; }
+  }
+  if (best >= 3) {
+    if (hdr > 0) g.erase(g.begin(), g.begin() + hdr);
+  } else {
+    int firstData = -1;
+    for (int i = 0; i < (int)g.size(); ++i) {
+      bool hasDate = false;
+      for (const auto& c : g[(size_t)i]) {
+        if (ocrIsDateCell(c)) { hasDate = true; break; }
+      }
+      if (hasDate) { firstData = i; break; }
+    }
+    if (firstData > 0) g.erase(g.begin(), g.begin() + firstData);
+  }
+  if (g.empty()) return;
+
+  {
+    int ncols = 0;
+    for (const auto& r : g) ncols = std::max(ncols, (int)r.size());
+    std::vector<int> keep;
+    for (int c = 0; c < ncols; ++c) {
+      bool any = false;
+      for (const auto& r : g) {
+        if (c < (int)r.size() && ocrNonEmptyCount({r[(size_t)c]}) > 0) { any = true; break; }
+      }
+      if (any) keep.push_back(c);
+    }
+    if ((int)keep.size() != ncols && !keep.empty()) {
+      std::vector<std::vector<std::string>> ng;
+      ng.reserve(g.size());
+      for (auto& r : g) {
+        std::vector<std::string> nr;
+        nr.reserve(keep.size());
+        for (int c : keep) nr.push_back(c < (int)r.size() ? r[(size_t)c] : std::string());
+        ng.push_back(std::move(nr));
+      }
+      g.swap(ng);
+    }
+  }
+
+  int K = 0;
+  for (size_t r = 1; r < g.size(); ++r) K = std::max(K, ocrNonEmptyCount(g[r]));
+  if (K >= 2 && ocrNonEmptyCount(g[0]) == 1) {
+    std::string htext;
+    for (const auto& c : g[0]) {
+      if (ocrNonEmptyCount({c}) > 0) { htext = c; break; }
+    }
+    std::vector<std::string> toks = ocrReduceToK(ocrSplitWs(htext), K);
+    for (auto& tok : toks) tok = ocrSpaceSlash(tok);
+    if ((int)toks.size() == K) {
+      std::vector<std::string> hrow((size_t)K);
+      for (int c = 0; c < K; ++c) hrow[(size_t)c] = toks[(size_t)c];
+      g[0] = std::move(hrow);
+    }
+  }
+
+  {
+    std::vector<std::vector<std::string>> ng;
+    ng.reserve(g.size());
+    for (auto& r : g) {
+      if (ocrNonEmptyCount(r) > 0) ng.push_back(std::move(r));
+    }
+    g.swap(ng);
+  }
+
+  stripTrailingNoiseRows(t);
+
+  for (auto& r : g) {
+    for (auto& c : r) c = ocrNormalizeCell(c);
+  }
+
+  t->spans.clear();
+  if (!g.empty() && (int)t->colPx.size() != (int)g[0].size()) t->colPx.clear();
+  if (t->rowPx.size() > g.size()) t->rowPx.resize(g.size());
+}
 
 // Merges compatible consecutive PDF page tables into continuous tables (e.g. a 12-month
 // bank statement spanning 15 pages becomes 1 clean table with repeated headers and page
