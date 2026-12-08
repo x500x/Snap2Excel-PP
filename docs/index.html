@@ -112,12 +112,12 @@
 
             <div class="sheet-row-head" aria-hidden="true">1</div>
             <div class="sheet-cell">
-              <div class="sheet-metric">~10.5 s<span class="sheet-unit"> / 张</span></div>
-              <div class="sheet-desc">批量常驻 CPU 实测耗时，单张含初始化约 11–12 s</div>
+              <div class="sheet-metric">~7 s<span class="sheet-unit"> / 张</span></div>
+              <div class="sheet-desc">批量小截图平均耗时（首张约 9 s）；43 行 × 15 列密集表约 21 s</div>
             </div>
             <div class="sheet-cell">
               <div class="sheet-metric sheet-metric-ok">0 错格</div>
-              <div class="sheet-desc">Golden Test 4/4 语料逐单元格比对 0 mismatched</div>
+              <div class="sheet-desc">Golden Test 6/6 语料逐单元格比对 0 mismatched</div>
             </div>
 
             <div class="sheet-row-head" aria-hidden="true">2</div>
@@ -136,7 +136,7 @@
         <div class="window-stage">
           <div class="window-chrome">
             <div class="window-chrome-left">
-              <span class="window-file-pill">sales_table.png</span>
+              <span class="window-file-pill">guangxi_region_table.png</span>
               <span class="window-chrome-note">原生 Win32 + Direct2D + DirectComposition 界面实拍</span>
             </div>
             <div class="window-chrome-right">
@@ -164,13 +164,13 @@
               data-dark-src="assets/screenshot-dark.png"
               data-light-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/screenshot-light.png"
               data-dark-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/screenshot-dark.png"
-              alt="Snap2Excel-PP 图形界面预览：左侧模型配置、中间原图预览、右侧逐单元格表格结果"
+              alt="Snap2Excel-PP 图形界面预览：左侧模型配置、中间 43 行 × 15 列广西区域销售明细表预览、右侧逐单元格表格结果"
               loading="eager"
             />
           </div>
 
           <div class="window-statusbar">
-            <span>输入商品销售明细表截图，右侧逐单元格还原表头、商品明细与合计行（11 行 × 5 列）</span>
+            <span>输入 43 行 × 15 列的区域销售明细表截图，右侧逐单元格还原合并表头、区域分组与全部数据行</span>
             <span>点击画面可放大查看细节</span>
           </div>
         </div>
@@ -206,16 +206,20 @@
               </thead>
               <tbody>
                 <tr>
-                  <td>单张识别（含引擎初始化）</td>
-                  <td class="num"><strong>11–12 s</strong></td>
+                  <td>单张小截图（含首次模型加载）</td>
+                  <td class="num"><strong>~10 s</strong></td>
                 </tr>
                 <tr>
-                  <td>批量识别（模型常驻内存，每张）</td>
-                  <td class="num"><strong>~10.5 s</strong></td>
+                  <td>单张密集表（43 行 × 15 列，含首次加载）</td>
+                  <td class="num"><strong>~25.5 s</strong></td>
                 </tr>
                 <tr>
-                  <td>引擎冷启动初始化</td>
-                  <td class="num"><strong>1.4–2.2 s</strong></td>
+                  <td>批量小截图（模型常驻，首张 / 之后每张）</td>
+                  <td class="num"><strong>~9 s / 5–8 s</strong></td>
+                </tr>
+                <tr>
+                  <td>批量密集表（43 行 × 15 列，模型常驻）</td>
+                  <td class="num"><strong>~21 s</strong></td>
                 </tr>
               </tbody>
             </table>
@@ -230,11 +234,13 @@
               直接采用 Paddle Inference 3.2.2（无 ONNX 转换、无量化）与 OpenCV 5.0.0，以 <code>paddlex 3.8.0</code> 的 <code>TableRecognitionPipelineV2</code> 为基准逐格校验。
             </p>
             <pre class="console-box"><code><span class="dim">$</span> python tools/verify_golden.py
-== Clipboard_20261206_145958.png   6×4   <span class="ok">0 mismatched cell(s)</span>
-== Clipboard_20261206_150103.png  11×4   <span class="ok">0 mismatched cell(s)</span>
-== Clipboard_20261206_155229.png  12×8   <span class="ok">0 mismatched cell(s)</span>
-== Clipboard_20261206_204203.png  12×6   <span class="ok">0 mismatched cell(s)</span>
-<span class="ok">PASS  4/4 image(s) match, 0 failed</span></code></pre>
+== Clipboard_20261206_145958.png    6×4  <span class="ok">0 mismatched cell(s)</span>
+== Clipboard_20261206_150103.png   11×4  <span class="ok">0 mismatched cell(s)</span>
+== Clipboard_20261206_155229.png   12×8  <span class="ok">0 mismatched cell(s)</span>
+== Clipboard_20261206_204203.png   12×6  <span class="ok">0 mismatched cell(s)</span>
+== 四个一体化_考评表.png           26×13  <span class="ok">0 mismatched cell(s)</span>
+== 测试图.png                      43×15  <span class="ok">0 mismatched cell(s)</span>
+<span class="ok">PASS  6/6 image(s) match, 0 failed</span></code></pre>
           </article>
 
           <article class="spec-pane">

@@ -8,28 +8,29 @@
 | --- | --- |
 | ![Snap2Excel-PP 图形界面（亮色）](assets/screenshot-light.png) | ![Snap2Excel-PP 图形界面（暗色）](assets/screenshot-dark.png) |
 
-> 截图中的输入是一张商品销售明细表；右侧结果表逐单元格还原了表头、商品数据与合计行。
+> 截图中的输入是一张 43 行 × 15 列的广西区域销售明细表；右侧结果表逐单元格还原了合并表头、区域分组与全部数据行（即 Golden Test 6/6 中的 `测试图.png`）。
 
 ## 快 · 准 · 全 · 美观
 
 ### 快：原生 C++，识别链路没有 Python 开销
 
-- **单张约 11–12 秒**：默认模型组合、CPU 推理、端到端（含约 1.4–2.2 秒的引擎初始化）。
-- **批量只加载一次模型**：一次传入多张图片时，模型常驻内存，省去每张 1.4–2.2 秒的初始化；本机实测 4 张 Golden 语料共 42 秒，约 10.5 秒/张。
+- **单张小截图约 10 秒**：默认模型组合、CPU 推理、端到端（含首次模型加载）；43 行 × 15 列密集表约 25.5 秒。
+- **批量只加载一次模型**：一次传入多张图片时，模型常驻内存，首次加载后每张省去约 5 秒加载开销；本机实测 4 张小截图共约 28 秒（首张约 9 秒，之后每张 5–8 秒，平均约 7 秒/张），43 行 × 15 列的密集表约 21 秒/张。
 - **全局快捷键直达**：任意程序中按 `Ctrl+Win+V`，读取剪贴板最新图片，识别完成后自动把表格复制到剪贴板，直接在 Excel / WPS 里 `Ctrl+V`。
 - **默认离线**：推理运行时与解码器随包分发，模型首次使用时按需下载（也可离线预下载）；识别过程不依赖 Python、不依赖网络，也不需要安装 Visual C++ 运行库。
 
 | 场景 | 实测耗时（CPU，默认模型） |
 | --- | --- |
-| 单张识别（含引擎初始化） | 约 11–12 s |
-| 批量识别（模型常驻，每张） | 约 10.5 s |
-| 引擎初始化 | 1.4–2.2 s |
+| 单张小截图（端到端，含首次模型加载） | 约 10 s |
+| 单张 43 行 × 15 列密集表（端到端，含首次加载） | 约 25.5 s |
+| 批量小截图（模型常驻，首张 / 之后每张） | 约 9 s / 5–8 s |
+| 批量密集表（43 行 × 15 列，模型常驻） | 约 21 s |
 
 ### 准：与 PaddleX / PaddleOCR 逐单元格对齐
 
 - **同版本推理与图像处理**：Paddle Inference 3.2.2（FP32，无 ONNX 转换、无量化）+ OpenCV 5.0.0，保证轮廓、`minAreaRect`、`unclip` 等数值与 Python 端一致。
 - **逐行对齐前后处理**：以 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 为基准实现，包含文本检测、CTC 识别、表格结构、单元格检测与文本匹配。
-- **Golden Test 不是抽样**：`verify/` 语料逐单元格比对，当前 **4/4 图片、0 mismatched cell(s)**。任一格文字、合并区域或行列结构变化都会被判为回归。
+- **Golden Test 不是抽样**：`verify/` 语料逐单元格比对，当前 **6/6 图片、0 mismatched cell(s)**，覆盖普通截图、合并单元格、26 行 × 13 列考评表与 43 行 × 15 列密集表。任一格文字、合并区域或行列结构变化都会被判为回归。
 - **合并与网格异常有兜底**：结构模型漏判 `rowspan`、检测框误合并相邻行、检测框多出一行时，会按检测框与结构 token 的几何关系重建网格，而不是把错误直接写进 Excel。
 
 ```text
@@ -41,7 +42,11 @@
 12 rows x 8 cols, 0 mismatched cell(s)
 == Clipboard_20261206_204203.png
 12 rows x 6 cols, 0 mismatched cell(s)
-4/4 image(s) match, 0 failed
+== 四个一体化_考评表.png
+26 rows x 13 cols, 0 mismatched cell(s)
+== 测试图.png
+43 rows x 15 cols, 0 mismatched cell(s)
+6/6 image(s) match, 0 failed
 ```
 
 ### 全：从截图到可编辑表格的完整链路
@@ -190,7 +195,7 @@ build\Snap2Excel-PP.exe --models models --image table.png --run 1 --export resul
 build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
 
-**批量识别**：一次传入多张图片（或用 `--list` 指定路径清单），模型只加载一次，省去每张图片 1.4–2.2 s 的初始化时间：
+**批量识别**：一次传入多张图片（或用 `--list` 指定路径清单），模型只加载一次，省去后续每张图片的模型加载开销（本机小截图约 5 s）：
 
 ```bat
 rem 输出到 out\ 目录，文件名为 <图片名>.xlsx
@@ -405,7 +410,7 @@ python tools\verify_golden.py
 **通过标准：**
 
 - 每张图片都输出 `0 mismatched cell(s)`；
-- 脚本最后一行形如 `4/4 image(s) match, 0 failed`；
+- 脚本最后一行形如 `6/6 image(s) match, 0 failed`；
 - 脚本退出码为 `0`。
 
 单张图片也可用 `run_golden.bat` 快速比对：
