@@ -208,12 +208,18 @@ constexpr int kCtrlTencentKeyEdit = 127;
 constexpr int kCtrlTencentSave = 128;
 constexpr int kCtrlTablePrev = 129;
 constexpr int kCtrlTableNext = 130;
+constexpr int kCtrlTableZoomOut = 131;
+constexpr int kCtrlTableZoomFit = 132;
+constexpr int kCtrlTableZoom100 = 133;
+constexpr int kCtrlTableZoomIn = 134;
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
 constexpr float kGridColHeaderH = 26.0f;
 constexpr float kGridDefaultRowH = 30.0f;
 constexpr float kGridSbSize = 10.0f;
+constexpr float kTableZoomMin = 0.25f;
+constexpr float kTableZoomMax = 4.0f;
 constexpr float kRadiusCard = 10.0f;
 constexpr float kRadiusCtrl = 6.0f;
 constexpr float kRadiusInfoBar = 8.0f;
@@ -723,6 +729,9 @@ struct AppState {
   IDWriteTextFormat* fmtBodyCenter = nullptr;
   IDWriteTextFormat* fmtCellWrap = nullptr;
   IDWriteTextFormat* fmtCellWrapCenter = nullptr;
+  IDWriteTextFormat* fmtCellZoom = nullptr;
+  IDWriteTextFormat* fmtCellZoomCenter = nullptr;
+  float cachedTableFontZoom = 0.0f;
   IDWriteTextFormat* fmtCaption = nullptr;
   IDWriteTextFormat* fmtCaptionWrapCenter = nullptr;
   IDWriteTextFormat* fmtMicro = nullptr;
@@ -823,6 +832,8 @@ struct AppState {
   std::vector<float> rawRowPx;                   // exact row heights from structure model
   std::vector<float> colWidths;
   std::vector<float> rowHeights;
+  float tableZoom = 1.0f;
+  bool tableFitMode = false;
   float scrollY = 0.0f;
   float scrollX = 0.0f;
   float maxScrollY = 0.0f;
@@ -890,6 +901,8 @@ struct AppState {
     release(fmtBodyCenter);
     release(fmtCellWrap);
     release(fmtCellWrapCenter);
+    release(fmtCellZoom);
+    release(fmtCellZoomCenter);
     release(fmtCaption);
     release(fmtCaptionWrapCenter);
     release(fmtMicro);
@@ -1140,6 +1153,31 @@ void createTextFormats() {
     setTrim(g->fmtBodyStrong);
     setTrim(g->fmtCaption);
   }
+}
+
+void ensureTableZoomFormats(float zoom) {
+  if (!g->dwrite) return;
+  const float clamped = std::clamp(zoom, kTableZoomMin, kTableZoomMax);
+  if (g->fmtCellZoom && g->fmtCellZoomCenter &&
+      std::fabs(clamped - g->cachedTableFontZoom) < 0.005f) {
+    return;
+  }
+  release(g->fmtCellZoom);
+  release(g->fmtCellZoomCenter);
+  const float fontSize = std::max(4.0f, 12.5f * clamped);
+  auto makeCellFmt = [&](DWRITE_TEXT_ALIGNMENT align, IDWriteTextFormat** out) {
+    g->dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize,
+                                L"zh-CN", out);
+    if (*out) {
+      (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+      (*out)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      (*out)->SetTextAlignment(align);
+    }
+  };
+  makeCellFmt(DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtCellZoom);
+  makeCellFmt(DWRITE_TEXT_ALIGNMENT_CENTER, &g->fmtCellZoomCenter);
+  g->cachedTableFontZoom = clamped;
 }
 
 void resizeSurface(UINT pxW, UINT pxH) {
@@ -1735,6 +1773,14 @@ void initControls() {
   setTip(kCtrlZoomFit, L"适应窗口大小");
   setTip(kCtrlZoom100, L"原始尺寸 (100%)");
   setTip(kCtrlZoomIn, L"放大预览");
+  addBtn(kCtrlTableZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
+  addBtn(kCtrlTableZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlTableZoom100, L"100%", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlTableZoomIn, L"", BtnVariant::Subtle, IconKind::ZoomIn);
+  setTip(kCtrlTableZoomOut, L"缩小结果 (Ctrl+滚轮 / Ctrl+-)");
+  setTip(kCtrlTableZoomFit, L"适应面板宽度");
+  setTip(kCtrlTableZoom100, L"重置缩放 (100% / Ctrl+0)");
+  setTip(kCtrlTableZoomIn, L"放大结果 (Ctrl+滚轮 / Ctrl++)");
 }
 
 void syncControlStates() {
@@ -1774,6 +1820,10 @@ void syncControlStates() {
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoom100, hasImg, hasImg);
   setState(kCtrlZoomIn, hasImg, hasImg);
+  setState(kCtrlTableZoomOut, !g->busy && hasGrid, hasGrid);
+  setState(kCtrlTableZoomFit, !g->busy && hasGrid, hasGrid);
+  setState(kCtrlTableZoom100, !g->busy && hasGrid, hasGrid);
+  setState(kCtrlTableZoomIn, !g->busy && hasGrid, hasGrid);
   setState(kCtrlInfoClose, true, g->infoBar.visible());
   setState(kCtrlInfoCopy, true,
            g->infoBar.visible() && g->infoBar.severity == InfoSeverity::Error);
@@ -1994,16 +2044,36 @@ void layoutUI() {
   g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
   g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
   g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
-  if (g->tables.size() > 1) {
-    const float bw = 26.0f, gap = 4.0f;
-    const float midY = ry + cardHdrH * 0.5f;
-    float right = rightR - 12.0f;
-    if (Ctrl* next = findCtrl(kCtrlTableNext)) {
-      next->rect = D2D1::RectF(right - bw, midY - 13.0f, right, midY + 13.0f);
-      right -= bw + gap;
+  {
+    float tx = rightR - 10.0f;
+    const float ty1 = ry + 8.0f, ty2 = ry + cardHdrH - 8.0f;
+    if (Ctrl* c = findCtrl(kCtrlTableZoomIn)) {
+      c->rect = D2D1::RectF(tx - 28.0f, ty1, tx, ty2);
+      tx -= 32.0f;
     }
-    if (Ctrl* prev = findCtrl(kCtrlTablePrev))
-      prev->rect = D2D1::RectF(right - bw, midY - 13.0f, right, midY + 13.0f);
+    if (Ctrl* c = findCtrl(kCtrlTableZoom100)) {
+      c->rect = D2D1::RectF(tx - 46.0f, ty1, tx, ty2);
+      tx -= 50.0f;
+    }
+    if (Ctrl* c = findCtrl(kCtrlTableZoomFit)) {
+      c->rect = D2D1::RectF(tx - 44.0f, ty1, tx, ty2);
+      tx -= 48.0f;
+    }
+    if (Ctrl* c = findCtrl(kCtrlTableZoomOut)) {
+      c->rect = D2D1::RectF(tx - 28.0f, ty1, tx, ty2);
+      tx -= 36.0f;
+    }
+    if (g->tables.size() > 1) {
+      const float bw = 26.0f, gap = 4.0f;
+      const float midY = ry + cardHdrH * 0.5f;
+      if (Ctrl* next = findCtrl(kCtrlTableNext)) {
+        next->rect = D2D1::RectF(tx - bw, midY - 13.0f, tx, midY + 13.0f);
+        tx -= bw + gap;
+      }
+      if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
+        prev->rect = D2D1::RectF(tx - bw, midY - 13.0f, tx, midY + 13.0f);
+      }
+    }
   }
 
   layoutModals();
@@ -2657,6 +2727,8 @@ void loadImageFromPath(const std::wstring& path) {
   g->rawRowPx.clear();
   g->colWidths.clear();
   g->rowHeights.clear();
+  g->tableZoom = 1.0f;
+  g->tableFitMode = false;
   g->scrollX = g->scrollY = 0.0f;
   g->hoverRow = g->hoverCol = -1;
   g->selRow = g->selCol = -1;
@@ -3594,6 +3666,7 @@ void paintRecognitionProgress(const D2D1_RECT_F& body, bool overlay) {
 struct TableMetrics {
   float viewW = 1.0f;
   float viewH = 1.0f;
+  float zoom = 1.0f;
   float totalDataW = 0.0f;
   float totalDataH = 0.0f;
   float maxScrollX = 0.0f;
@@ -3601,6 +3674,31 @@ struct TableMetrics {
   std::vector<float> colX;
   std::vector<float> rowY;
 };
+
+float computeTableBaseColScale(float viewW) {
+  float rawTotalW = 0.0f;
+  for (float w : g->colWidths) rawTotalW += w;
+  if (rawTotalW <= 0.0f) return 1.0f;
+  if (rawTotalW < viewW) return std::min(viewW / rawTotalW, 1.35f);
+  if (viewW / rawTotalW >= 0.72f) return viewW / rawTotalW;
+  return 1.0f;
+}
+
+float computeTableFitScale(const D2D1_RECT_F& body) {
+  if (g->colWidths.empty()) return 1.0f;
+  const float viewW = std::max(1.0f, (body.right - body.left) - kGridGutterW - kGridSbSize);
+  float rawTotalW = 0.0f;
+  for (float w : g->colWidths) rawTotalW += w;
+  if (rawTotalW <= 0.0f) return 1.0f;
+  const float baseTotalW = rawTotalW * computeTableBaseColScale(viewW);
+  if (baseTotalW <= 0.0f) return 1.0f;
+  return std::clamp(viewW / baseTotalW, kTableZoomMin, kTableZoomMax);
+}
+
+float currentTableScale(const D2D1_RECT_F& body) {
+  return g->tableFitMode ? computeTableFitScale(body)
+                         : std::clamp(g->tableZoom, kTableZoomMin, kTableZoomMax);
+}
 
 TableMetrics computeTableMetrics(const D2D1_RECT_F& body) {
   TableMetrics m;
@@ -3613,28 +3711,20 @@ TableMetrics computeTableMetrics(const D2D1_RECT_F& body) {
   m.rowY.assign(rows + 1, 0.0f);
   if (cols == 0 || rows == 0) return m;
 
-  float rawTotalW = 0.0f;
-  for (float w : g->colWidths) rawTotalW += w;
-
   // Keep proportions faithful to the real table: gently fill viewport when close in width,
-  // avoid extreme stretching on narrow tables, and allow horizontal scroll on very wide tables.
-  float colScale = 1.0f;
-  if (rawTotalW > 0.0f) {
-    if (rawTotalW < m.viewW) {
-      colScale = std::min(m.viewW / rawTotalW, 1.35f);
-    } else if (m.viewW / rawTotalW >= 0.72f) {
-      colScale = m.viewW / rawTotalW;
-    }
-  }
-  const float rowScale = std::clamp(colScale, 0.85f, 1.25f);
+  // avoid extreme stretching on narrow tables, and apply user zoom uniformly.
+  const float baseColScale = computeTableBaseColScale(m.viewW);
+  const float baseRowScale = std::clamp(baseColScale, 0.85f, 1.25f);
+  m.zoom = currentTableScale(body);
 
+  const float colScale = baseColScale * m.zoom;
   for (size_t c = 0; c < cols; ++c) {
     m.colX[c + 1] = m.colX[c] + g->colWidths[c] * colScale;
   }
   for (size_t r = 0; r < rows; ++r) {
     float baseH = (r < g->rowHeights.size() && g->rowHeights[r] > 0.0f) ? g->rowHeights[r]
                                                                         : kGridDefaultRowH;
-    m.rowY[r + 1] = m.rowY[r] + std::max(24.0f, baseH * rowScale);
+    m.rowY[r + 1] = m.rowY[r] + std::max(8.0f, std::max(24.0f, baseH * baseRowScale) * m.zoom);
   }
 
   m.totalDataW = m.colX.back();
@@ -3642,6 +3732,35 @@ TableMetrics computeTableMetrics(const D2D1_RECT_F& body) {
   m.maxScrollX = std::max(0.0f, m.totalDataW - m.viewW);
   m.maxScrollY = std::max(0.0f, m.totalDataH - m.viewH);
   return m;
+}
+
+void zoomTableAt(float targetScale, float anchorX, float anchorY) {
+  if (g->grid.empty() || g->colWidths.empty()) return;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  const float dataLeft = body.left + kGridGutterW;
+  const float dataTop = body.top + kGridColHeaderH;
+  const float dataRight = std::max(dataLeft + 1.0f, body.right - kGridSbSize);
+  const float dataBottom = std::max(dataTop + 1.0f, body.bottom - kGridSbSize);
+
+  const float ax = std::clamp(anchorX, dataLeft, dataRight);
+  const float ay = std::clamp(anchorY, dataTop, dataBottom);
+  const float localX = ax - dataLeft;
+  const float localY = ay - dataTop;
+  const float contentX = g->scrollX + localX;
+  const float contentY = g->scrollY + localY;
+
+  const float oldScale = currentTableScale(body);
+  const float newScale = std::clamp(targetScale, kTableZoomMin, kTableZoomMax);
+  const float ratio = (oldScale > 1e-4f) ? (newScale / oldScale) : 1.0f;
+
+  g->tableZoom = newScale;
+  g->tableFitMode = false;
+
+  TableMetrics tm = computeTableMetrics(body);
+  g->maxScrollX = tm.maxScrollX;
+  g->maxScrollY = tm.maxScrollY;
+  g->scrollX = std::clamp(contentX * ratio - localX, 0.0f, g->maxScrollX);
+  g->scrollY = std::clamp(contentY * ratio - localY, 0.0f, g->maxScrollY);
 }
 
 void paintTableCard() {
@@ -3675,15 +3794,31 @@ void paintTableCard() {
                g->theme.textTertiary);
     }
   } else if (!g->grid.empty()) {
+    float toolbarLeft = hdr.right - 14.0f;
+    if (Ctrl* zOut = findCtrl(kCtrlTableZoomOut); zOut && zOut->visible) {
+      toolbarLeft = std::min(toolbarLeft, zOut->rect.left - 8.0f);
+    }
+    if (g->tables.size() > 1) {
+      if (Ctrl* prev = findCtrl(kCtrlTablePrev); prev && prev->visible) {
+        std::wstring label = L"第 " + std::to_wstring(g->activeTable + 1) + L"/" +
+                             std::to_wstring(g->tables.size()) + L" 张";
+        const float lw = textWidth(label, g->fmtMicro) + 12.0f;
+        toolbarLeft = std::min(toolbarLeft, prev->rect.left - lw - 4.0f);
+      }
+    }
+
     size_t rows = g->grid.size();
     size_t cols = g->colWidths.size();
     std::wstring badgeText = std::to_wstring(rows) + L" 行 × " + std::to_wstring(cols) + L" 列";
     float bw = textWidth(badgeText, g->fmtMicro) + 18.0f;
-    D2D1_RECT_F badge = D2D1::RectF(statusX, midY - 10.0f, statusX + bw, midY + 10.0f);
-    fillRound(badge, 10.0f, g->theme.accentSubtle);
-    drawText(badgeText, g->fmtMicro, badge, g->theme.accent);
+    float nextX = statusX;
+    if (statusX + bw <= toolbarLeft) {
+      D2D1_RECT_F badge = D2D1::RectF(statusX, midY - 10.0f, statusX + bw, midY + 10.0f);
+      fillRound(badge, 10.0f, g->theme.accentSubtle);
+      drawText(badgeText, g->fmtMicro, badge, g->theme.accent);
+      nextX = badge.right + 8.0f;
+    }
 
-    float nextX = badge.right + 8.0f;
     if (g->selRow >= 0 && g->selCol >= 0 && g->selRow < (int)rows && g->selCol < (int)cols) {
       tr::CellSpan selSp = gridSpanAt(g->selRow, g->selCol);
       int r2 = std::min<int>(g->selRow + std::max(1, selSp.rowspan), (int)rows) - 1;
@@ -3693,7 +3828,7 @@ void paintTableCard() {
         coord += L":" + excelColNameW(c2) + std::to_wstring(r2 + 1);
       }
       float cw = textWidth(coord, g->fmtMicro) + 14.0f;
-      if (nextX + cw < hdr.right - 14.0f) {
+      if (nextX + cw <= toolbarLeft) {
         D2D1_RECT_F cBadge = D2D1::RectF(nextX, midY - 10.0f, nextX + cw, midY + 10.0f);
         fillRound(cBadge, 10.0f, g->theme.ctrlFill);
         strokeRound(cBadge, 10.0f, 1.0f, g->theme.ctrlStroke);
@@ -3702,13 +3837,9 @@ void paintTableCard() {
       }
     }
 
-    float hintRight = hdr.right - 14.0f;
-    if (g->tables.size() > 1) {
-      if (Ctrl* prev = findCtrl(kCtrlTablePrev)) hintRight = prev->rect.left - 100.0f;
-    }
-    if (hintRight - (nextX + 4.0f) > 100.0f) {
-      drawText(L"双击单元格复制 · Shift+滚轮横向滚动", g->fmtCaption,
-               D2D1::RectF(nextX + 2.0f, hdr.top, hintRight, hdr.bottom),
+    if (toolbarLeft - (nextX + 4.0f) > 100.0f) {
+      drawText(L"双击复制 · Ctrl+滚轮缩放 · Shift+滚轮横滚", g->fmtCaption,
+               D2D1::RectF(nextX + 2.0f, hdr.top, toolbarLeft, hdr.bottom),
                g->theme.textTertiary);
     }
   } else {
@@ -3746,6 +3877,17 @@ void paintTableCard() {
   g->maxScrollY = tm.maxScrollY;
   g->scrollX = std::clamp(g->scrollX, 0.0f, g->maxScrollX);
   g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
+
+  const int zoomPct = std::max(1, (int)std::lround(tm.zoom * 100.0f));
+  if (Ctrl* fitBtn = findCtrl(kCtrlTableZoomFit)) {
+    fitBtn->label = L"适应";
+    fitBtn->checked = g->tableFitMode;
+  }
+  if (Ctrl* btn100 = findCtrl(kCtrlTableZoom100)) {
+    btn100->label = std::to_wstring(zoomPct) + L"%";
+    btn100->checked = !g->tableFitMode && std::fabs(tm.zoom - 1.0f) < 0.02f;
+  }
+  ensureTableZoomFormats(tm.zoom);
 
   const int totalRows = (int)g->grid.size();
   const int totalCols = (int)g->colWidths.size();
@@ -3821,10 +3963,15 @@ void paintTableCard() {
 
       if (c < (int)g->grid[row].size() && !g->grid[row][c].empty()) {
         std::wstring text = utf8ToWide(g->grid[row][c]);
-        IDWriteTextFormat* fmt = (span.colspan > 1 || span.rowspan > 1)
-                                     ? (g->fmtCellWrapCenter ? g->fmtCellWrapCenter : g->fmtBodyCenter)
-                                     : (g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
-        D2D1_RECT_F textRect = D2D1::RectF(x1 + 7.0f, y1 + 2.0f, x2 - 7.0f, y2 - 2.0f);
+        IDWriteTextFormat* centerFmt =
+            g->fmtCellZoomCenter ? g->fmtCellZoomCenter
+                                 : (g->fmtCellWrapCenter ? g->fmtCellWrapCenter : g->fmtBodyCenter);
+        IDWriteTextFormat* leadFmt =
+            g->fmtCellZoom ? g->fmtCellZoom : (g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
+        IDWriteTextFormat* fmt = (span.colspan > 1 || span.rowspan > 1) ? centerFmt : leadFmt;
+        const float cellPadX = std::clamp(7.0f * tm.zoom, 2.0f, 16.0f);
+        const float cellPadY = std::clamp(2.0f * tm.zoom, 1.0f, 8.0f);
+        D2D1_RECT_F textRect = D2D1::RectF(x1 + cellPadX, y1 + cellPadY, x2 - cellPadX, y2 - cellPadY);
         drawText(text, fmt, textRect, g->theme.textPrimary);
       }
 
@@ -5982,6 +6129,38 @@ void onCommand(int id) {
       g->previewZoom = 1.0f;
       g->previewPanX = g->previewPanY = 0.0f;
       break;
+    case kCtrlTableZoomIn: {
+      const D2D1_RECT_F& body = g->layout.tableBody;
+      const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
+      const float cy = (body.top + kGridColHeaderH + body.bottom - kGridSbSize) * 0.5f;
+      zoomTableAt(currentTableScale(body) * 1.15f, cx, cy);
+      break;
+    }
+    case kCtrlTableZoomOut: {
+      const D2D1_RECT_F& body = g->layout.tableBody;
+      const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
+      const float cy = (body.top + kGridColHeaderH + body.bottom - kGridSbSize) * 0.5f;
+      zoomTableAt(currentTableScale(body) / 1.15f, cx, cy);
+      break;
+    }
+    case kCtrlTableZoom100: {
+      const D2D1_RECT_F& body = g->layout.tableBody;
+      const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
+      const float cy = (body.top + kGridColHeaderH + body.bottom - kGridSbSize) * 0.5f;
+      zoomTableAt(1.0f, cx, cy);
+      break;
+    }
+    case kCtrlTableZoomFit:
+      if (!g->grid.empty()) {
+        g->tableFitMode = true;
+        g->tableZoom = computeTableFitScale(g->layout.tableBody);
+        TableMetrics tm = computeTableMetrics(g->layout.tableBody);
+        g->maxScrollX = tm.maxScrollX;
+        g->maxScrollY = tm.maxScrollY;
+        g->scrollX = 0.0f;
+        g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
+      }
+      break;
     case kCtrlThemeToggle:
       g->manualThemeOverride = true;
       g->dark = !g->dark;
@@ -6801,11 +6980,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       if (!g->grid.empty() && ptInRect(g->layout.tableCard, dp.x, dp.y)) {
-        float step = (delta > 0 ? -1.0f : 1.0f) * 64.0f;
-        if (GetKeyState(VK_SHIFT) & 0x8000) {
-          g->scrollX = std::clamp(g->scrollX + step, 0.0f, g->maxScrollX);
+        if (!g->busy && (GetKeyState(VK_CONTROL) & 0x8000)) {
+          float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
+          zoomTableAt(currentTableScale(g->layout.tableBody) * factor, dp.x, dp.y);
         } else {
-          g->scrollY = std::clamp(g->scrollY + step, 0.0f, g->maxScrollY);
+          float step = (delta > 0 ? -1.0f : 1.0f) * 64.0f;
+          if (GetKeyState(VK_SHIFT) & 0x8000) {
+            g->scrollX = std::clamp(g->scrollX + step, 0.0f, g->maxScrollX);
+          } else {
+            g->scrollY = std::clamp(g->scrollY + step, 0.0f, g->maxScrollY);
+          }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -7040,6 +7224,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           }
         }
         return 0;
+      }
+      if (!g->busy && !g->grid.empty()) {
+        if ((mods == MOD_CONTROL || mods == (MOD_CONTROL | MOD_SHIFT)) &&
+            (vk == VK_OEM_PLUS || vk == VK_ADD)) {
+          onCommand(kCtrlTableZoomIn);
+          return 0;
+        }
+        if (mods == MOD_CONTROL && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) {
+          onCommand(kCtrlTableZoomOut);
+          return 0;
+        }
+        if (mods == MOD_CONTROL && (vk == '0' || vk == VK_NUMPAD0)) {
+          onCommand(kCtrlTableZoom100);
+          return 0;
+        }
       }
       if (msg == WM_SYSKEYDOWN) break;  // let DefWindowProcW handle Alt+F4 / Alt+Space
       return 0;
