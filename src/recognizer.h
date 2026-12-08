@@ -10,6 +10,18 @@
 
 namespace tr {
 
+// Sensitivity policy for CV table grid-line detection (wired_grid.h).
+// Auto tries Standard first (preserving Golden Test parity on clean screenshots)
+// and escalates through Adaptive (faint/uneven-lighting/colored rules) and High
+// (dashed/dotted/ultra-faint rules) only when the previous tier cannot recover a
+// valid rectangular table grid.
+enum class GridSensitivity {
+  Auto = 0,
+  Standard = 1,
+  Adaptive = 2,
+  High = 3,
+};
+
 // Granular opt-in capture enhancements. Every flag defaults to false so ordinary
 // screenshots match the Golden Test baseline bit-for-bit.
 struct EnhanceOptions {
@@ -71,6 +83,10 @@ struct ModelDirs {
   // produced without them.
   EnhanceOptions enhance;
 
+  // Grid-line detection sensitivity policy for dense wired-table recovery and
+  // high-res column-rule text splitting. Defaults to Auto (progressive escalation).
+  GridSensitivity gridSensitivity = GridSensitivity::Auto;
+
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
@@ -83,7 +99,9 @@ struct ModelDirs {
            tencentRegion == o.tencentRegion;
   }
 
-  bool operator==(const ModelDirs& o) const { return sameModels(o) && enhance == o.enhance; }
+  bool operator==(const ModelDirs& o) const {
+    return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity;
+  }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
 

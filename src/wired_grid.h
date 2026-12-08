@@ -33,6 +33,7 @@ struct WiredGridConfig {
   int minRowGapPx = 6;               // rules closer than this are one rule
   int minColGapPx = 8;
   int edgeGradient = 22;             // grey step that still separates two fills
+  int lineContrast = 0;              // center-vs-flank contrast for faint rules (0 = off)
 };
 
 namespace wired_detail {
@@ -101,89 +102,335 @@ inline double medianOr(std::vector<double> values, double fallback) {
   return values[values.size() / 2];
 }
 
-// Builds the horizontal and vertical rule masks. The neutral channel catches grey
-// rules on white; the light-adaptive channel is gated to dark neighbourhoods so a
-// white rule inside a dark header is found without the channel flooding a normal
-// white page. Filled bands are removed by requiring the candidate to be thin.
-inline void extractGridLineMasks(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
-                                 bool colorRules) {
-  const int h = bgr.rows, w = bgr.cols;
-  cv::Mat neutral(h, w, CV_8UC1);
-  for (int y = 0; y < h; ++y) {
-    const uchar* row = bgr.ptr<uchar>(y);
-    uchar* out = neutral.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      const int b = row[3 * x], g = row[3 * x + 1], r = row[3 * x + 2];
-      const int hi = std::max({b, g, r});
-      const int lo = std::min({b, g, r});
-      out[x] = (uchar)((hi - lo <= 28 && hi <= 228 && hi >= 35) ? 255 : 0);
+inline int percentileInt(std::vector<int>& v, double pct, int fallback) {
+  if (v.empty()) return fallback;
+  const size_t idx =
+      (size_t)std::clamp((int)std::lround((double)(v.size() - 1) * pct), 0, (int)v.size() - 1);
+  std::nth_element(v.begin(), v.begin() + (std::ptrdiff_t)idx, v.end());
+  return v[idx];
+}
+
+// Per-image photometric statistics used to calibrate rule-detection sensitivity
+// without flooding noisy scans or uneven-illumination photographs.
+struct GridContrastProfile {
+  int bgLuminance = 255;  // 85th-percentile background brightness
+  int noiseFloor = 0;     // 60th-percentile 1-px neighbor intensity diff
+  int illumSpan = 0;      // max-min of 4-quadrant 85th-percentile backgrounds
+  bool uniformBg() const { return noiseFloor <= 1 && illumSpan <= 8; }
+};
+
+inline GridContrastProfile estimateGridContrastProfile(const cv::Mat& gray) {
+  GridContrastProfile prof;
+  const int h = gray.rows, w = gray.cols;
+  if (h < 4 || w < 4) return prof;
+
+  const int stepY = std::max(1, h / 128);
+  const int stepX = std::max(1, w / 128);
+  std::vector<int> samples;
+  std::vector<int> diffs;
+  samples.reserve(16384);
+  diffs.reserve(32768);
+
+  const int midY = h / 2;
+  const int midX = w / 2;
+  std::vector<int> quad[4];
+  for (int q = 0; q < 4; ++q) quad[q].reserve(4096);
+
+  for (int y = 0; y < h; y += stepY) {
+    const uchar* row = gray.ptr<uchar>(y);
+    const uchar* nextRow = (y + 1 < h) ? gray.ptr<uchar>(y + 1) : nullptr;
+    for (int x = 0; x < w; x += stepX) {
+      const int v = (int)row[x];
+      samples.push_back(v);
+      const int q = (y >= midY ? 2 : 0) + (x >= midX ? 1 : 0);
+      quad[q].push_back(v);
+      if (x + 1 < w) diffs.push_back(std::abs(v - (int)row[x + 1]));
+      if (nextRow) diffs.push_back(std::abs(v - (int)nextRow[x]));
     }
   }
 
+  prof.bgLuminance = percentileInt(samples, 0.85, 255);
+  prof.noiseFloor = percentileInt(diffs, 0.60, 0);
+
+  int qMin = 255, qMax = 0;
+  for (int q = 0; q < 4; ++q) {
+    if (quad[q].empty()) continue;
+    const int qBg = percentileInt(quad[q], 0.85, prof.bgLuminance);
+    qMin = std::min(qMin, qBg);
+    qMax = std::max(qMax, qBg);
+  }
+  if (qMax >= qMin) prof.illumSpan = qMax - qMin;
+  return prof;
+}
+
+enum class MaskTier {
+  Standard = 0,  // original proven thresholds (Golden Test parity)
+  Adaptive = 1,  // illumination-invariant directional residuals + noise-scaled thresholds
+  High = 2,      // dash/dot-preserving bridging + ultra-faint rule sensitivity
+};
+
+inline WiredGridConfig makeAdaptiveConfig(const WiredGridConfig& base,
+                                          const GridContrastProfile& prof, MaskTier tier) {
+  if (tier == MaskTier::Standard) return base;
+  WiredGridConfig cfg = base;
+  if (tier == MaskTier::Adaptive) {
+    cfg.lineProjMinRatio = std::min(base.lineProjMinRatio, 0.24);
+    cfg.mergeEdgeThreshold = std::min(base.mergeEdgeThreshold, 0.36);
+    cfg.edgeGradient = std::clamp(prof.noiseFloor * 2 + 10, 10, base.edgeGradient);
+    cfg.lineContrast = std::clamp(prof.noiseFloor * 2 + 5, 5, 14);
+  } else {
+    cfg.lineProjMinRatio = std::min(base.lineProjMinRatio, 0.20);
+    cfg.mergeEdgeThreshold = std::min(base.mergeEdgeThreshold, 0.30);
+    cfg.edgeGradient = std::clamp(prof.noiseFloor * 2 + 7, 7, base.edgeGradient);
+    cfg.lineContrast = std::clamp(prof.noiseFloor * 2 + 4, 4, 12);
+  }
+  return cfg;
+}
+
+// Builds the horizontal and vertical rule masks at the requested sensitivity tier.
+// - Standard preserves the exact original neutral + adaptiveThreshold pipeline.
+// - Adaptive adds 1D along-axis noise suppression (keeping 1-px perpendicular line
+//   contrast intact), 1D directional BlackHat/TopHat residuals, illumination-safe
+//   neutral gating, and directional Lab chroma gradients.
+// - High suppresses thick/tall text strokes before applying directional dash-bridging
+//   closing so dashed and dotted table borders connect without merging text lines.
+inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
+                                         bool colorRules, MaskTier tier,
+                                         GridContrastProfile* profileOut = nullptr) {
+  const int h = bgr.rows, w = bgr.cols;
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  cv::Mat adaptDark, adaptLight, blurred, dark;
-  cv::adaptiveThreshold(gray, adaptDark, 255, cv::ADAPTIVE_THRESH_MEAN_C,
-                        cv::THRESH_BINARY_INV, 15, 6);
-  cv::adaptiveThreshold(gray, adaptLight, 255, cv::ADAPTIVE_THRESH_MEAN_C,
-                        cv::THRESH_BINARY, 15, -6);
-  cv::blur(gray, blurred, cv::Size(15, 15));
-  cv::threshold(blurred, dark, 139, 255, cv::THRESH_BINARY_INV);
-  cv::bitwise_and(adaptLight, dark, adaptLight);
-
-  cv::Mat cand;
-  cv::bitwise_or(neutral, adaptDark, cand);
-  cv::bitwise_or(cand, adaptLight, cand);
-
-  // Colored / low-contrast rules (e.g. light blue or green financial grids) miss the
-  // neutral channel; capture them via local Lab color-gradient ridges. Opt-in: a
-  // coloured cell fill also has chroma ridges at its edges, which show up as extra
-  // column boundaries on ordinary tables, so this must not run by default.
-  if (colorRules) {
-    cv::Mat lab;
-    cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
-    std::vector<cv::Mat> labCh;
-    cv::split(lab, labCh);
-    cv::Mat colorEdge = cv::Mat::zeros(h, w, CV_8UC1);
-    for (int c = 1; c < 3; ++c) {  // a and b chroma channels
-      cv::Mat gx, gy, mag;
-      cv::Sobel(labCh[(size_t)c], gx, CV_16S, 1, 0, 3);
-      cv::Sobel(labCh[(size_t)c], gy, CV_16S, 0, 1, 3);
-      cv::Mat ax, ay;
-      cv::convertScaleAbs(gx, ax);
-      cv::convertScaleAbs(gy, ay);
-      cv::max(ax, ay, mag);
-      cv::Mat th;
-      cv::threshold(mag, th, 28, 255, cv::THRESH_BINARY);
-      cv::bitwise_or(colorEdge, th, colorEdge);
-    }
-    cv::bitwise_or(cand, colorEdge, cand);
-  }
 
   const int hLen = std::clamp(w / 40, 15, 45);
   const int vLen = std::clamp(h / 40, 15, 45);
-  cv::morphologyEx(cand, *hMask, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 1)));
-  cv::morphologyEx(cand, *vMask, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vLen)));
 
-  // A rule is at most a few pixels thick; a wider blob means a fill, not a line.
-  cv::Mat thick;
-  cv::morphologyEx(cand, thick, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 7)));
-  cv::Mat inv;
-  cv::bitwise_not(thick, inv);
-  cv::bitwise_and(*hMask, inv, *hMask);
-  cv::morphologyEx(cand, thick, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, vLen)));
-  cv::bitwise_not(thick, inv);
-  cv::bitwise_and(*vMask, inv, *vMask);
+  if (tier == MaskTier::Standard) {
+    if (profileOut) *profileOut = GridContrastProfile{};
+    cv::Mat neutral(h, w, CV_8UC1);
+    for (int y = 0; y < h; ++y) {
+      const uchar* row = bgr.ptr<uchar>(y);
+      uchar* out = neutral.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        const int b = row[3 * x], g = row[3 * x + 1], r = row[3 * x + 2];
+        const int hi = std::max({b, g, r});
+        const int lo = std::min({b, g, r});
+        out[x] = (uchar)((hi - lo <= 28 && hi <= 228 && hi >= 35) ? 255 : 0);
+      }
+    }
 
-  // Bridge one- or two-pixel rendering gaps and text crossings.
-  cv::dilate(*hMask, thick, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
-  cv::erode(thick, *hMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
-  cv::dilate(*vMask, thick, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
-  cv::erode(thick, *vMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
+    cv::Mat adaptDark, adaptLight, blurred, dark;
+    cv::adaptiveThreshold(gray, adaptDark, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                          cv::THRESH_BINARY_INV, 15, 6);
+    cv::adaptiveThreshold(gray, adaptLight, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                          cv::THRESH_BINARY, 15, -6);
+    cv::blur(gray, blurred, cv::Size(15, 15));
+    cv::threshold(blurred, dark, 139, 255, cv::THRESH_BINARY_INV);
+    cv::bitwise_and(adaptLight, dark, adaptLight);
+
+    cv::Mat cand;
+    cv::bitwise_or(neutral, adaptDark, cand);
+    cv::bitwise_or(cand, adaptLight, cand);
+
+    // Colored / low-contrast rules (e.g. light blue or green financial grids) miss the
+    // neutral channel; capture them via local Lab color-gradient ridges. Opt-in on the
+    // Standard tier so coloured cell fills never perturb ordinary tables by default.
+    if (colorRules) {
+      cv::Mat lab;
+      cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
+      std::vector<cv::Mat> labCh;
+      cv::split(lab, labCh);
+      cv::Mat colorEdge = cv::Mat::zeros(h, w, CV_8UC1);
+      for (int c = 1; c < 3; ++c) {  // a and b chroma channels
+        cv::Mat gx, gy, mag;
+        cv::Sobel(labCh[(size_t)c], gx, CV_16S, 1, 0, 3);
+        cv::Sobel(labCh[(size_t)c], gy, CV_16S, 0, 1, 3);
+        cv::Mat ax, ay;
+        cv::convertScaleAbs(gx, ax);
+        cv::convertScaleAbs(gy, ay);
+        cv::max(ax, ay, mag);
+        cv::Mat th;
+        cv::threshold(mag, th, 28, 255, cv::THRESH_BINARY);
+        cv::bitwise_or(colorEdge, th, colorEdge);
+      }
+      cv::bitwise_or(cand, colorEdge, cand);
+    }
+
+    cv::morphologyEx(cand, *hMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 1)));
+    cv::morphologyEx(cand, *vMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vLen)));
+
+    // A rule is at most a few pixels thick; a wider blob means a fill, not a line.
+    cv::Mat thick;
+    cv::morphologyEx(cand, thick, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 7)));
+    cv::Mat inv;
+    cv::bitwise_not(thick, inv);
+    cv::bitwise_and(*hMask, inv, *hMask);
+    cv::morphologyEx(cand, thick, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, vLen)));
+    cv::bitwise_not(thick, inv);
+    cv::bitwise_and(*vMask, inv, *vMask);
+
+    // Bridge one- or two-pixel rendering gaps and text crossings.
+    cv::dilate(*hMask, thick, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
+    cv::erode(thick, *hMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
+    cv::dilate(*vMask, thick, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
+    cv::erode(thick, *vMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
+    return;
+  }
+
+  const GridContrastProfile prof = estimateGridContrastProfile(gray);
+  if (profileOut) *profileOut = prof;
+  const bool isHigh = (tier == MaskTier::High);
+
+  // On clean uniform backgrounds, raising neutralMax near bgLuminance recovers very
+  // faint borders (#EFEFEF / #F5F5F5). On uneven or noisy scans, skip global neutral
+  // thresholding so illumination gradients never flood the mask.
+  cv::Mat neutral = cv::Mat::zeros(h, w, CV_8UC1);
+  if (prof.uniformBg()) {
+    const int neutralMax = std::clamp(prof.bgLuminance - (isHigh ? 3 : 4), 215, 251);
+    const int chromaMax = isHigh ? 40 : 34;
+    for (int y = 0; y < h; ++y) {
+      const uchar* row = bgr.ptr<uchar>(y);
+      uchar* out = neutral.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        const int b = row[3 * x], g = row[3 * x + 1], r = row[3 * x + 2];
+        const int hi = std::max({b, g, r});
+        const int lo = std::min({b, g, r});
+        out[x] = (uchar)((hi - lo <= chromaMax && hi <= neutralMax && hi >= 35) ? 255 : 0);
+      }
+    }
+  }
+
+  // 1D along-axis smoothing attenuates Gaussian/JPEG noise without blurring away 1-px
+  // perpendicular rule contrast.
+  cv::Mat smoothH = gray, smoothV = gray;
+  if (prof.noiseFloor >= 2) {
+    cv::blur(gray, smoothH, cv::Size(5, 1));
+    cv::blur(gray, smoothV, cv::Size(1, 5));
+  }
+
+  const int adaptWin = 21;
+  const int adaptC = std::clamp(prof.noiseFloor * 2 + (isHigh ? 2 : 3), 2, 8);
+  cv::Mat adaptDarkH, adaptDarkV, adaptLightH, adaptLightV, blurred, dark;
+  cv::adaptiveThreshold(smoothH, adaptDarkH, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY_INV, adaptWin, adaptC);
+  cv::adaptiveThreshold(smoothV, adaptDarkV, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY_INV, adaptWin, adaptC);
+  cv::adaptiveThreshold(smoothH, adaptLightH, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY, adaptWin, -adaptC);
+  cv::adaptiveThreshold(smoothV, adaptLightV, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY, adaptWin, -adaptC);
+  cv::blur(gray, blurred, cv::Size(15, 15));
+  cv::threshold(blurred, dark, 139, 255, cv::THRESH_BINARY_INV);
+  cv::bitwise_and(adaptLightH, dark, adaptLightH);
+  cv::bitwise_and(adaptLightV, dark, adaptLightV);
+
+  // 1D directional BlackHat / TopHat perpendicular to the rule direction isolates thin
+  // dark/light rules even under strong illumination gradients.
+  const int resThresh = std::clamp(prof.noiseFloor * 2 + (isHigh ? 4 : 6), 4, 16);
+  cv::Mat bhH, thH, bhV, thV, bhHM, thHM, bhVM, thVM;
+  cv::morphologyEx(smoothH, bhH, cv::MORPH_BLACKHAT,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 7)));
+  cv::morphologyEx(smoothH, thH, cv::MORPH_TOPHAT,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 7)));
+  cv::threshold(bhH, bhHM, resThresh, 255, cv::THRESH_BINARY);
+  cv::threshold(thH, thHM, resThresh, 255, cv::THRESH_BINARY);
+  cv::bitwise_and(thHM, dark, thHM);
+
+  cv::morphologyEx(smoothV, bhV, cv::MORPH_BLACKHAT,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 1)));
+  cv::morphologyEx(smoothV, thV, cv::MORPH_TOPHAT,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 1)));
+  cv::threshold(bhV, bhVM, resThresh, 255, cv::THRESH_BINARY);
+  cv::threshold(thV, thVM, resThresh, 255, cv::THRESH_BINARY);
+  cv::bitwise_and(thVM, dark, thVM);
+
+  cv::Mat candH, candV;
+  cv::bitwise_or(neutral, adaptDarkH, candH);
+  cv::bitwise_or(candH, adaptLightH, candH);
+  cv::bitwise_or(candH, bhHM, candH);
+  cv::bitwise_or(candH, thHM, candH);
+
+  cv::bitwise_or(neutral, adaptDarkV, candV);
+  cv::bitwise_or(candV, adaptLightV, candV);
+  cv::bitwise_or(candV, bhVM, candV);
+  cv::bitwise_or(candV, thVM, candV);
+
+  // Directional Lab chroma gradients capture faint colored borders along each axis
+  // without leaking perpendicular fill boundaries into the opposite orientation.
+  const int labThresh = std::clamp(prof.noiseFloor * 3 + (isHigh ? 10 : 14), 10, 28);
+  cv::Mat lab;
+  cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
+  std::vector<cv::Mat> labCh;
+  cv::split(lab, labCh);
+  for (int c = 1; c < 3; ++c) {
+    cv::Mat gx, gy, ax, ay, thChH, thChV;
+    cv::Sobel(labCh[(size_t)c], gy, CV_16S, 0, 1, 3);
+    cv::Sobel(labCh[(size_t)c], gx, CV_16S, 1, 0, 3);
+    cv::convertScaleAbs(gy, ay);
+    cv::convertScaleAbs(gx, ax);
+    cv::threshold(ay, thChH, labThresh, 255, cv::THRESH_BINARY);
+    cv::threshold(ax, thChV, labThresh, 255, cv::THRESH_BINARY);
+    cv::bitwise_or(candH, thChH, candH);
+    cv::bitwise_or(candV, thChV, candV);
+  }
+
+  cv::Mat tmp;
+  if (isHigh) {
+    // Remove text-like strokes (>= 6 px perpendicular, dilated by 5x5 to strip letter
+    // caps/serifs) before dash-bridging so dashed/dotted rules connect cleanly while
+    // adjacent glyphs do not fuse into phantom rules.
+    cv::Mat tallH, invTallH, thinH, bridgedH;
+    cv::morphologyEx(candH, tallH, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 6)));
+    cv::dilate(tallH, tallH, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+    cv::bitwise_not(tallH, invTallH);
+    cv::bitwise_and(candH, invTallH, thinH);
+    const int dashH = std::clamp(w / 90, 7, 13);
+    cv::morphologyEx(thinH, bridgedH, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dashH, 1)));
+    cv::morphologyEx(bridgedH, *hMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 1)));
+
+    cv::Mat wideV, invWideV, thinV, bridgedV;
+    cv::morphologyEx(candV, wideV, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(6, 1)));
+    cv::dilate(wideV, wideV, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+    cv::bitwise_not(wideV, invWideV);
+    cv::bitwise_and(candV, invWideV, thinV);
+    const int dashV = std::clamp(h / 90, 7, 13);
+    cv::morphologyEx(thinV, bridgedV, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, dashV)));
+    cv::morphologyEx(bridgedV, *vMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vLen)));
+  } else {
+    cv::morphologyEx(candH, *hMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 1)));
+    cv::morphologyEx(candV, *vMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vLen)));
+
+    cv::Mat thick, inv;
+    cv::morphologyEx(candH, thick, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 7)));
+    cv::bitwise_not(thick, inv);
+    cv::bitwise_and(*hMask, inv, *hMask);
+    cv::morphologyEx(candV, thick, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, vLen)));
+    cv::bitwise_not(thick, inv);
+    cv::bitwise_and(*vMask, inv, *vMask);
+  }
+
+  cv::dilate(*hMask, tmp, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
+  cv::erode(tmp, *hMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
+  cv::dilate(*vMask, tmp, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
+  cv::erode(tmp, *vMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
+}
+
+inline void extractGridLineMasks(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
+                                 bool colorRules) {
+  extractGridLineMasksAdaptive(bgr, hMask, vMask, colorRules, MaskTier::Standard, nullptr);
 }
 
 // Rule coordinates of the table. The effective table box is where the projections
@@ -217,15 +464,9 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   const int rowThresh = std::max(3, (int)(effW * cfg.lineProjMinRatio));
   const int colThresh = std::max(3, (int)(effH * cfg.lineProjMinRatio));
 
-  std::vector<char> rowKeep((size_t)h, 0), colKeep((size_t)w, 0);
-  for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
-  for (int x = xFirst; x <= xLast; ++x) colKeep[(size_t)x] = colProj[(size_t)x] >= colThresh;
-
-  *ys = clusterProjectionPeaks(rowProj, rowKeep, cfg.minRowGapPx);
-  *xs = clusterProjectionPeaks(colProj, colKeep, cfg.minColGapPx);
-  if (ys->size() < 2 || xs->size() < 4) return false;  // < 3 columns: a three-line table
-
-  // Text outside the outermost rule means the table border was cropped away.
+  // Measure OCR text height early so peak clustering adapts to high-DPI scans
+  // (where double/thick borders span more pixels) without merging tight rows on
+  // ordinary screenshots.
   std::vector<double> heights;
   double ocrMinY = 1e18, ocrMaxY = -1e18, ocrMinX = 1e18, ocrMaxX = -1e18;
   for (const auto& b : ocrBoxes) {
@@ -237,6 +478,16 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
     ocrMaxX = std::max(ocrMaxX, b.rect.x2);
   }
   const double medH = medianOr(heights, 10.0);
+  const int effMinRowGap =
+      std::max(cfg.minRowGapPx, std::clamp((int)std::lround(medH * 0.45), 6, 18));
+
+  std::vector<char> rowKeep((size_t)h, 0), colKeep((size_t)w, 0);
+  for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
+  for (int x = xFirst; x <= xLast; ++x) colKeep[(size_t)x] = colProj[(size_t)x] >= colThresh;
+
+  *ys = clusterProjectionPeaks(rowProj, rowKeep, effMinRowGap);
+  *xs = clusterProjectionPeaks(colProj, colKeep, cfg.minColGapPx);
+  if (ys->size() < 2 || xs->size() < 4) return false;  // < 3 columns: a three-line table
   const double margin = std::max(10.0, medH * 0.5);
   if (!ocrBoxes.empty()) {
     if (ys->front() > (int)(medH * 0.5) && ocrMinY < ys->front() - margin)
@@ -258,26 +509,53 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
 // primary signal; a grey step across the border also counts, because a rule tinted
 // by a coloured fill disappears from the neutral mask while the fills still differ.
 inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
-                             int x, int y, int span, int gradient) {
+                             int x, int y, int span, int gradient, int lineContrast = 0) {
   const int h = mask.rows, w = mask.cols;
   int drawn = 0, total = 0;
   if (vertical) {
     const int x0 = std::max(0, x - 2), x1 = std::min(w, x + 3);
     const int gl = std::max(0, x - 4), gr = std::min(w - 1, x + 4);
+    const int cx0 = std::max(0, x - 1), cx1 = std::min(w - 1, x + 1);
     for (int yy = y; yy < y + span; ++yy) {
       bool hit = cv::countNonZero(mask.row(yy).colRange(x0, x1)) > 0;
-      if (!hit && std::abs((int)gray.at<uchar>(yy, gl) - (int)gray.at<uchar>(yy, gr)) > gradient)
-        hit = true;
+      if (!hit) {
+        const int vl = (int)gray.at<uchar>(yy, gl);
+        const int vr = (int)gray.at<uchar>(yy, gr);
+        if (std::abs(vl - vr) > gradient) {
+          hit = true;
+        } else if (lineContrast > 0) {
+          // A thin rule between two identical fills has vl == vr; detect its local
+          // luminance dip or ridge relative to the two flanks.
+          const int flank = (vl + vr) / 2;
+          const uchar* grow = gray.ptr<uchar>(yy);
+          int bestDev = 0;
+          for (int cx = cx0; cx <= cx1; ++cx)
+            bestDev = std::max(bestDev, std::abs((int)grow[cx] - flank));
+          if (bestDev > lineContrast) hit = true;
+        }
+      }
       drawn += hit ? 1 : 0;
       ++total;
     }
   } else {
     const int y0 = std::max(0, y - 2), y1 = std::min(h, y + 3);
     const int gt = std::max(0, y - 4), gb = std::min(h - 1, y + 4);
+    const int cy0 = std::max(0, y - 1), cy1 = std::min(h - 1, y + 1);
     for (int xx = x; xx < x + span; ++xx) {
       bool hit = cv::countNonZero(mask.col(xx).rowRange(y0, y1)) > 0;
-      if (!hit && std::abs((int)gray.at<uchar>(gt, xx) - (int)gray.at<uchar>(gb, xx)) > gradient)
-        hit = true;
+      if (!hit) {
+        const int vt = (int)gray.at<uchar>(gt, xx);
+        const int vb = (int)gray.at<uchar>(gb, xx);
+        if (std::abs(vt - vb) > gradient) {
+          hit = true;
+        } else if (lineContrast > 0) {
+          const int flank = (vt + vb) / 2;
+          int bestDev = 0;
+          for (int cy = cy0; cy <= cy1; ++cy)
+            bestDev = std::max(bestDev, std::abs((int)gray.at<uchar>(cy, xx) - flank));
+          if (bestDev > lineContrast) hit = true;
+        }
+      }
       drawn += hit ? 1 : 0;
       ++total;
     }
@@ -286,8 +564,9 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
 }
 
 inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
-                        int x, int y, int span, int gradient, double minCoverage) {
-  return borderCoverage(mask, gray, vertical, x, y, span, gradient) >= minCoverage;
+                        int x, int y, int span, int gradient, double minCoverage,
+                        int lineContrast = 0) {
+  return borderCoverage(mask, gray, vertical, x, y, span, gradient, lineContrast) >= minCoverage;
 }
 
 // Text detection runs on a downscaled image, where glyphs of two adjacent cells can
@@ -298,26 +577,40 @@ inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
 // sides, which rejects the sliver that unclip adds across a rule to a one-cell box.
 inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
     const cv::Mat& bgr, const std::vector<std::vector<cv::Point>>& polys,
-    bool colorRules = false) {
+    bool colorRules = false, GridSensitivity sensitivity = GridSensitivity::Auto) {
   if (bgr.empty() || bgr.type() != CV_8UC3 || polys.empty()) return polys;
   // Only high-resolution pages reach the detection scale where a line of text
   // bridges a rule; ordinary screenshots keep the unmodified DB polygons.
   if (std::max(bgr.rows, bgr.cols) <= 1600) return polys;
 
   const int h = bgr.rows, w = bgr.cols;
-  cv::Mat hMask, vMask;
-  extractGridLineMasks(bgr, &hMask, &vMask, colorRules);
-  std::vector<int> colProj((size_t)w, 0);
-  for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
-  std::vector<char> keep((size_t)w, 0);
   const int thresh = std::max(3, h / 10);
-  for (int x = 0; x < w; ++x) keep[(size_t)x] = colProj[(size_t)x] >= thresh;
-  const std::vector<int> rules = clusterProjectionPeaks(colProj, keep, 8);
+  auto findRules = [&](MaskTier tier, cv::Mat* vMaskOut, WiredGridConfig* cfgOut) {
+    cv::Mat hMask;
+    GridContrastProfile prof;
+    extractGridLineMasksAdaptive(bgr, &hMask, vMaskOut, colorRules, tier, &prof);
+    *cfgOut = makeAdaptiveConfig(WiredGridConfig{}, prof, tier);
+    std::vector<int> colProj((size_t)w, 0);
+    for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMaskOut->col(x));
+    std::vector<char> keep((size_t)w, 0);
+    for (int x = 0; x < w; ++x) keep[(size_t)x] = colProj[(size_t)x] >= thresh;
+    return clusterProjectionPeaks(colProj, keep, 8);
+  };
+
+  cv::Mat vMask;
+  WiredGridConfig cfg;
+  std::vector<int> rules;
+  const MaskTier firstTier = (sensitivity == GridSensitivity::High)       ? MaskTier::High
+                             : (sensitivity == GridSensitivity::Adaptive) ? MaskTier::Adaptive
+                                                                          : MaskTier::Standard;
+  rules = findRules(firstTier, &vMask, &cfg);
+  if (rules.empty() && sensitivity == GridSensitivity::Auto) {
+    rules = findRules(MaskTier::Adaptive, &vMask, &cfg);
+  }
   if (rules.empty()) return polys;
 
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  const WiredGridConfig cfg;
 
   std::vector<std::vector<cv::Point>> out;
   out.reserve(polys.size());
@@ -342,7 +635,8 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
       // A split needs the rule to separate the whole box, not just the bottom of a
       // merged header cell where the sub-columns below start. Merging tolerates a
       // partly drawn edge; cutting text does not.
-      if (borderDrawn(vMask, gray, true, x, y1, y2 - y1, cfg.edgeGradient, 0.8))
+      if (borderDrawn(vMask, gray, true, x, y1, y2 - y1, cfg.edgeGradient, 0.8,
+                      cfg.lineContrast))
         cuts.push_back(x);
     }
     if (cuts.empty()) {
@@ -403,7 +697,7 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
     }
     for (int c = 0; c + 1 < C; ++c) {
       const double cov = borderCoverage(vMask, gray, true, xs[(size_t)c + 1], y0, y1 - y0,
-                                        cfg.edgeGradient);
+                                        cfg.edgeGradient, cfg.lineContrast);
       vCov[(size_t)r][(size_t)c] = cov;
       vOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
@@ -418,7 +712,8 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
         x0 = xs[(size_t)c] + 1;
         x1 = xs[(size_t)c + 1] - 1;
       }
-      const double cov = borderCoverage(hMask, gray, false, x0, y, x1 - x0, cfg.edgeGradient);
+      const double cov = borderCoverage(hMask, gray, false, x0, y, x1 - x0, cfg.edgeGradient,
+                                        cfg.lineContrast);
       hCov[(size_t)r][(size_t)c] = cov;
       hOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
@@ -670,53 +965,74 @@ inline void populateAndBuildHtml(const std::vector<CellRegion>& regions,
 // Returns false unless the grid is a strict rectangle that recovers rows or columns
 // the structure model merged away and keeps essentially all recognised text; the
 // caller then keeps its previous result.
-inline bool reconstructWiredTableFromGridLines(const cv::Mat& bgr,
-                                               const std::vector<OcrBox>& ocrBoxes,
-                                               int outerRows, int outerCols, int ocrRows,
-                                               int outerMatchedOcrCount, int outerChars,
-                                               TableResult* out, bool colorRules = false,
-                                               const WiredGridConfig& cfg = {}) {
+inline bool reconstructWiredTableFromGridLines(
+    const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes, int outerRows, int outerCols,
+    int ocrRows, int outerMatchedOcrCount, int outerChars, TableResult* out,
+    bool colorRules = false, const WiredGridConfig& cfg = {},
+    GridSensitivity sensitivity = GridSensitivity::Auto) {
   if (bgr.empty() || bgr.type() != CV_8UC3) return false;
-
-  cv::Mat hMask, vMask;
-  wired_detail::extractGridLineMasks(bgr, &hMask, &vMask, colorRules);
-  std::vector<int> xs, ys;
-  if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes, outerCols, &xs, &ys, cfg))
-    return false;
-
-  const int R = (int)ys.size() - 1;
-  const int C = (int)xs.size() - 1;
-  const int gainedRows = R - outerRows;
-  const int gainedCols = C - outerCols;
-  // The structure model can merge rows (the dense-sheet case this path was built for)
-  // or columns (a tall page shrunk to SLANet's 488-px budget). Either recovery makes
-  // the grid worth keeping; a grid that recovers neither keeps the previous result.
-  if (gainedRows < 2 && gainedCols < 2) return false;
-  if (gainedRows >= 2) {
-    // Row-recovery keeps the original sanity bound; it compares against OCR text rows.
-    if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
-  } else if (R < outerRows - 1) {
-    // Column-recovery may merge one header split, but must not lose the body.
-    return false;
-  }
 
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  std::vector<wired_detail::CellRegion> regions;
-  if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, cfg, &regions))
-    return false;
 
-  TableResult res;
-  int matched = 0;
-  wired_detail::populateAndBuildHtml(regions, ocrBoxes, xs, ys, &res, &matched);
-  if (!(res.grid.size() > 0)) return false;
+  auto tryTier = [&](wired_detail::MaskTier tier) -> bool {
+    cv::Mat hMask, vMask;
+    wired_detail::GridContrastProfile prof;
+    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, &prof);
+    const WiredGridConfig tierCfg = wired_detail::makeAdaptiveConfig(cfg, prof, tier);
 
-  const int newChars = wired_detail::textCharCount(res.grid);
-  if (matched < outerMatchedOcrCount * 0.95) return false;
-  if (newChars < outerChars * 0.95) return false;
+    std::vector<int> xs, ys;
+    if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes, outerCols, &xs, &ys, tierCfg))
+      return false;
 
-  *out = std::move(res);
-  return true;
+    const int R = (int)ys.size() - 1;
+    const int C = (int)xs.size() - 1;
+    const int gainedRows = R - outerRows;
+    const int gainedCols = C - outerCols;
+    // The structure model can merge rows (the dense-sheet case this path was built for)
+    // or columns (a tall page shrunk to SLANet's 488-px budget). Either recovery makes
+    // the grid worth keeping; a grid that recovers neither keeps the previous result.
+    if (gainedRows < 2 && gainedCols < 2) return false;
+    if (gainedRows >= 2) {
+      // Row-recovery keeps the original sanity bound; it compares against OCR text rows.
+      if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
+    } else if (R < outerRows - 1) {
+      // Column-recovery may merge one header split, but must not lose the body.
+      return false;
+    }
+
+    std::vector<wired_detail::CellRegion> regions;
+    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, tierCfg, &regions))
+      return false;
+
+    TableResult res;
+    int matched = 0;
+    wired_detail::populateAndBuildHtml(regions, ocrBoxes, xs, ys, &res, &matched);
+    if (res.grid.empty()) return false;
+
+    const int newChars = wired_detail::textCharCount(res.grid);
+    if (matched < outerMatchedOcrCount * 0.95) return false;
+    if (newChars < outerChars * 0.95) return false;
+
+    *out = std::move(res);
+    return true;
+  };
+
+  // Progressive sensitivity escalation: Standard runs first for zero-overhead Golden
+  // Test parity; Adaptive and High only run when earlier tiers cannot recover a valid,
+  // strictly rectangular grid that preserves >= 95% of recognised text.
+  if (sensitivity == GridSensitivity::Standard) {
+    return tryTier(wired_detail::MaskTier::Standard);
+  }
+  if (sensitivity == GridSensitivity::Adaptive) {
+    return tryTier(wired_detail::MaskTier::Adaptive) || tryTier(wired_detail::MaskTier::High);
+  }
+  if (sensitivity == GridSensitivity::High) {
+    return tryTier(wired_detail::MaskTier::High);
+  }
+  return tryTier(wired_detail::MaskTier::Standard) ||
+         tryTier(wired_detail::MaskTier::Adaptive) ||
+         tryTier(wired_detail::MaskTier::High);
 }
 
 

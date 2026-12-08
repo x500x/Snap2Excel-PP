@@ -266,35 +266,61 @@ void deriveGeometry(const std::vector<std::string>& structure,
 // Vertical rule lines spanning most of the image height. Only neutral (grey/black)
 // pixels count, so coloured header fills, white background and coloured text do not
 // look like a full-height border.
-inline std::vector<int> detectVerticalGridLines(const cv::Mat& bgr) {
+inline std::vector<int> detectVerticalGridLines(
+    const cv::Mat& bgr, bool colorRules = false,
+    GridSensitivity sensitivity = GridSensitivity::Auto) {
   const int h = bgr.rows, w = bgr.cols;
-  std::vector<int> count((size_t)w, 0);
-  for (int y = 0; y < h; ++y) {
-    const uchar* row = bgr.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      const int b = row[3 * x], g = row[3 * x + 1], r = row[3 * x + 2];
-      const int hi = std::max({b, g, r}), lo = std::min({b, g, r});
-      if (hi - lo <= 24 && hi <= 210 && hi >= 60) ++count[(size_t)x];
-    }
-  }
   std::vector<int> lines;
-  int runStart = -1, runEnd = -1;
-  auto flush = [&]() {
-    if (runStart < 0) return;
-    const int center = (runStart + runEnd) / 2;
-    if (lines.empty() || center - lines.back() >= 8) lines.push_back(center);
-    runStart = runEnd = -1;
-  };
-  for (int x = 0; x < w; ++x) {
-    if (count[(size_t)x] >= h * 55 / 100) {
-      if (runStart < 0) runStart = x;
-      runEnd = x;
-    } else {
-      flush();
+  if (sensitivity == GridSensitivity::Auto || sensitivity == GridSensitivity::Standard) {
+    std::vector<int> count((size_t)w, 0);
+    for (int y = 0; y < h; ++y) {
+      const uchar* row = bgr.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        const int b = row[3 * x], g = row[3 * x + 1], r = row[3 * x + 2];
+        const int hi = std::max({b, g, r}), lo = std::min({b, g, r});
+        if (hi - lo <= 24 && hi <= 210 && hi >= 60) ++count[(size_t)x];
+      }
     }
+    int runStart = -1, runEnd = -1;
+    auto flush = [&]() {
+      if (runStart < 0) return;
+      const int center = (runStart + runEnd) / 2;
+      if (lines.empty() || center - lines.back() >= 8) lines.push_back(center);
+      runStart = runEnd = -1;
+    };
+    for (int x = 0; x < w; ++x) {
+      if (count[(size_t)x] >= h * 55 / 100) {
+        if (runStart < 0) runStart = x;
+        runEnd = x;
+      } else {
+        flush();
+      }
+    }
+    flush();
+    if (lines.size() >= 10 || sensitivity == GridSensitivity::Standard) return lines;
   }
-  flush();
-  return lines;
+
+  // Adaptive fallback for faint, colored, uneven-lighting, or dashed vertical rules.
+  auto extractFromTier = [&](wired_detail::MaskTier tier) {
+    cv::Mat hMask, vMask;
+    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, nullptr);
+    std::vector<int> colProj((size_t)w, 0);
+    for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
+    const int minSpan = std::max(3, h * 35 / 100);
+    std::vector<char> keep((size_t)w, 0);
+    for (int x = 0; x < w; ++x) keep[(size_t)x] = colProj[(size_t)x] >= minSpan;
+    return wired_detail::clusterProjectionPeaks(colProj, keep, 8);
+  };
+
+  if (sensitivity == GridSensitivity::High) {
+    auto highLines = extractFromTier(wired_detail::MaskTier::High);
+    return highLines.size() > lines.size() ? highLines : lines;
+  }
+  auto adaptLines = extractFromTier(wired_detail::MaskTier::Adaptive);
+  if (adaptLines.size() >= 10) return adaptLines;
+  auto highLines = extractFromTier(wired_detail::MaskTier::High);
+  if (highLines.size() > adaptLines.size() && highLines.size() > lines.size()) return highLines;
+  return adaptLines.size() > lines.size() ? adaptLines : lines;
 }
 
 // Distinct text rows from the OCR boxes' vertical centres. A merged header whose text
@@ -649,10 +675,12 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         }
       };
       const bool colorRules = dirs.enhance.colorRules;
+      const GridSensitivity gridSens = dirs.gridSensitivity;
       ocrBoxes = ocr->run(bgr, onRecProgress, cancel,
-                          [colorRules](const cv::Mat& img,
-                                       const std::vector<std::vector<cv::Point>>& polys) {
-                            return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules);
+                          [colorRules, gridSens](const cv::Mat& img,
+                                                 const std::vector<std::vector<cv::Point>>& polys) {
+                            return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules,
+                                                                          gridSens);
                           });
       if (!reuseModels) ocr.reset();
     }
@@ -793,13 +821,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     TableResult rebuilt;
     if (reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
-                                           dirs.enhance.colorRules)) {
+                                           dirs.enhance.colorRules, {}, dirs.gridSensitivity)) {
       result = std::move(rebuilt);
       improved = true;
     } else if (result.tableCls == "wired_table" &&
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
       report(94, L"正在重建密集表格网格…");
-      const std::vector<int> lines = detectVerticalGridLines(bgr);
+      const std::vector<int> lines =
+          detectVerticalGridLines(bgr, dirs.enhance.colorRules, dirs.gridSensitivity);
       const int ncols = (int)lines.size() - 1;
       if (ncols >= 9) {
         std::vector<std::pair<int, int>> ranges;  // [start line, end line)

@@ -44,6 +44,7 @@ struct Args {
   std::string tencent;  // v1 / v2 / v3; empty = not Tencent
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
+  std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -64,6 +65,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-refine") a.enhance.refineLowConf = true;
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
+    else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -171,6 +173,18 @@ int main(int argc, char** argv) {
 
   tr::ModelDirs dirs;
   dirs.enhance = args.enhance;
+  if (!args.gridSensitivity.empty()) {
+    std::string mode = args.gridSensitivity;
+    for (char& c : mode) c = (char)std::tolower((unsigned char)c);
+    if (mode == "auto") dirs.gridSensitivity = tr::GridSensitivity::Auto;
+    else if (mode == "standard") dirs.gridSensitivity = tr::GridSensitivity::Standard;
+    else if (mode == "adaptive") dirs.gridSensitivity = tr::GridSensitivity::Adaptive;
+    else if (mode == "high") dirs.gridSensitivity = tr::GridSensitivity::High;
+    else {
+      std::fprintf(stderr, "--grid-sensitivity 只能取 auto、standard、adaptive 或 high\n");
+      return 2;
+    }
+  }
   if (!args.models.empty()) {
     dirs.structure = joinPath(args.models, "SLANet_plus");
     dirs.det = joinPath(args.models, "PP-OCRv6_medium_det");
