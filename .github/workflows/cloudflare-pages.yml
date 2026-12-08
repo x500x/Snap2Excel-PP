@@ -1,0 +1,46 @@
+name: Deploy Cloudflare Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "docs/**"
+      - "assets/**"
+      - "resources/app.ico"
+      - "functions/**"
+      - "scripts/build-pages.sh"
+      - "wrangler.toml"
+      - ".github/workflows/cloudflare-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "cloudflare-pages"
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync site assets
+        run: sh scripts/build-pages.sh
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: 5d7a2bed9260511d5301ed81d018aa6f
+          wranglerVersion: "4.129.0"
+          # build-pages.sh writes gitignored files into docs/, so the tree is
+          # dirty by design here.
+          command: >-
+            pages deploy docs
+            --project-name=snap2excel-pp
+            --branch=main
+            --commit-hash=${{ github.sha }}
+            --commit-dirty=true

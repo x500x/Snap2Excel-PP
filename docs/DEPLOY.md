@@ -12,12 +12,19 @@
 
 ## 2. Cloudflare Pages 部署（含 Releases 专属下载中转）
 
-1. 在 Cloudflare Dashboard 进入 **Workers & Pages → Create → Pages → Connect to Git**，选择 `x500x/Snap2Excel-PP`。
-2. 构建配置填写：
-   - **Build command**: `sh scripts/build-pages.sh`
-   - **Build output directory**: `docs`
-   - **Root directory**: 留空（仓库根目录，Cloudflare Pages 会自动识别根目录的 `functions/`）
-3. 无需配置任何令牌。CF 侧唯一的服务端代码就是 `/releases/*` 下载中转，不调用 `api.github.com`（该接口按出口 IP 限流，而 Pages Functions 与其他 Worker 共用 Cloudflare 出口，匿名调用只有 60 次/小时且不稳定）。版本号直接从中转回来的 `update.json` 读取。
+`.github/workflows/cloudflare-pages.yml` 在 `main` 分支推送 `docs/`、`functions/`、`assets/`、`resources/app.ico`、`scripts/build-pages.sh` 或 `wrangler.toml` 时，自动执行 `sh scripts/build-pages.sh` 并调用 `wrangler pages deploy docs` 发布到项目 `snap2excel-pp`。
+
+仓库 Secrets 中需要配置：
+
+| Secret | 说明 |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | 在 **My Profile → API Tokens → Create Token** 创建，模板选 **Edit Cloudflare Workers**（已含 Pages 编辑权限）；或自定义为 `Account → Cloudflare Pages → Edit` |
+
+Account ID 直接写在 workflow 里（`5d7a2bed9260511d5301ed81d018aa6f`），不是机密。
+
+无需配置 GitHub 令牌。CF 侧唯一的服务端代码就是 `/releases/*` 下载中转，不调用 `api.github.com`（该接口按出口 IP 限流，而 Pages Functions 与其他 Worker 共用 Cloudflare 出口，匿名调用只有 60 次/小时且不稳定）。版本号直接从中转回来的 `update.json` 读取。
+
+> 若不使用 Actions，也可以在 Cloudflare Dashboard 用 **Connect to Git** 方式部署（Build command `sh scripts/build-pages.sh`，Build output directory `docs`，Root directory 留空），两者效果相同，不要同时启用。
 
 ### 内嵌 Functions 路由与安全边界
 
