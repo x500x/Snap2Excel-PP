@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Snap2Excel-PP — 原生离线 Windows 表格图片识别工具</title>
+  <meta name="description" content="Snap2Excel-PP 是一款默认完全离线的 Windows 表格图片识别工具：原生 C++ Win32 + Direct2D 界面，基于 Paddle Inference 3.2.2 与 OpenCV 5.0.0，逐单元格还原文字、合并单元格、列宽与行高，运行时零 Python 依赖。" />
+  <meta property="og:title" content="Snap2Excel-PP — 截图直变可编辑 Excel" />
+  <meta property="og:description" content="默认完全离线的 Windows 表格识别工具。原生 C++ / Fluent UI / 逐单元格对齐 PaddleX / 零 Python 依赖。" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="alternate icon" href="favicon.ico" />
+  <link rel="stylesheet" href="styles.css" />
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("snap2excel-theme"); } catch (e) {}
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      var theme = saved || (prefersDark ? "dark" : "light");
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="Snap2Excel-PP 首页">
+        <img src="favicon.svg" alt="" width="30" height="30" />
+        <span>Snap2Excel-PP</span>
+        <span class="brand-tag" data-latest-tag>v1.1.6</span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#pillars">核心特性</a>
+        <a href="#merged-cells">合并单元格</a>
+        <a href="#workflow">使用与模型</a>
+        <a href="#download">版本下载</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" title="切换亮色 / 暗色主题" aria-label="切换亮色 / 暗色主题">
+          <svg id="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/x500x/Snap2Excel-PP" target="_blank" rel="noopener noreferrer" title="GitHub 仓库" aria-label="GitHub 仓库">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.38-1.33-1.75-1.33-1.75-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.23 1.84 1.23 1.07 1.83 2.81 1.3 3.5.99.11-.78.42-1.3.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z"/>
+          </svg>
+        </a>
+        <a class="btn btn-primary btn-sm" href="#download">立即下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <div class="pill-row">
+            <span class="pill">Windows 10 / 11 x64 · Apache 2.0</span>
+            <span class="pill">零 Python 依赖 · 默认完全离线</span>
+            <span class="pill pill-route" id="hero-route-pill">
+              <span class="route-dot" aria-hidden="true"></span>
+              <span id="hero-route-text">正在检测下载线路…</span>
+            </span>
+          </div>
+
+          <h1>把表格截图与照片<br />逐单元格还原为可编辑 Excel</h1>
+          <p class="hero-lead">
+            <strong>Snap2Excel-PP</strong> 基于原生 C++、Paddle Inference 3.2.2（FP32）与 OpenCV 5.0.0 构建，前后处理与 PaddleX / PaddleOCR 逐行对齐。自带 Win32 + Direct2D Fluent 图形界面与批量命令行工具，解压即用。
+          </p>
+
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg" id="hero-download-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/Snap2Excel-PP-win64.zip">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span id="hero-download-label">下载 Windows x64 便携版 (v1.1.6)</span>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="#download">查看所有版本与校验</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/x500x/Snap2Excel-PP" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+          </div>
+
+          <div class="hero-meta">
+            <span>自带运行时 DLL，无需 VC++ 运行库</span>
+            <span>·</span>
+            <span>模型首次按需下载并校验 SHA-256</span>
+            <span>·</span>
+            <span id="hero-asset-size">Snap2Excel-PP-win64.zip (~78.6 MB)</span>
+          </div>
+        </div>
+
+        <div class="metrics-strip" aria-label="核心实测指标">
+          <div class="metric-card">
+            <div class="metric-value">~10.5 s / 张</div>
+            <div class="metric-label">批量模式模型常驻，单张含初始化约 11–12 s（CPU）</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">0 错格</div>
+            <div class="metric-label">Golden Test 4/4 语料逐单元格比对，0 mismatched cell(s)</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">0 Python</div>
+            <div class="metric-label">纯原生 C++ 推理与 Direct2D 界面，无浏览器内核开销</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">Ctrl+Win+V</div>
+            <div class="metric-label">全局快捷键后台识图，自动复制结果直接贴入 Excel / WPS</div>
+          </div>
+        </div>
+
+        <div class="showcase-wrap">
+          <div class="showcase-bar">
+            <div class="showcase-title">
+              <span>原生 Win32 + Direct2D Fluent 界面预览</span>
+            </div>
+            <div class="segmented" role="tablist" aria-label="界面预览主题切换">
+              <button type="button" class="active" data-preview="light" aria-selected="true">亮色模式</button>
+              <button type="button" data-preview="dark" aria-selected="false">暗色模式</button>
+            </div>
+          </div>
+
+          <div class="showcase-frame" id="hero-preview-frame" title="点击查看大图">
+            <img
+              id="hero-preview-img"
+              src="assets/screenshot-light.png"
+              data-light-src="assets/screenshot-light.png"
+              data-dark-src="assets/screenshot-dark.png"
+              data-light-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/screenshot-light.png"
+              data-dark-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/screenshot-dark.png"
+              alt="Snap2Excel-PP 图形界面预览：左侧模型配置、中间原图预览、右侧逐单元格表格结果"
+              loading="eager"
+            />
+          </div>
+
+          <div class="showcase-caption">
+            <span>输入一张商品销售明细表截图，右侧逐单元格还原表头、商品数据与合计行。</span>
+            <span>点击预览图可放大查看原尺寸细节</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4 Pillars -->
+    <section class="section section-alt" id="pillars">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Core Capabilities</span>
+          <h2>快 · 准 · 全 · 美观</h2>
+          <p>专为真实办公与批处理场景打磨，兼顾原生桌面效率、逐单元格精度与完整导出链路。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card">
+            <div class="pillar-badge"><span>快</span>原生 C++ 推理，无 Python 运行时开销</div>
+            <h3>单张 11–12 秒，批量常驻约 10.5 秒/张</h3>
+            <p>默认模型组合在 CPU 上即可完成端到端表格识别；物理核心 ≥ 4 时文本支路与表格支路并发执行，oneDNN 默认为 det 与 cell 提速数倍。</p>
+            <table class="mini-table" aria-label="CPU 实测耗时">
+              <thead>
+                <tr>
+                  <th>识别场景（CPU，默认模型）</th>
+                  <th>实测耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>单张识别（含引擎初始化）</td>
+                  <td><strong>约 11–12 s</strong></td>
+                </tr>
+                <tr>
+                  <td>批量识别（模型常驻，每张）</td>
+                  <td><strong>约 10.5 s</strong></td>
+                </tr>
+                <tr>
+                  <td>引擎初始化</td>
+                  <td><strong>1.4–2.2 s</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </article>
+
+          <article class="bento-card">
+            <div class="pillar-badge"><span>准</span>逐行对齐 PaddleX / PaddleOCR</div>
+            <h3>同版本 FP32 推理 + Golden Test 零错格</h3>
+            <p>采用 Paddle Inference 3.2.2（无 ONNX 转换、无量化）与 OpenCV 5.0.0，以 <code>paddlex 3.8.0</code> 的 <code>TableRecognitionPipelineV2</code> 为基准逐单元格对齐。</p>
+            <pre class="mini-terminal"><code>== Clipboard_20261206_145958.png
+6 rows x 4 cols, <span class="ok">0 mismatched cell(s)</span>
+== Clipboard_20261206_150103.png
+11 rows x 4 cols, <span class="ok">0 mismatched cell(s)</span>
+== Clipboard_20261206_155229.png
+12 rows x 8 cols, <span class="ok">0 mismatched cell(s)</span>
+== Clipboard_20261206_204203.png
+12 rows x 6 cols, <span class="ok">0 mismatched cell(s)</span>
+<span class="ok">4/4 image(s) match, 0 failed</span></code></pre>
+          </article>
+
+          <article class="bento-card">
+            <div class="pillar-badge"><span>全</span>从截图到可编辑表格的完整闭环</div>
+            <h3>多格式输入、智能兜底与多通道导出</h3>
+            <ul class="feature-list">
+              <li><strong>输入支持</strong>：拖拽、打开文件、<code>Ctrl+V</code> 粘贴、全局热键；支持 PNG / JPG / BMP / WebP / TIFF / HEIC（WIC 回退 + EXIF 方向）。</li>
+              <li><strong>复杂表处理</strong>：有线 / 无线自动分类；超宽密集有线表按原图网格线毫秒级重建结构，弱框线回退分栏识别；长边 &gt; 1600 px 自动切分跨列线文本框。</li>
+              <li><strong>导出与协作</strong>：导出 XLSX（可选 <code>--styled</code> 数值与样式）、一键写入 WPS、复制 TSV / 带合并信息的 HTML、结果表双击单元格复制。</li>
+              <li><strong>部署与更新</strong>：默认离线，可选云端 PP-OCRv6/v5 或腾讯云 V3/V2/V1；模型断点续传与 SHA-256 校验，软件内置多镜像自动更新。</li>
+            </ul>
+          </article>
+
+          <article class="bento-card">
+            <div class="pillar-badge"><span>美</span>原生 Fluent 界面，不套浏览器</div>
+            <h3>Win32 + Direct2D + DirectComposition</h3>
+            <ul class="feature-list">
+              <li><strong>现代系统质感</strong>：Windows 11 启用 Mica / Acrylic 材质背景，Windows 10 自动回退为不透明背景；自绘标题栏、圆角卡片与控件。</li>
+              <li><strong>主题与高分屏</strong>：亮色 / 暗色跟随系统并支持手动切换；支持每显示器 DPI 缩放与窗口置顶。</li>
+              <li><strong>分阶段进度反馈</strong>：模型加载、图片解码、表格分类、文本检测、文本识别、结构识别分步可视化呈现。</li>
+              <li><strong>桌面级细节</strong>：图片缩放 / 1:1 预览、结果表 <code>Shift+滚轮</code> 横向滚动、系统托盘、单实例唤醒与自定义快捷键。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Merged Cells -->
+    <section class="section" id="merged-cells">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Geometric Fidelity</span>
+          <h2>复杂合并单元格与列宽行高逐格还原</h2>
+          <p>不仅提取文字，更按结构模型 token 流与单元格检测框的几何关系还原 <code>rowspan</code> / <code>colspan</code>、列宽与行高，并对三类典型结构异常提供几何兜底。</p>
+        </div>
+
+        <div class="merged-grid">
+          <div class="demo-card">
+            <img
+              id="merged-demo-img"
+              src="assets/merged-cells-demo.png"
+              data-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/merged-cells-demo.png"
+              alt="合并单元格识别效果：上方为输入截图，下方为导出的 XLSX 单元格与 11 处合并区域还原"
+              loading="lazy"
+            />
+          </div>
+
+          <div class="merged-points">
+            <div class="point-card">
+              <h4>11 行 × 7 列 · 11 处合并区域完整还原</h4>
+              <p>完整覆盖标题跨 5 列、双层表头（<code>一月</code>/<code>二月</code>跨列，<code>区域</code>/<code>门店</code>/<code>销售额合计</code>跨行）、区域分组跨 3 行与合计行跨 2 列。</p>
+            </div>
+            <div class="point-card">
+              <h4>结构漏判 rowspan 修正</h4>
+              <p>检测到某行因漏判 <code>rowspan</code> 少列左移时，以 token 行列数为基准吸附单元格检测框边界，自动恢复正确跨行 / 跨列。</p>
+            </div>
+            <div class="point-card">
+              <h4>RT-DETR 误合并与多余行兜底</h4>
+              <p>自动识别上下两格被误合为一框或表格外多检出一行的情况，切换结构模型 bbox 重建或纵向范围过滤，防止整行文字丢失。</p>
+            </div>
+            <div class="point-card">
+              <h4>超宽 / 密集有线表原图网格线重建</h4>
+              <p>针对长页或高密度有线表，直接以原图分辨率提取横竖框线并用并查集还原合并格，避免 488 px 缩放导致的合并行与丢列。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Workflow / CLI / Models Tabs -->
+    <section class="section section-alt" id="workflow">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Workflow &amp; Architecture</span>
+          <h2>图形界面、批处理 CLI 与灵活模型通道</h2>
+          <p>无论日常随手截图，还是大批量表格归档自动化，都有顺手的工作流。</p>
+        </div>
+
+        <div class="tabs-bar" role="tablist" aria-label="功能与文档切换">
+          <button type="button" class="tab-btn active" data-tab="gui" role="tab" aria-selected="true">图形界面与快捷键</button>
+          <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">命令行批处理 &amp; 图像增强</button>
+          <button type="button" class="tab-btn" data-tab="models" role="tab" aria-selected="false">默认模型与云端通道</button>
+        </div>
+
+        <!-- Tab 1: GUI -->
+        <div class="tab-panel active" id="tab-gui" role="tabpanel">
+          <p style="margin-top:0;color:var(--text-secondary);">
+            所有快捷键均可在标题栏 <strong>⚙ 设置</strong> 或托盘右键菜单中自定义或清空，并持久保存至注册表（<code>HKCU\Software\PPTableOCR</code>）。
+          </p>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>默认快捷键</th>
+                  <th>作用说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><kbd>Ctrl</kbd> + <kbd>Win</kbd> + <kbd>V</kbd></td>
+                  <td><strong>全局快捷键</strong>：在任意程序中识别剪贴板最新图片；托盘后台同样生效，可选自动复制 TSV 或弹出导出窗口。</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd> + <kbd>O</kbd> / <kbd>Ctrl</kbd> + <kbd>V</kbd></td>
+                  <td>打开本地图片文件，或直接粘贴剪贴板截图（也可直接拖入预览区）。</td>
+                </tr>
+                <tr>
+                  <td><kbd>F5</kbd> / <kbd>Esc</kbd></td>
+                  <td>开始识别当前图片；<code>Esc</code> 取消识别、关闭下拉框或取消选中单元格。</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd> + <kbd>S</kbd> / <kbd>Ctrl</kbd> + <kbd>C</kbd></td>
+                  <td>导出为 <code>.xlsx</code>；复制选中单元格，未选中时复制整张表格（TSV）。</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd> + <kbd>T</kbd></td>
+                  <td>快速聚焦云端 Token 输入框（云端密钥均经 Windows DPAPI 加密保存）。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: CLI -->
+        <div class="tab-panel" id="tab-cli" role="tabpanel">
+          <p style="margin-top:0;color:var(--text-secondary);">
+            <code>Snap2Excel-PP-cli.exe</code> 与 GUI 共用同一套 C++ 识别流水线（<code>src/recognizer.cpp</code>）。批量传入多张图片或路径清单时，模型只加载一次；单张失败不中断整批，失败时退出码为 <code>1</code>。
+          </p>
+
+          <div class="code-block">
+            <button type="button" class="copy-btn" data-copy-target="cli-code">复制</button>
+            <pre id="cli-code" style="margin:0;"><code>rem 单张识别并导出带数值类型与样式的 XLSX
+Snap2Excel-PP-cli.exe table.png --models models --styled --out result.xlsx
+
+rem 批量识别（模型常驻内存，输出到 out\ 目录）
+Snap2Excel-PP-cli.exe a.png b.png c.png --models models --out-dir out
+
+rem 从路径清单批量识别并启用全部 6 项图像增强
+Snap2Excel-PP-cli.exe --models models --list images.txt --enhance --out-dir out
+
+rem 使用腾讯云表格识别 V3（无需本地模型与 AVX）
+set TENCENTCLOUD_SECRET_ID=你的SecretId
+set TENCENTCLOUD_SECRET_KEY=你的SecretKey
+Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx</code></pre>
+          </div>
+
+          <div class="enhance-grid">
+            <div class="enhance-item">
+              <code>--enhance-crop</code>
+              <p><strong>纯色留白裁剪</strong>：裁掉四周 ≥ 8% 的纯色留白/壁纸，保留更高有效分辨率。</p>
+            </div>
+            <div class="enhance-item">
+              <code>--enhance-invert</code>
+              <p><strong>深色模式反色</strong>：自动检测深色底浅色字截图并反色为浅色底。</p>
+            </div>
+            <div class="enhance-item">
+              <code>--enhance-deskew</code>
+              <p><strong>轻微倾斜校正</strong>：霍夫直线检测 0.6°~15° 倾斜并自动旋转拉正。</p>
+            </div>
+            <div class="enhance-item">
+              <code>--enhance-refine</code>
+              <p><strong>低置信度二次识别</strong>：对置信度 &lt; 0.85 的文本框扩边锐化并放大重识别。</p>
+            </div>
+            <div class="enhance-item">
+              <code>--enhance-color-rules</code>
+              <p><strong>彩色表格线检测</strong>：增强识别浅蓝、浅绿等低对比度彩色边框。</p>
+            </div>
+            <div class="enhance-item">
+              <code>--enhance-watermark</code>
+              <p><strong>水印去除</strong>：识别前擦除覆盖在表格上的大面积半透明水印。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Models & Cloud -->
+        <div class="tab-panel" id="tab-models" role="tabpanel">
+          <p style="margin-top:0;color:var(--text-secondary);">
+            GUI 首次点击「开始识别」时按需自动下载当前所需模型，支持 HTTP <code>Range</code> 断点续传与 SHA-256 校验；离线环境也可使用 <code>python tools\fetch_models.py</code> 预下载。
+          </p>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>模块 / 通道</th>
+                  <th>默认推荐模型或接口</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>表格结构识别</td>
+                  <td><code>SLANet_plus</code></td>
+                  <td>可选切换 <code>SLANet</code> / <code>SLANeXt_wired</code> / <code>SLANeXt_wireless</code></td>
+                </tr>
+                <tr>
+                  <td>文本检测</td>
+                  <td><code>PP-OCRv6_medium_det</code></td>
+                  <td>默认 960（长边 &gt; 1600 px 自动 1440），thresh 0.3 / box_thresh 0.4 / unclip 1.5</td>
+                </tr>
+                <tr>
+                  <td>文本识别</td>
+                  <td><code>PP-OCRv6_small_rec</code></td>
+                  <td>多 <code>Predictor::Clone()</code> 并行识别，与串行结果逐位一致</td>
+                </tr>
+                <tr>
+                  <td>表格分类与单元格检测</td>
+                  <td><code>PP-LCNet_x1_0_table_cls</code> + <code>RT-DETR-L</code></td>
+                  <td>按有线 / 无线分类结果仅下载实际用到的单元格检测模型</td>
+                </tr>
+                <tr>
+                  <td>可选云端文本通道</td>
+                  <td>PaddleOCR AI Studio（<code>PP-OCRv6</code> / <code>PP-OCRv5</code>）</td>
+                  <td>仅云端执行文本检测与识别，表格结构仍在本地完成</td>
+                </tr>
+                <tr>
+                  <td>可选腾讯云整表识别</td>
+                  <td>腾讯云表格识别 V3 / V2 / V1</td>
+                  <td>支持单图多表（自动分 Sheet1..N），不依赖本地模型与 CPU AVX</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download & Releases Center -->
+    <section class="section" id="download">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Downloads &amp; Releases</span>
+          <h2>获取 Snap2Excel-PP</h2>
+          <p>所有构建产物均直接来自 GitHub Releases；当通过 Cloudflare Pages 访问时，内嵌 Functions 仅中转下载本仓库（<code>x500x/Snap2Excel-PP</code>）的官方发布包。</p>
+        </div>
+
+        <div class="route-banner direct-mode" id="route-banner">
+          <div id="route-banner-text">
+            <strong>当前线路：</strong>正在探测 Cloudflare Pages 内嵌下载中转…
+          </div>
+          <div class="route-controls">
+            <div class="segmented" id="route-switcher" style="display:none;" aria-label="下载线路切换">
+              <button type="button" class="active" data-route="proxy">CF 加速中转</button>
+              <button type="button" data-route="direct">GitHub 直连</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="copy-latest-url-btn">复制最新下载链接</button>
+          </div>
+        </div>
+
+        <div class="download-hero">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <span class="pill" id="latest-version-badge">最新版本 v1.1.6</span>
+              <span class="release-date" id="latest-publish-date"></span>
+            </div>
+            <h3 style="margin:0 0 8px;font-size:1.4rem;">Windows x64 完整便携包</h3>
+            <p style="margin:0 0 18px;color:var(--text-secondary);font-size:0.93rem;">
+              包含 GUI（<code>Snap2Excel-PP.exe</code>）、CLI（<code>Snap2Excel-PP-cli.exe</code>）、全部推理运行时 DLL 与 <code>uninstall.bat</code> 卸载脚本，完整解压即可运行。
+            </p>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+              <a class="btn btn-primary btn-lg" id="main-download-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/Snap2Excel-PP-win64.zip">
+                下载 Snap2Excel-PP-win64.zip
+              </a>
+              <a class="btn btn-secondary" id="latest-release-page-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest" target="_blank" rel="noopener noreferrer">
+                在 GitHub 查看 Release 说明
+              </a>
+            </div>
+            <div class="asset-chips" id="latest-assets-chips">
+              <a class="asset-chip" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/update.json">update.json</a>
+              <a class="asset-chip" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/config.json">config.json</a>
+              <a class="asset-chip" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/models.json">models.json</a>
+            </div>
+          </div>
+
+          <div class="req-box">
+            <h4>系统与硬件要求</h4>
+            <ul>
+              <li><strong>操作系统</strong>：Windows 10 1803+ / Windows 11（64 位）</li>
+              <li><strong>运行时依赖</strong>：已随包内含全部 DLL（含 <code>vcomp140.dll</code>），无需安装 VC++ 或 Python</li>
+              <li><strong>本地推理 CPU</strong>：需支持 <strong>AVX</strong> 指令集（虚拟机 / 云桌面需开启 AVX 与 XSAVE 透传）</li>
+              <li><strong>无 AVX 环境</strong>：程序仍可正常打开（延迟加载），可切换腾讯云表格识别模式使用</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="releases-list" id="releases-list" aria-live="polite">
+          <!-- Filled from the relayed update.json (CF Pages) or the GitHub Releases API (static hosting) -->
+        </div>
+
+        <div class="notice-box">
+          <strong>企业环境与首次解压提示</strong>
+          请将整个 zip 完整解压到本地英文路径（勿从压缩包预览窗口直接双击运行）。若压缩包来自浏览器下载，解压前请右键「属性」勾选<strong>解除锁定</strong>，或对解压目录执行 <code>Get-ChildItem -Recurse | Unblock-File</code>；如启用了 Exploit Protection / AppLocker / 企业 EDR，请将程序目录加入白名单。
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Snap2Excel-PP</strong> · Apache License 2.0 · 基于 Paddle Inference 3.2.2 &amp; OpenCV 5.0.0
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/x500x/Snap2Excel-PP" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/x500x/Snap2Excel-PP/releases" target="_blank" rel="noopener noreferrer">所有 Releases</a>
+        <a href="https://github.com/x500x/Snap2Excel-PP/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+        <a href="https://github.com/x500x/Snap2Excel-PP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache 2.0 许可</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="图片放大预览">
+    <img id="lightbox-img" src="" alt="" />
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
