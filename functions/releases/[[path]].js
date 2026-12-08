@@ -244,7 +244,7 @@ export async function onRequest(context) {
   }
 
   outHeaders.set("Access-Control-Allow-Origin", "*");
-  outHeaders.set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag");
+  outHeaders.set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-CF-Pages-Proxy");
   outHeaders.set("X-Content-Type-Options", "nosniff");
   outHeaders.set("X-Proxy-Repo", `${REPO_OWNER}/${REPO_NAME}`);
   outHeaders.set("X-CF-Pages-Proxy", "1");

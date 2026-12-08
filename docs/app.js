@@ -3,47 +3,32 @@
 
   const REPO_OWNER = "x500x";
   const REPO_NAME = "Snap2Excel-PP";
-  const GITHUB_RELEASES_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=8`;
   const GITHUB_DIRECT_LATEST = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/`;
+  const GITHUB_RELEASE_LATEST_PAGE = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
   const CF_PROXY_LATEST = "/releases/latest/download/";
-  const RELAY_ASSETS = ["Snap2Excel-PP-win64.zip", "update.json", "config.json", "models.json"];
-  const FALLBACK_RELEASE = {
-    tag_name: "v1.1.6",
-    name: "Snap2Excel-PP v1.1.6",
-    published_at: "2026-12-08T07:34:33Z",
-    html_url: `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/v1.1.6`,
-    assets: [
-      {
-        name: "Snap2Excel-PP-win64.zip",
-        size: 82444339,
-        browser_download_url: `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v1.1.6/Snap2Excel-PP-win64.zip`,
-        proxy_download_url: "/releases/download/v1.1.6/Snap2Excel-PP-win64.zip",
-      },
-      {
-        name: "update.json",
-        size: 146,
-        browser_download_url: `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v1.1.6/update.json`,
-        proxy_download_url: "/releases/download/v1.1.6/update.json",
-      },
-      {
-        name: "config.json",
-        size: 1828,
-        browser_download_url: `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v1.1.6/config.json`,
-        proxy_download_url: "/releases/download/v1.1.6/config.json",
-      },
-      {
-        name: "models.json",
-        size: 4702,
-        browser_download_url: `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v1.1.6/models.json`,
-        proxy_download_url: "/releases/download/v1.1.6/models.json",
-      },
-    ],
+
+  const ASSET_DESCRIPTIONS = {
+    "Snap2Excel-PP-win64.zip": "Windows x64 完整便携包（GUI + CLI + 推理运行时 DLL）",
+    "update.json": "软件本体自动更新清单（版本号、包名与 SHA-256）",
+    "config.json": "模型下拉选项与 OCR 通道配置清单",
+    "models.json": "本地模型下载地址、体积与 SHA-256 校验清单",
   };
+
+  const DEFAULT_ASSETS = [
+    { name: "Snap2Excel-PP-win64.zip", size: 82444339 },
+    { name: "update.json", size: 146 },
+    { name: "config.json", size: 1828 },
+    { name: "models.json", size: 4702 },
+  ];
 
   const state = {
     proxyAvailable: false,
     routeMode: "direct", // "proxy" | "direct"
-    releases: [FALLBACK_RELEASE],
+    tag: "v1.1.6",
+    zipName: "Snap2Excel-PP-win64.zip",
+    sha256: "",
+    publishedAt: "",
+    assets: DEFAULT_ASSETS.map((a) => ({ ...a })),
     previewMode: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
   };
 
@@ -54,9 +39,9 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  function formatDate(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
+  function formatDate(raw) {
+    if (!raw) return "";
+    const d = new Date(raw);
     if (Number.isNaN(d.getTime())) return "";
     return d.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
   }
@@ -69,25 +54,29 @@
       .replace(/"/g, "&quot;");
   }
 
-  function getAssetUrl(tag, asset) {
-    if (state.proxyAvailable && state.routeMode === "proxy") {
-      if (asset.proxy_download_url) return asset.proxy_download_url;
-      return `/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset.name)}`;
-    }
-    return (
-      asset.browser_download_url ||
-      `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset.name)}`
-    );
+  function normalizeTag(version) {
+    if (!version || typeof version !== "string") return "";
+    const trimmed = version.trim();
+    if (!trimmed) return "";
+    return trimmed.startsWith("v") ? trimmed : `v${trimmed}`;
   }
 
   function getLatestAssetUrl(assetName) {
+    const encoded = encodeURIComponent(assetName);
     if (state.proxyAvailable && state.routeMode === "proxy") {
-      return `${CF_PROXY_LATEST}${encodeURIComponent(assetName)}`;
+      return `${CF_PROXY_LATEST}${encoded}`;
     }
-    return `${GITHUB_DIRECT_LATEST}${encodeURIComponent(assetName)}`;
+    return `${GITHUB_DIRECT_LATEST}${encoded}`;
   }
 
-  // Image fallback (for GitHub Pages branch deploy without running build-pages.sh)
+  function getReleasePageUrl() {
+    if (state.tag && state.tag !== "latest") {
+      return `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/${encodeURIComponent(state.tag)}`;
+    }
+    return GITHUB_RELEASE_LATEST_PAGE;
+  }
+
+  // Image fallback for GitHub Pages branch deploy without build-pages.sh
   function attachImageFallback(img, fallbackUrl) {
     if (!img || !fallbackUrl) return;
     img.onerror = () => {
@@ -99,27 +88,20 @@
 
   // Theme & Screenshot Preview
   const themeToggle = document.getElementById("theme-toggle");
-  const iconSun = document.getElementById("icon-sun");
-  const iconMoon = document.getElementById("icon-moon");
   const previewImg = document.getElementById("hero-preview-img");
   const previewButtons = document.querySelectorAll("[data-preview]");
 
-  function updateThemeIcons(theme) {
-    if (!iconSun || !iconMoon) return;
-    iconSun.style.display = theme === "dark" ? "block" : "none";
-    iconMoon.style.display = theme === "dark" ? "none" : "block";
-  }
-
   function setPreviewMode(mode) {
-    state.previewMode = mode;
+    state.previewMode = mode === "dark" ? "dark" : "light";
     previewButtons.forEach((btn) => {
-      const active = btn.dataset.preview === mode;
+      const active = btn.dataset.preview === state.previewMode;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", String(active));
     });
     if (previewImg) {
-      const targetSrc = mode === "dark" ? previewImg.dataset.darkSrc : previewImg.dataset.lightSrc;
-      const fallbackSrc = mode === "dark" ? previewImg.dataset.darkFallback : previewImg.dataset.lightFallback;
+      const targetSrc = state.previewMode === "dark" ? previewImg.dataset.darkSrc : previewImg.dataset.lightSrc;
+      const fallbackSrc =
+        state.previewMode === "dark" ? previewImg.dataset.darkFallback : previewImg.dataset.lightFallback;
       previewImg.dataset.fallbackApplied = "";
       attachImageFallback(previewImg, fallbackSrc);
       previewImg.src = targetSrc;
@@ -127,7 +109,6 @@
   }
 
   const initialTheme = document.documentElement.getAttribute("data-theme") || "light";
-  updateThemeIcons(initialTheme);
   setPreviewMode(initialTheme);
 
   if (themeToggle) {
@@ -140,7 +121,6 @@
       } catch {
         // Ignore storage errors
       }
-      updateThemeIcons(next);
       setPreviewMode(next);
     });
   }
@@ -157,12 +137,23 @@
   // Lightbox
   const lightbox = document.getElementById("lightbox");
   const lightboxImg = document.getElementById("lightbox-img");
+  const lightboxCaption = document.getElementById("lightbox-caption");
+  const lightboxClose = document.getElementById("lightbox-close");
+  const heroZoomBtn = document.getElementById("hero-zoom-btn");
 
   function openLightbox(img) {
     if (!lightbox || !lightboxImg || !img) return;
     lightboxImg.src = img.currentSrc || img.src;
     lightboxImg.alt = img.alt || "";
+    if (lightboxCaption) lightboxCaption.textContent = img.alt || "";
     lightbox.classList.add("open");
+    lightbox.setAttribute("aria-hidden", "false");
+  }
+
+  function closeLightbox() {
+    if (!lightbox) return;
+    lightbox.classList.remove("open");
+    lightbox.setAttribute("aria-hidden", "true");
   }
 
   [previewImg, mergedDemoImg].forEach((img) => {
@@ -171,10 +162,20 @@
     }
   });
 
+  if (heroZoomBtn && previewImg) {
+    heroZoomBtn.addEventListener("click", () => openLightbox(previewImg));
+  }
+
+  if (lightboxClose) {
+    lightboxClose.addEventListener("click", closeLightbox);
+  }
+
   if (lightbox) {
-    lightbox.addEventListener("click", () => lightbox.classList.remove("open"));
+    lightbox.addEventListener("click", (e) => {
+      if (e.target === lightbox) closeLightbox();
+    });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") lightbox.classList.remove("open");
+      if (e.key === "Escape") closeLightbox();
     });
   }
 
@@ -194,33 +195,42 @@
     });
   });
 
-  // Copy buttons
+  // Clipboard helper
+  async function copyTextWithFeedback(btn, text, successLabel) {
+    if (!btn) return;
+    const prev = btn.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = successLabel;
+      setTimeout(() => {
+        btn.textContent = prev;
+      }, 1500);
+    } catch {
+      btn.textContent = "复制失败";
+      setTimeout(() => {
+        btn.textContent = prev;
+      }, 1500);
+    }
+  }
+
   document.querySelectorAll("[data-copy-target]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const targetEl = document.getElementById(btn.dataset.copyTarget);
       if (!targetEl) return;
-      try {
-        await navigator.clipboard.writeText(targetEl.textContent || "");
-        const prev = btn.textContent;
-        btn.textContent = "已复制";
-        setTimeout(() => {
-          btn.textContent = prev;
-        }, 1600);
-      } catch {
-        btn.textContent = "复制失败";
-      }
+      copyTextWithFeedback(btn, (targetEl.textContent || "").trim(), "已复制");
     });
   });
 
-  // Releases & Route Rendering
+  // Render downloads & manifest
   function renderDownloads() {
-    const latest = state.releases[0] || FALLBACK_RELEASE;
-    const tag = latest.tag_name || "v1.1.6";
+    const tag = state.tag || "v1.1.6";
     const zipAsset =
-      (latest.assets || []).find((a) => a.name.toLowerCase().endsWith(".zip")) ||
-      FALLBACK_RELEASE.assets[0];
+      state.assets.find((a) => a.name === state.zipName) ||
+      state.assets.find((a) => a.name.toLowerCase().endsWith(".zip")) ||
+      DEFAULT_ASSETS[0];
     const zipUrl = getLatestAssetUrl(zipAsset.name);
-    const sizeText = formatBytes(zipAsset.size);
+    const zipSize = formatBytes(zipAsset.size);
+    const usingProxy = state.proxyAvailable && state.routeMode === "proxy";
 
     document.querySelectorAll("[data-latest-tag]").forEach((el) => {
       el.textContent = tag;
@@ -232,110 +242,89 @@
     if (heroDownloadBtn) heroDownloadBtn.href = zipUrl;
     if (heroDownloadLabel) heroDownloadLabel.textContent = `下载 Windows x64 便携版 (${tag})`;
     if (heroAssetSize) {
-      heroAssetSize.textContent = sizeText ? `${zipAsset.name} (${sizeText})` : zipAsset.name;
+      heroAssetSize.textContent = zipSize ? `${zipAsset.name} (${zipSize})` : zipAsset.name;
     }
 
-    const mainDownloadBtn = document.getElementById("main-download-btn");
+    const heroRouteTag = document.getElementById("hero-route-tag");
+    const heroRouteText = document.getElementById("hero-route-text");
+    if (heroRouteTag) heroRouteTag.classList.toggle("is-proxy", usingProxy);
+    if (heroRouteText) {
+      heroRouteText.textContent = usingProxy ? "CF 中转就绪" : "GitHub 直连";
+    }
+
     const latestBadge = document.getElementById("latest-version-badge");
     const latestDate = document.getElementById("latest-publish-date");
+    const mainDownloadBtn = document.getElementById("main-download-btn");
+    const mainDownloadLabel = document.getElementById("main-download-label");
     const latestPageBtn = document.getElementById("latest-release-page-btn");
-    const latestChips = document.getElementById("latest-assets-chips");
+    const routeStatusText = document.getElementById("route-status-text");
+    const routeSwitcher = document.getElementById("route-switcher");
+    const manifestRouteHint = document.getElementById("manifest-route-hint");
+    const manifestList = document.getElementById("manifest-list");
+    const checksumBox = document.getElementById("checksum-box");
+    const checksumValue = document.getElementById("checksum-value");
 
-    if (mainDownloadBtn) {
-      mainDownloadBtn.href = zipUrl;
-      mainDownloadBtn.textContent = sizeText
-        ? `下载 ${zipAsset.name} (${sizeText})`
+    if (latestBadge) latestBadge.textContent = tag;
+    if (latestDate) {
+      const formatted = formatDate(state.publishedAt);
+      latestDate.textContent = formatted ? `更新于 ${formatted}` : "";
+    }
+    if (mainDownloadBtn) mainDownloadBtn.href = zipUrl;
+    if (mainDownloadLabel) {
+      mainDownloadLabel.textContent = zipSize
+        ? `下载 ${zipAsset.name} (${zipSize})`
         : `下载 ${zipAsset.name}`;
     }
-    if (latestBadge) latestBadge.textContent = `最新版本 ${tag}`;
-    if (latestDate) {
-      const dateStr = formatDate(latest.published_at);
-      latestDate.textContent = dateStr ? `发布于 ${dateStr}` : "";
-    }
-    if (latestPageBtn && latest.html_url) {
-      latestPageBtn.href = latest.html_url;
-    }
+    if (latestPageBtn) latestPageBtn.href = getReleasePageUrl();
 
-    if (latestChips) {
-      const otherAssets = (latest.assets || []).filter((a) => a.name !== zipAsset.name);
-      latestChips.innerHTML = otherAssets
-        .map((a) => {
-          const href = getLatestAssetUrl(a.name);
-          const sz = formatBytes(a.size);
-          return `<a class="asset-chip" href="${escapeHtml(href)}">${escapeHtml(a.name)}${sz ? ` · ${escapeHtml(sz)}` : ""}</a>`;
-        })
-        .join("");
-    }
-
-    // Route indicators
-    const heroRoutePill = document.getElementById("hero-route-pill");
-    const heroRouteText = document.getElementById("hero-route-text");
-    const routeBanner = document.getElementById("route-banner");
-    const routeBannerText = document.getElementById("route-banner-text");
-    const routeSwitcher = document.getElementById("route-switcher");
-
-    const usingProxy = state.proxyAvailable && state.routeMode === "proxy";
-    if (heroRouteText) {
-      heroRouteText.textContent = usingProxy
-        ? "Cloudflare Pages 专属下载中转已启用"
-        : "GitHub Releases 官方直连";
-    }
-    if (heroRoutePill) {
-      heroRoutePill.classList.toggle("pill-route", usingProxy);
-    }
-    if (routeBanner) {
-      routeBanner.classList.toggle("direct-mode", !usingProxy);
-    }
-    if (routeBannerText) {
+    if (routeStatusText) {
+      routeStatusText.classList.toggle("is-proxy", usingProxy);
       if (usingProxy) {
-        routeBannerText.innerHTML =
-          `<strong>⚡ Cloudflare Pages 内嵌中转已启用：</strong>下载流量经本站 <code>/releases/*</code> Functions 仅中转 <code>${REPO_OWNER}/${REPO_NAME}</code> 官方 Releases，支持 Range 断点续传。`;
+        routeStatusText.textContent = "Cloudflare Pages 专属中转 · 支持 Range";
       } else if (state.proxyAvailable) {
-        routeBannerText.innerHTML =
-          `<strong>当前线路：GitHub 官方直连</strong>（已手动切换，可随时切回 Cloudflare Pages 中转）。`;
+        routeStatusText.textContent = "GitHub 官方直连（已手动切换）";
       } else {
-        routeBannerText.innerHTML =
-          `<strong>当前线路：GitHub Releases 官方直连</strong>（静态托管环境，部署至 Cloudflare Pages 后将自动启用内嵌下载中转）。`;
+        routeStatusText.textContent = "GitHub Releases 官方直连";
       }
     }
+
     if (routeSwitcher) {
-      routeSwitcher.style.display = state.proxyAvailable ? "inline-flex" : "none";
-      routeSwitcher.querySelectorAll("button[data-route]").forEach((b) => {
-        b.classList.toggle("active", b.dataset.route === state.routeMode);
+      routeSwitcher.classList.toggle("is-hidden", !state.proxyAvailable);
+      routeSwitcher.querySelectorAll("button[data-route]").forEach((btn) => {
+        const active = btn.dataset.route === state.routeMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
       });
     }
 
-    // Historical releases list
-    const listEl = document.getElementById("releases-list");
-    if (listEl) {
-      const history = state.releases.slice(0, 6);
-      listEl.innerHTML = history
-        .map((rel, idx) => {
-          const rTag = rel.tag_name || "";
-          const rDate = formatDate(rel.published_at);
-          const assetsHtml = (rel.assets || [])
-            .map((a) => {
-              const href = getAssetUrl(rTag, a);
-              const sz = formatBytes(a.size);
-              return `<a class="asset-chip" href="${escapeHtml(href)}">${escapeHtml(a.name)}${sz ? ` · ${escapeHtml(sz)}` : ""}</a>`;
-            })
-            .join("");
+    if (manifestRouteHint) {
+      manifestRouteHint.textContent = usingProxy ? "经本站 /releases/* 中转" : "直连 github.com";
+    }
 
+    if (manifestList) {
+      manifestList.innerHTML = state.assets
+        .map((asset) => {
+          const href = getLatestAssetUrl(asset.name);
+          const sz = formatBytes(asset.size);
+          const desc = ASSET_DESCRIPTIONS[asset.name] || "Release 发布资产";
           return `
-            <article class="release-card">
-              <div class="release-head">
-                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                  <span class="release-tag">${escapeHtml(rTag)}</span>
-                  ${idx === 0 ? '<span class="brand-tag">Latest</span>' : ""}
-                  ${rDate ? `<span class="release-date">${escapeHtml(rDate)}</span>` : ""}
-                </div>
-                <a class="btn btn-secondary btn-sm" href="${escapeHtml(rel.html_url || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/${encodeURIComponent(rTag)}`)}" target="_blank" rel="noopener noreferrer">Release 页面</a>
+            <a class="manifest-row" href="${escapeHtml(href)}">
+              <div class="manifest-file">
+                <span class="manifest-name">${escapeHtml(asset.name)}</span>
+                <span class="manifest-desc">${escapeHtml(desc)}</span>
               </div>
-              <div class="release-assets">${assetsHtml}</div>
-            </article>
+              <span class="manifest-size">${escapeHtml(sz || "—")}</span>
+              <span class="manifest-dl">下载</span>
+            </a>
           `;
         })
         .join("");
+    }
+
+    if (checksumBox && checksumValue) {
+      const hasSha = typeof state.sha256 === "string" && state.sha256.trim().length > 0;
+      checksumBox.classList.toggle("is-hidden", !hasSha);
+      if (hasSha) checksumValue.textContent = state.sha256.trim();
     }
   }
 
@@ -343,7 +332,7 @@
   if (routeSwitcherEl) {
     routeSwitcherEl.querySelectorAll("button[data-route]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.routeMode = btn.dataset.route;
+        state.routeMode = btn.dataset.route === "proxy" ? "proxy" : "direct";
         renderDownloads();
       });
     });
@@ -351,79 +340,81 @@
 
   const copyLatestUrlBtn = document.getElementById("copy-latest-url-btn");
   if (copyLatestUrlBtn) {
-    copyLatestUrlBtn.addEventListener("click", async () => {
-      const latest = state.releases[0] || FALLBACK_RELEASE;
-      const zipAsset =
-        (latest.assets || []).find((a) => a.name.toLowerCase().endsWith(".zip")) ||
-        FALLBACK_RELEASE.assets[0];
-      const url = new URL(getLatestAssetUrl(zipAsset.name), window.location.href).toString();
-      try {
-        await navigator.clipboard.writeText(url);
-        const prev = copyLatestUrlBtn.textContent;
-        copyLatestUrlBtn.textContent = "已复制下载链接";
-        setTimeout(() => {
-          copyLatestUrlBtn.textContent = prev;
-        }, 1600);
-      } catch {
-        copyLatestUrlBtn.textContent = "复制失败";
-      }
+    copyLatestUrlBtn.addEventListener("click", () => {
+      const url = new URL(getLatestAssetUrl(state.zipName), window.location.href).toString();
+      copyTextWithFeedback(copyLatestUrlBtn, url, "已复制链接");
     });
   }
 
+  const copyShaBtn = document.getElementById("copy-sha256-btn");
+  if (copyShaBtn) {
+    copyShaBtn.addEventListener("click", () => {
+      if (!state.sha256) return;
+      copyTextWithFeedback(copyShaBtn, state.sha256, "已复制");
+    });
+  }
+
+  /**
+   * Release metadata resolution (ZERO GitHub REST API calls anywhere):
+   * 1. On Cloudflare Pages: read /releases/latest/download/update.json via the
+   *    same-origin /releases/* download relay (verified by X-CF-Pages-Proxy: 1),
+   *    extracting version, zip name, sha256, Last-Modified, and asset sizes via HEAD.
+   * 2. On static hosting (GitHub Pages / local preview): read build-time ./release-meta.json
+   *    generated from resources/app_version.h, keeping direct GitHub Releases download links.
+   */
   async function initReleases() {
-    // 1. Cloudflare Pages: the only server-side piece is the /releases/* download
-    //    relay. Version data comes from the relayed update.json itself, so no
-    //    GitHub REST API call is made (and no token or rate limit is involved).
+    // Step 1: Probe same-origin Cloudflare Pages download relay
     try {
       const manifestResp = await fetch(`${CF_PROXY_LATEST}update.json`, {
         headers: { Accept: "application/json" },
       });
       if (manifestResp.ok && manifestResp.headers.get("X-CF-Pages-Proxy") === "1") {
         const manifest = await manifestResp.json();
+        const zipName =
+          typeof manifest.zip === "string" && manifest.zip.trim()
+            ? manifest.zip.trim()
+            : "Snap2Excel-PP-win64.zip";
+        const assetNames = [zipName, "update.json", "config.json", "models.json"];
         const sizes = await Promise.all(
-          RELAY_ASSETS.map((name) =>
+          assetNames.map((name) =>
             fetch(`${CF_PROXY_LATEST}${encodeURIComponent(name)}`, { method: "HEAD" })
               .then((r) => Number(r.headers.get("content-length")) || 0)
               .catch(() => 0)
           )
         );
-        const version = typeof manifest.version === "string" ? manifest.version : "";
+
         state.proxyAvailable = true;
         state.routeMode = "proxy";
-        state.releases = [
-          {
-            tag_name: version ? `v${version}` : "latest",
-            html_url: `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`,
-            assets: RELAY_ASSETS.map((name, i) => ({
-              name,
-              size: sizes[i],
-              browser_download_url: `${GITHUB_DIRECT_LATEST}${encodeURIComponent(name)}`,
-              proxy_download_url: `${CF_PROXY_LATEST}${encodeURIComponent(name)}`,
-            })),
-          },
-        ];
+        state.tag = normalizeTag(manifest.version) || state.tag;
+        state.zipName = zipName;
+        state.sha256 = typeof manifest.sha256 === "string" ? manifest.sha256.trim() : "";
+        state.publishedAt = manifestResp.headers.get("last-modified") || "";
+        state.assets = assetNames.map((name, idx) => ({
+          name,
+          size: sizes[idx],
+        }));
         renderDownloads();
         return;
       }
     } catch {
-      // Static hosting (GitHub Pages / local preview) — fall through to GitHub API
+      // Not running behind Cloudflare Pages Functions — fall through to build-time metadata
     }
 
-    // 2. GitHub Pages: fetch release metadata directly from GitHub API.
-    // Safe here: each visitor spends their own IP's anonymous quota, and only
-    // this path can enumerate history.
+    // Step 2: Static hosting fallback (build-time release-meta.json, never api.github.com)
     try {
-      const resp = await fetch(GITHUB_RELEASES_API, {
-        headers: { Accept: "application/vnd.github+json" },
+      const metaResp = await fetch("release-meta.json", {
+        headers: { Accept: "application/json" },
       });
-      if (resp.ok) {
-        const list = await resp.json();
-        if (Array.isArray(list) && list.length > 0) {
-          state.releases = list.filter((r) => r && !r.draft);
+      if (metaResp.ok) {
+        const meta = await metaResp.json();
+        const tag = normalizeTag(meta.version);
+        if (tag) state.tag = tag;
+        if (typeof meta.built_at === "string" && meta.built_at) {
+          state.publishedAt = meta.built_at;
         }
       }
     } catch {
-      // Keep FALLBACK_RELEASE
+      // Keep embedded defaults
     }
 
     renderDownloads();
