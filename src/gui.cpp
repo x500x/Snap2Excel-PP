@@ -141,6 +141,7 @@ constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
 constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
 constexpr const wchar_t* kLegacyEnhanceValue = L"Enhance";
 constexpr const wchar_t* kAutoCopyTsvValue = L"AutoCopyTsv";
+constexpr const wchar_t* kAutoCopyTsvBackgroundValue = L"AutoCopyTsvBackground";
 constexpr const wchar_t* kAutoRecognizeValue = L"AutoRecognize";
 constexpr const wchar_t* kEnhanceCropMarginsValue = L"EnhanceCropMargins";
 constexpr const wchar_t* kEnhanceInvertDarkModeValue = L"EnhanceInvertDarkMode";
@@ -197,6 +198,7 @@ constexpr int kSetHitEnhanceRefine = 11;
 constexpr int kSetHitEnhanceColorRules = 12;
 constexpr int kSetHitAutoRecognize = 13;
 constexpr int kSetHitEnhanceWatermark = 14;
+constexpr int kSetHitAutoCopyTsvBackground = 15;
 constexpr int kSetHitTabBase = 50;          // 50..53: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
@@ -862,7 +864,8 @@ struct AppState {
   bool trayAdded = false;
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
-  bool autoCopyTsv = false;               // copy table as TSV automatically after recognition
+  bool autoCopyTsv = false;               // copy TSV after an in-window recognition
+  bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
   bool autoRecognize = false;             // start recognition automatically after loading an image
   tr::EnhanceOptions enhance;             // granular capture enhancements
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
@@ -915,6 +918,7 @@ struct AppState {
   D2D1_RECT_F settingsTabRects[kSettingsTabCount]{};
   // Tab 0: 识别与导出
   D2D1_RECT_F settingsAutoCopyRect{};
+  D2D1_RECT_F settingsAutoCopyBackgroundRect{};
   D2D1_RECT_F settingsAutoRecognizeRect{};
   D2D1_RECT_F settingsXlsxSmartRect{};
   D2D1_RECT_F settingsXlsxStyleRect{};
@@ -1940,8 +1944,9 @@ void initControls() {
   }
   addBtn(kCtrlEnhanceClear, L"清空", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlEnhanceClear, L"关闭所有图像增强选项，恢复基线识别");
-  addToggle(kCtrlToggleAutoCopy, L"自动复制 TSV",
-            L"识别完成后自动将表格复制到剪贴板，可直接粘贴到 Excel / WPS");
+  addToggle(kCtrlToggleAutoCopy, L"识别后自动复制 TSV",
+            L"仅影响窗口内发起的识别：完成后自动复制表格，可直接粘贴到 Excel / WPS。"
+            L"快捷键/托盘的后台识别由设置中的独立开关控制");
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
@@ -2365,9 +2370,10 @@ void layoutModals() {
 
     // Tab 0: 识别与导出
     g->settingsAutoCopyRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
-    g->settingsAutoRecognizeRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
-    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 254.0f, contentR, T + 310.0f);
-    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 318.0f, contentR, T + 374.0f);
+    g->settingsAutoCopyBackgroundRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
+    g->settingsAutoRecognizeRect = D2D1::RectF(contentL, T + 224.0f, contentR, T + 280.0f);
+    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 318.0f, contentR, T + 374.0f);
+    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 382.0f, contentR, T + 438.0f);
 
     // Tab 1: 图像增强 (six 56-high cards; tighter 6 px gap keeps them above the footer)
     g->settingsEnhanceCropRect = D2D1::RectF(contentL, T + 92.0f, contentR, T + 148.0f);
@@ -5197,14 +5203,19 @@ void paintSettings() {
 
     drawText(L"识别选项", g->fmtSection,
              D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
-    paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"识别后自动复制表格 (TSV)",
-                    L"识别完成自动写入剪贴板，后台快捷键识别时不弹出导出窗口", g->autoCopyTsv);
+    paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"窗口内识别后自动复制 (TSV)",
+                    L"在主窗口点开始识别、或导入图片后自动识别时，完成后把表格复制到剪贴板",
+                    g->autoCopyTsv);
+    paintToggleCard(g->settingsAutoCopyBackgroundRect, kSetHitAutoCopyTsvBackground,
+                    L"后台识别后自动复制 (TSV)",
+                    L"全局快捷键或托盘发起识别时，完成后自动复制并弹出托盘通知；关闭则弹出导出窗口",
+                    g->autoCopyTsvBackground);
     paintToggleCard(g->settingsAutoRecognizeRect, kSetHitAutoRecognize, L"导入图片后自动识别",
                     L"粘贴截图、拖入或打开图片后立即开始识别，无需再点开始识别",
                     g->autoRecognize);
 
     drawText(L"XLSX 导出", g->fmtSection,
-             D2D1::RectF(contentL, T + 230.0f, contentR, T + 250.0f), g->theme.textPrimary);
+             D2D1::RectF(contentL, T + 294.0f, contentR, T + 314.0f), g->theme.textPrimary);
     paintToggleCard(g->settingsXlsxSmartRect, kSetHitXlsxSmartTypes, L"智能识别数值类型",
                     L"数字、百分比和金额按数值写入，保留前导零编号与长数字为文本",
                     g->xlsxSmartTypes);
@@ -5537,6 +5548,7 @@ int hitSettingsElement(float x, float y) {
   }
   if (g->settingsTab == kSettingsTabRecognition) {
     if (ptInRect(g->settingsAutoCopyRect, x, y)) return kSetHitAutoCopyTsv;
+    if (ptInRect(g->settingsAutoCopyBackgroundRect, x, y)) return kSetHitAutoCopyTsvBackground;
     if (ptInRect(g->settingsAutoRecognizeRect, x, y)) return kSetHitAutoRecognize;
     if (ptInRect(g->settingsXlsxSmartRect, x, y)) return kSetHitXlsxSmartTypes;
     if (ptInRect(g->settingsXlsxStyleRect, x, y)) return kSetHitXlsxVisualStyle;
@@ -5773,6 +5785,7 @@ bool isGlobalHotkeyActive() {
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
   g->autoCopyTsv = false;
+  g->autoCopyTsvBackground = false;
   g->autoRecognize = false;
   g->enhance = tr::EnhanceOptions{};
   g->xlsxSmartTypes = false;
@@ -5813,6 +5826,10 @@ void loadHotkeySettings() {
   }
   DWORD v = 0;
   if (readDword(kAutoCopyTsvValue, v)) g->autoCopyTsv = (v != 0);
+  // Upgrade path: the single legacy switch also governed the background flow, so seed the
+  // new background switch from it once. Users can then turn the two off independently.
+  g->autoCopyTsvBackground = g->autoCopyTsv;
+  if (readDword(kAutoCopyTsvBackgroundValue, v)) g->autoCopyTsvBackground = (v != 0);
   if (readDword(kAutoRecognizeValue, v)) g->autoRecognize = (v != 0);
   bool hasGranularEnhance = false;
   if (readDword(kEnhanceCropMarginsValue, v)) {
@@ -5870,6 +5887,7 @@ void saveHotkeySettings() {
     writeDword(kShortcutMeta[i].regVkName, g->shortcuts[i].vk);
   }
   writeDword(kAutoCopyTsvValue, g->autoCopyTsv ? 1 : 0);
+  writeDword(kAutoCopyTsvBackgroundValue, g->autoCopyTsvBackground ? 1 : 0);
   writeDword(kAutoRecognizeValue, g->autoRecognize ? 1 : 0);
   writeDword(kEnhanceCropMarginsValue, g->enhance.cropMargins ? 1 : 0);
   writeDword(kEnhanceInvertDarkModeValue, g->enhance.invertDarkMode ? 1 : 0);
@@ -5905,6 +5923,12 @@ void toggleAutoCopyTsv() {
   g->autoCopyTsv = !g->autoCopyTsv;
   saveHotkeySettings();
   syncControlStates();
+  if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void toggleAutoCopyTsvBackground() {
+  g->autoCopyTsvBackground = !g->autoCopyTsvBackground;
+  saveHotkeySettings();
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -6022,6 +6046,7 @@ void resetCurrentSettingsTab() {
   }
   if (g->settingsTab == kSettingsTabRecognition) {
     g->autoCopyTsv = false;
+    g->autoCopyTsvBackground = false;
     g->autoRecognize = false;
     g->xlsxSmartTypes = false;
     g->xlsxVisualStyle = false;
@@ -6217,8 +6242,8 @@ void showTrayMenu() {
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
   AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"设置…");
   AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片");
-  AppendMenuW(menu, MF_STRING | (g->autoCopyTsv ? MF_CHECKED : MF_UNCHECKED),
-              kTrayMenuAutoCopyTsv, L"识别后自动复制表格 (TSV)");
+  AppendMenuW(menu, MF_STRING | (g->autoCopyTsvBackground ? MF_CHECKED : MF_UNCHECKED),
+              kTrayMenuAutoCopyTsv, L"后台识别后自动复制表格 (TSV)");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   // Update entry doubles as the reminder: once a version is staged the label says so.
   const std::wstring updateLabel =
@@ -6775,7 +6800,7 @@ void triggerClipboardToTable() {
     g->hotkeyTriggeredFromTray = false;
   } else {
     setInfoBar(InfoSeverity::Info,
-               g->autoCopyTsv ? L"正在识别剪贴板图片，完成后将自动复制表格 (TSV)…"
+               g->autoCopyTsvBackground ? L"正在识别剪贴板图片，完成后将自动复制表格 (TSV)…"
                               : L"正在识别剪贴板图片，完成后将弹出导出选项…");
   }
 }
@@ -7118,7 +7143,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           triggerClipboardToTable();
           return 0;
         case kTrayMenuAutoCopyTsv:
-          toggleAutoCopyTsv();
+          toggleAutoCopyTsvBackground();
           return 0;
         case kTrayMenuUpdate:
           startUpdateCheck(true);
@@ -7700,6 +7725,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             toggleEnhanceOption(g->enhance.removeWatermark);
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
+          } else if (b == kSetHitAutoCopyTsvBackground) {
+            toggleAutoCopyTsvBackground();
           } else if (b == kSetHitAutoRecognize) {
             toggleAutoRecognize();
           } else if (b == kSetHitXlsxSmartTypes) {
@@ -8182,10 +8209,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       applyModelCachePolicyAfterRun();
       syncControlStates();
       layoutUI();
+      // Front-end (in-window) runs and background hotkey/tray runs have independent
+      // auto-copy switches; a run is "background" exactly when it will pop the export chooser.
+      const bool backgroundRun = g->showExportDialogAfterRun;
+      const bool autoCopyEnabled =
+          backgroundRun ? g->autoCopyTsvBackground : g->autoCopyTsv;
       bool autoCopied = false;
       if (g->grid.empty()) {
         setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
-      } else if (g->autoCopyTsv && g->autoExportPath.empty()) {
+      } else if (autoCopyEnabled && g->autoExportPath.empty()) {
         autoCopied = copyTableAsTsv();
         if (autoCopied) {
           std::wstring doneMsg = L"识别完成，共 " + std::to_wstring(g->tables.size()) +
@@ -8217,7 +8249,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->hotkeyTriggeredFromTray = false;
         if (g->grid.empty()) {
           showTrayBalloon(L"表格识别工具", L"未识别出有效表格内容。");
-        } else if (g->autoCopyTsv) {
+        } else if (autoCopyEnabled) {
           if (autoCopied) {
             showTrayBalloon(L"表格已自动复制",
                             L"识别完成（" + std::to_wstring(g->grid.size()) + L" 行 × " +
