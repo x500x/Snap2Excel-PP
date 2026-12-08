@@ -17,7 +17,7 @@
 
 ## 2. Cloudflare Pages 部署（含 Releases 专属下载中转）
 
-`.github/workflows/cloudflare-pages.yml` 在 `main` 分支推送 `docs/`、`functions/`、`assets/`、`resources/app.ico`、`scripts/build-pages.sh` 或 `wrangler.toml` 时，自动执行 `sh scripts/build-pages.sh` 并调用 `wrangler pages deploy docs` 发布到项目 `snap2excel-pp`。
+`.github/workflows/cloudflare-pages.yml` **只在发布 Release（`release: published`）时自动运行**，或在 Actions 页面手动 `workflow_dispatch` 触发；普通推送到 `main` 不会再同步 Cloudflare Pages。运行时会执行 `sh scripts/build-pages.sh` 并调用 `wrangler pages deploy docs` 发布到项目 `snap2excel-pp`。
 
 仓库 Secrets 中需要配置：
 

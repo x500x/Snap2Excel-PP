@@ -1,16 +1,8 @@
 name: Deploy Cloudflare Pages
 
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - "docs/**"
-      - "assets/**"
-      - "resources/app.ico"
-      - "functions/**"
-      - "scripts/build-pages.sh"
-      - "wrangler.toml"
-      - ".github/workflows/cloudflare-pages.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
