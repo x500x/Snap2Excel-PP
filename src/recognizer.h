@@ -10,6 +10,35 @@
 
 namespace tr {
 
+// Granular opt-in capture enhancements. Every flag defaults to false so ordinary
+// screenshots match the Golden Test baseline bit-for-bit.
+struct EnhanceOptions {
+  bool cropMargins = false;     // crop wide solid borders (>= 8% width or height)
+  bool invertDarkMode = false;  // detect dark-mode tables and invert to light background
+  bool deskew = false;          // correct small rotation angles (0.6..15 deg) via Hough lines
+  bool refineLowConf = false;   // sharpen + bicubic re-recognition for low-confidence (< 0.85) boxes
+  bool colorRules = false;      // detect colored / low-contrast table grid lines
+
+  bool any() const {
+    return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules;
+  }
+  bool all() const {
+    return cropMargins && invertDarkMode && deskew && refineLowConf && colorRules;
+  }
+  int enabledCount() const {
+    return (cropMargins ? 1 : 0) + (invertDarkMode ? 1 : 0) + (deskew ? 1 : 0) +
+           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0);
+  }
+  static EnhanceOptions allEnabled() { return {true, true, true, true, true}; }
+
+  bool operator==(const EnhanceOptions& o) const {
+    return cropMargins == o.cropMargins && invertDarkMode == o.invertDarkMode &&
+           deskew == o.deskew && refineLowConf == o.refineLowConf &&
+           colorRules == o.colorRules;
+  }
+  bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
+};
+
 // Resolved model directories (each contains inference.json / .pdiparams / .yml).
 struct ModelDirs {
   std::string structure;   // SLANet family
@@ -33,10 +62,11 @@ struct ModelDirs {
   std::string tencentSecretKey;
   std::string tencentRegion;
 
-  // Opt-in capture enhancements: margin crop, dark-mode inversion, deskew, and the
-  // low-confidence re-recognition pass. Off by default because they can change the
-  // recognised text; the Golden Test's references were produced without them.
-  bool enhance = false;
+  // Granular opt-in capture enhancements (margin crop, dark-mode inversion, deskew,
+  // low-confidence re-recognition, colored grid-line detection). All off by default
+  // because they can change the recognised text; the Golden Test's references were
+  // produced without them.
+  EnhanceOptions enhance;
 
   // The GUI keeps one Recognizer alive between runs; a difference in any field means the
   // user changed a model or the backend and the cached models must be rebuilt.

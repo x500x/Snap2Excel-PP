@@ -590,10 +590,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     return tencent.run(bgrIn, progress, cancel);
   }
 
-  // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Off by
-  // default because cropping the margins rescales detection input, which can change
-  // recognised text; the Golden Test compares against references made without it.
-  const cv::Mat bgr = dirs.enhance ? preprocessTableImage(bgrIn) : bgrIn;
+  // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Each
+  // step is toggled independently and off by default because preprocessing rescales or
+  // transforms detection input, which can change recognised text; the Golden Test
+  // compares against references made without them.
+  const PreprocessOptions ppOpt{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
+                                dirs.enhance.deskew};
+  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
 
   TableResult result;
 
@@ -626,7 +629,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       if (!ocr)
         ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                             engineOpts.rec, hwProfile.recWorkers,
-                                            hwProfile.detHighResLimit, dirs.enhance);
+                                            hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -640,7 +643,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
           }
         }
       };
-      const bool colorRules = dirs.enhance;
+      const bool colorRules = dirs.enhance.colorRules;
       ocrBoxes = ocr->run(bgr, onRecProgress, cancel,
                           [colorRules](const cv::Mat& img,
                                        const std::vector<std::vector<cv::Point>>& polys) {
@@ -784,7 +787,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     bool improved = false;
     TableResult rebuilt;
     if (reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
-                                           matchedOcr, outerChars, &rebuilt, dirs.enhance)) {
+                                           matchedOcr, outerChars, &rebuilt,
+                                           dirs.enhance.colorRules)) {
       result = std::move(rebuilt);
       improved = true;
     } else if (result.tableCls == "wired_table" &&

@@ -14,6 +14,13 @@
 
 namespace tr {
 
+struct PreprocessOptions {
+  bool cropMargins = true;
+  bool invertDarkMode = true;
+  bool deskew = true;
+  bool any() const { return cropMargins || invertDarkMode || deskew; }
+};
+
 struct PreprocessInfo {
   bool cropped = false;
   bool invertedDarkMode = false;
@@ -246,13 +253,19 @@ inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
 
 }  // namespace preprocess_detail
 
-inline cv::Mat preprocessTableImage(const cv::Mat& bgr, PreprocessInfo* info = nullptr) {
+inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions& opt,
+                                    PreprocessInfo* info = nullptr) {
   if (info) *info = PreprocessInfo{};
-  if (bgr.empty() || bgr.type() != CV_8UC3) return bgr;
-  cv::Mat cur = preprocess_detail::autoCropSolidMargins(bgr, info);
-  cur = preprocess_detail::maybeInvertDarkMode(cur, info);
-  cur = preprocess_detail::maybeDeskew(cur, info);
+  if (bgr.empty() || bgr.type() != CV_8UC3 || !opt.any()) return bgr;
+  cv::Mat cur = bgr;
+  if (opt.cropMargins) cur = preprocess_detail::autoCropSolidMargins(cur, info);
+  if (opt.invertDarkMode) cur = preprocess_detail::maybeInvertDarkMode(cur, info);
+  if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, info);
   return cur;
+}
+
+inline cv::Mat preprocessTableImage(const cv::Mat& bgr, PreprocessInfo* info = nullptr) {
+  return preprocessTableImage(bgr, PreprocessOptions{}, info);
 }
 
 }  // namespace tr

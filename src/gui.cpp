@@ -139,8 +139,13 @@ constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
 
 // Legacy registry value from earlier versions; read once for migration and removed on save.
 constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
+constexpr const wchar_t* kLegacyEnhanceValue = L"Enhance";
 constexpr const wchar_t* kAutoCopyTsvValue = L"AutoCopyTsv";
-constexpr const wchar_t* kEnhanceValue = L"Enhance";
+constexpr const wchar_t* kEnhanceCropMarginsValue = L"EnhanceCropMargins";
+constexpr const wchar_t* kEnhanceInvertDarkModeValue = L"EnhanceInvertDarkMode";
+constexpr const wchar_t* kEnhanceDeskewValue = L"EnhanceDeskew";
+constexpr const wchar_t* kEnhanceRefineLowConfValue = L"EnhanceRefineLowConf";
+constexpr const wchar_t* kEnhanceColorRulesValue = L"EnhanceColorRules";
 constexpr const wchar_t* kXlsxSmartTypesValue = L"XlsxSmartTypes";
 constexpr const wchar_t* kXlsxVisualStyleValue = L"XlsxVisualStyle";
 constexpr const wchar_t* kCloseActionValue = L"CloseAction";
@@ -150,9 +155,10 @@ constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
 
 enum SettingsTab {
   kSettingsTabRecognition = 0,
-  kSettingsTabShortcuts = 1,
-  kSettingsTabGeneral = 2,
-  kSettingsTabCount = 3,
+  kSettingsTabEnhance = 1,
+  kSettingsTabShortcuts = 2,
+  kSettingsTabGeneral = 3,
+  kSettingsTabCount = 4,
 };
 
 enum CloseActionMode {
@@ -179,10 +185,14 @@ constexpr int kSetHitClose = 1;
 constexpr int kSetHitDone = 2;
 constexpr int kSetHitResetAll = 3;
 constexpr int kSetHitAutoCopyTsv = 4;
-constexpr int kSetHitEnhance = 5;
+constexpr int kSetHitEnhanceCrop = 5;
 constexpr int kSetHitXlsxSmartTypes = 6;
 constexpr int kSetHitXlsxVisualStyle = 7;
 constexpr int kSetHitAutoCheckUpdate = 8;
+constexpr int kSetHitEnhanceInvert = 9;
+constexpr int kSetHitEnhanceDeskew = 10;
+constexpr int kSetHitEnhanceRefine = 11;
+constexpr int kSetHitEnhanceColorRules = 12;
 constexpr int kSetHitTabBase = 50;          // 50..52: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
@@ -826,7 +836,7 @@ struct AppState {
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
   bool autoCopyTsv = false;               // copy table as TSV automatically after recognition
-  bool enhance = false;                   // capture enhancements (crop/invert/deskew/re-rec)
+  tr::EnhanceOptions enhance;             // granular capture enhancements
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
   bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
@@ -876,14 +886,19 @@ struct AppState {
   float settingsFooterTop = 0.0f;
   D2D1_RECT_F settingsTabRects[kSettingsTabCount]{};
   // Tab 0: 识别与导出
-  D2D1_RECT_F settingsEnhanceRect{};
   D2D1_RECT_F settingsAutoCopyRect{};
   D2D1_RECT_F settingsXlsxSmartRect{};
   D2D1_RECT_F settingsXlsxStyleRect{};
-  // Tab 1: 快捷键
+  // Tab 1: 图像增强
+  D2D1_RECT_F settingsEnhanceCropRect{};
+  D2D1_RECT_F settingsEnhanceInvertRect{};
+  D2D1_RECT_F settingsEnhanceDeskewRect{};
+  D2D1_RECT_F settingsEnhanceRefineRect{};
+  D2D1_RECT_F settingsEnhanceColorRulesRect{};
+  // Tab 2: 快捷键
   D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
   D2D1_RECT_F settingsClearRects[kShortcutCount]{};
-  // Tab 2: 常规
+  // Tab 3: 常规
   D2D1_RECT_F settingsCloseCardRect{};
   D2D1_RECT_F settingsCloseSegRects[3]{};
   D2D1_RECT_F settingsThemeCardRect{};
@@ -1880,7 +1895,7 @@ void initControls() {
   }
   addBtn(kCtrlTencentSave, L"保存腾讯云密钥", BtnVariant::Subtle, IconKind::Check);
   addToggle(kCtrlToggleEnhance, L"图像增强",
-            L"去留白、暗色反色、纠偏与低置信度重识别（暗色/倾斜/彩色线截图推荐）");
+            L"一键开关全部图像增强，或在「设置 → 图像增强」中按项细分");
   addToggle(kCtrlToggleAutoCopy, L"自动复制 TSV",
             L"识别完成后自动将表格复制到剪贴板，可直接粘贴到 Excel / WPS");
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
@@ -1937,12 +1952,36 @@ void syncControlStates() {
   const bool multiTables = g->tables.size() > 1;
   setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
   setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
+  auto formatEnhanceSummary = [](const tr::EnhanceOptions& e) {
+    std::wstring s;
+    auto add = [&](const wchar_t* name) {
+      if (!s.empty()) s += L"、";
+      s += name;
+    };
+    if (e.cropMargins) add(L"纯色留白裁剪");
+    if (e.invertDarkMode) add(L"深色模式反色");
+    if (e.deskew) add(L"轻微倾斜校正");
+    if (e.refineLowConf) add(L"低置信度二次识别");
+    if (e.colorRules) add(L"彩色表格线检测");
+    return s;
+  };
   setState(kCtrlToggleEnhance, !g->busy && !tencent, true);
   if (Ctrl* enh = findCtrl(kCtrlToggleEnhance)) {
-    enh->checked = g->enhance;
-    enh->tooltip =
-        tencent ? L"腾讯云模式由云端直接处理，不适用本地图像增强"
-                : L"去留白、暗色反色、纠偏与低置信度重识别（暗色/倾斜/彩色线截图推荐）";
+    const int cnt = g->enhance.enabledCount();
+    enh->checked = (cnt > 0);
+    enh->label = (cnt > 0 && !g->enhance.all())
+                     ? (L"图像增强 (" + std::to_wstring(cnt) + L"/5)")
+                     : L"图像增强";
+    if (tencent) {
+      enh->tooltip = L"腾讯云模式由云端直接处理，不适用本地图像增强";
+    } else if (cnt > 0) {
+      enh->tooltip = L"已开启：" + formatEnhanceSummary(g->enhance) +
+                     L"（点击全部关闭，或在「设置 → 图像增强」中单独调整）";
+    } else {
+      enh->tooltip =
+          L"当前未开启；点击一键全开，或在「设置 → 图像增强」中分别开关"
+          L"（纯色留白裁剪、深色模式反色、轻微倾斜校正、低置信度二次识别、彩色表格线检测）";
+    }
   }
   setState(kCtrlToggleAutoCopy, !g->busy, true);
   if (Ctrl* ac = findCtrl(kCtrlToggleAutoCopy)) {
@@ -2285,12 +2324,18 @@ void layoutModals() {
     const float contentR = R - 24.0f;
 
     // Tab 0: 识别与导出
-    g->settingsEnhanceRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
-    g->settingsAutoCopyRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
-    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 258.0f, contentR, T + 314.0f);
-    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 322.0f, contentR, T + 378.0f);
+    g->settingsAutoCopyRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
+    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 194.0f, contentR, T + 250.0f);
+    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 258.0f, contentR, T + 314.0f);
 
-    // Tab 1: 快捷键
+    // Tab 1: 图像增强
+    g->settingsEnhanceCropRect = D2D1::RectF(contentL, T + 92.0f, contentR, T + 148.0f);
+    g->settingsEnhanceInvertRect = D2D1::RectF(contentL, T + 156.0f, contentR, T + 212.0f);
+    g->settingsEnhanceDeskewRect = D2D1::RectF(contentL, T + 220.0f, contentR, T + 276.0f);
+    g->settingsEnhanceRefineRect = D2D1::RectF(contentL, T + 316.0f, contentR, T + 372.0f);
+    g->settingsEnhanceColorRulesRect = D2D1::RectF(contentL, T + 380.0f, contentR, T + 436.0f);
+
+    // Tab 2: 快捷键
     const float fieldL = contentL + 196.0f;
     const float fieldR = contentR;
     const float gTop = T + 94.0f;
@@ -2313,7 +2358,7 @@ void layoutModals() {
           D2D1::RectF(fieldR - 28.0f, cy - 12.0f, fieldR - 4.0f, cy + 12.0f);
     }
 
-    // Tab 2: 常规 (segmented cards + update toggle)
+    // Tab 3: 常规 (segmented cards + update toggle)
     auto layoutSegCard = [&](D2D1_RECT_F& card, D2D1_RECT_F segs[3], float top, float totalW) {
       card = D2D1::RectF(contentL, top, contentR, top + 62.0f);
       const float trackR = card.right - 14.0f;
@@ -4954,7 +4999,8 @@ void paintSettings() {
     IconKind icon;
   };
   constexpr NavItemMeta kNavItems[kSettingsTabCount] = {
-      {L"识别与导出", IconKind::Sliders},
+      {L"识别与导出", IconKind::Spreadsheet},
+      {L"图像增强", IconKind::Sliders},
       {L"快捷键", IconKind::Keyboard},
       {L"常规", IconKind::Settings},
   };
@@ -5065,25 +5111,49 @@ void paintSettings() {
   if (g->settingsTab == kSettingsTabRecognition) {
     drawText(L"识别与导出", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
-    drawText(L"配置识别预处理与 XLSX 导出格式；常用识别项也可在主界面左侧直接切换。",
+    drawText(L"配置识别后行为与 XLSX 导出格式；图像增强已拆分至「图像增强」分页按项开关。",
              g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
              g->theme.textTertiary);
 
     drawText(L"识别选项", g->fmtSection,
              D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
-    paintToggleCard(g->settingsEnhanceRect, kSetHitEnhance, L"图像增强",
-                    L"去纯色留白、暗色反色、自动纠偏与低置信度重识别（与主界面同步）",
-                    g->enhance);
     paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"识别后自动复制表格 (TSV)",
                     L"识别完成自动写入剪贴板，后台快捷键识别时不弹出导出窗口", g->autoCopyTsv);
 
     drawText(L"XLSX 导出", g->fmtSection,
-             D2D1::RectF(contentL, T + 234.0f, contentR, T + 254.0f), g->theme.textPrimary);
+             D2D1::RectF(contentL, T + 170.0f, contentR, T + 190.0f), g->theme.textPrimary);
     paintToggleCard(g->settingsXlsxSmartRect, kSetHitXlsxSmartTypes, L"智能识别数值类型",
                     L"数字、百分比和金额按数值写入，保留前导零编号与长数字为文本",
                     g->xlsxSmartTypes);
     paintToggleCard(g->settingsXlsxStyleRect, kSetHitXlsxVisualStyle, L"启用表格视觉样式",
                     L"导出时自动添加细边框、浅灰加粗表头行与对齐换行", g->xlsxVisualStyle);
+  } else if (g->settingsTab == kSettingsTabEnhance) {
+    drawText(L"图像增强", g->fmtDialogTitle,
+             D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
+    drawText(L"按需开启单项预处理与识别增强；全部默认关闭以保持与基线一致（腾讯云模式不适用）。",
+             g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
+             g->theme.textTertiary);
+
+    drawText(L"图像预处理", g->fmtSection,
+             D2D1::RectF(contentL, T + 70.0f, contentR, T + 88.0f), g->theme.textPrimary);
+    paintToggleCard(g->settingsEnhanceCropRect, kSetHitEnhanceCrop, L"纯色留白裁剪",
+                    L"自动裁掉四周占比 ≥ 8% 的纯色留白或壁纸，保留更高表格有效分辨率",
+                    g->enhance.cropMargins);
+    paintToggleCard(g->settingsEnhanceInvertRect, kSetHitEnhanceInvert, L"深色模式反色",
+                    L"检测深色背景与浅色文字并反色为浅色底，适配本地 OCR 与表格模型",
+                    g->enhance.invertDarkMode);
+    paintToggleCard(g->settingsEnhanceDeskewRect, kSetHitEnhanceDeskew, L"轻微倾斜校正",
+                    L"基于霍夫直线检测 0.6°~15° 拍摄或截图倾斜并自动旋转拉正",
+                    g->enhance.deskew);
+
+    drawText(L"识别与网格增强", g->fmtSection,
+             D2D1::RectF(contentL, T + 292.0f, contentR, T + 310.0f), g->theme.textPrimary);
+    paintToggleCard(g->settingsEnhanceRefineRect, kSetHitEnhanceRefine, L"低置信度二次识别",
+                    L"对置信度 < 0.85 的文本区域扩边、锐化并放大重识别（每图最多 24 处）",
+                    g->enhance.refineLowConf);
+    paintToggleCard(g->settingsEnhanceColorRulesRect, kSetHitEnhanceColorRules, L"彩色表格线检测",
+                    L"额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建",
+                    g->enhance.colorRules);
   } else if (g->settingsTab == kSettingsTabShortcuts) {
     drawText(L"快捷键", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -5380,10 +5450,15 @@ int hitSettingsElement(float x, float y) {
     if (ptInRect(g->settingsTabRects[i], x, y)) return kSetHitTabBase + i;
   }
   if (g->settingsTab == kSettingsTabRecognition) {
-    if (ptInRect(g->settingsEnhanceRect, x, y)) return kSetHitEnhance;
     if (ptInRect(g->settingsAutoCopyRect, x, y)) return kSetHitAutoCopyTsv;
     if (ptInRect(g->settingsXlsxSmartRect, x, y)) return kSetHitXlsxSmartTypes;
     if (ptInRect(g->settingsXlsxStyleRect, x, y)) return kSetHitXlsxVisualStyle;
+  } else if (g->settingsTab == kSettingsTabEnhance) {
+    if (ptInRect(g->settingsEnhanceCropRect, x, y)) return kSetHitEnhanceCrop;
+    if (ptInRect(g->settingsEnhanceInvertRect, x, y)) return kSetHitEnhanceInvert;
+    if (ptInRect(g->settingsEnhanceDeskewRect, x, y)) return kSetHitEnhanceDeskew;
+    if (ptInRect(g->settingsEnhanceRefineRect, x, y)) return kSetHitEnhanceRefine;
+    if (ptInRect(g->settingsEnhanceColorRulesRect, x, y)) return kSetHitEnhanceColorRules;
   } else if (g->settingsTab == kSettingsTabShortcuts) {
     for (int i = 0; i < kShortcutCount; ++i) {
       if (!g->shortcuts[i].empty() && g->capturingSlot != i &&
@@ -5610,7 +5685,7 @@ bool isGlobalHotkeyActive() {
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
   g->autoCopyTsv = false;
-  g->enhance = false;
+  g->enhance = tr::EnhanceOptions{};
   g->xlsxSmartTypes = false;
   g->xlsxVisualStyle = false;
   g->closeAction = kCloseAsk;
@@ -5649,7 +5724,31 @@ void loadHotkeySettings() {
   }
   DWORD v = 0;
   if (readDword(kAutoCopyTsvValue, v)) g->autoCopyTsv = (v != 0);
-  if (readDword(kEnhanceValue, v)) g->enhance = (v != 0);
+  bool hasGranularEnhance = false;
+  if (readDword(kEnhanceCropMarginsValue, v)) {
+    g->enhance.cropMargins = (v != 0);
+    hasGranularEnhance = true;
+  }
+  if (readDword(kEnhanceInvertDarkModeValue, v)) {
+    g->enhance.invertDarkMode = (v != 0);
+    hasGranularEnhance = true;
+  }
+  if (readDword(kEnhanceDeskewValue, v)) {
+    g->enhance.deskew = (v != 0);
+    hasGranularEnhance = true;
+  }
+  if (readDword(kEnhanceRefineLowConfValue, v)) {
+    g->enhance.refineLowConf = (v != 0);
+    hasGranularEnhance = true;
+  }
+  if (readDword(kEnhanceColorRulesValue, v)) {
+    g->enhance.colorRules = (v != 0);
+    hasGranularEnhance = true;
+  }
+  // Migrate legacy single Enhance toggle into all granular options once.
+  if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
+    g->enhance = tr::EnhanceOptions::allEnabled();
+  }
   if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
   if (readDword(kXlsxVisualStyleValue, v)) g->xlsxVisualStyle = (v != 0);
   if (readDword(kCloseActionValue, v) && v <= kCloseExitDirect) g->closeAction = (int)v;
@@ -5677,15 +5776,20 @@ void saveHotkeySettings() {
     writeDword(kShortcutMeta[i].regVkName, g->shortcuts[i].vk);
   }
   writeDword(kAutoCopyTsvValue, g->autoCopyTsv ? 1 : 0);
-  writeDword(kEnhanceValue, g->enhance ? 1 : 0);
+  writeDword(kEnhanceCropMarginsValue, g->enhance.cropMargins ? 1 : 0);
+  writeDword(kEnhanceInvertDarkModeValue, g->enhance.invertDarkMode ? 1 : 0);
+  writeDword(kEnhanceDeskewValue, g->enhance.deskew ? 1 : 0);
+  writeDword(kEnhanceRefineLowConfValue, g->enhance.refineLowConf ? 1 : 0);
+  writeDword(kEnhanceColorRulesValue, g->enhance.colorRules ? 1 : 0);
   writeDword(kXlsxSmartTypesValue, g->xlsxSmartTypes ? 1 : 0);
   writeDword(kXlsxVisualStyleValue, g->xlsxVisualStyle ? 1 : 0);
   writeDword(kCloseActionValue, (DWORD)g->closeAction);
   writeDword(kThemeModeValue, (DWORD)g->themeMode);
   writeDword(kModelCachePolicyValue, (DWORD)g->modelCachePolicy);
   writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
-  // Remove legacy toggle value so empty/non-empty is the sole source of truth.
+  // Remove legacy toggle values so the granular settings are the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
+  RegDeleteValueW(key, kLegacyEnhanceValue);
   RegCloseKey(key);
 }
 
@@ -5709,7 +5813,14 @@ void toggleAutoCopyTsv() {
 }
 
 void toggleEnhance() {
-  g->enhance = !g->enhance;
+  g->enhance = g->enhance.any() ? tr::EnhanceOptions{} : tr::EnhanceOptions::allEnabled();
+  saveHotkeySettings();
+  syncControlStates();
+  if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void toggleEnhanceOption(bool& flag) {
+  flag = !flag;
   saveHotkeySettings();
   syncControlStates();
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -5807,10 +5918,13 @@ void resetCurrentSettingsTab() {
     return;
   }
   if (g->settingsTab == kSettingsTabRecognition) {
-    g->enhance = false;
     g->autoCopyTsv = false;
     g->xlsxSmartTypes = false;
     g->xlsxVisualStyle = false;
+    saveHotkeySettings();
+    syncControlStates();
+  } else if (g->settingsTab == kSettingsTabEnhance) {
+    g->enhance = tr::EnhanceOptions{};
     saveHotkeySettings();
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabGeneral) {
@@ -7464,8 +7578,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
           } else if (b == kSetHitResetAll) {
             resetCurrentSettingsTab();
-          } else if (b == kSetHitEnhance) {
-            toggleEnhance();
+          } else if (b == kSetHitEnhanceCrop) {
+            toggleEnhanceOption(g->enhance.cropMargins);
+          } else if (b == kSetHitEnhanceInvert) {
+            toggleEnhanceOption(g->enhance.invertDarkMode);
+          } else if (b == kSetHitEnhanceDeskew) {
+            toggleEnhanceOption(g->enhance.deskew);
+          } else if (b == kSetHitEnhanceRefine) {
+            toggleEnhanceOption(g->enhance.refineLowConf);
+          } else if (b == kSetHitEnhanceColorRules) {
+            toggleEnhanceOption(g->enhance.colorRules);
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
           } else if (b == kSetHitXlsxSmartTypes) {
