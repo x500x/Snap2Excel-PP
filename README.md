@@ -221,7 +221,7 @@ build\Snap2Excel-PP-cli.exe a.png b.png --models models
   - `--enhance-color-rules`：**彩色表格线检测**——额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建；
   - `--enhance-watermark`：**水印去除**——识别前擦除覆盖在表格上的大面积半透明水印（如页脚「第 1 页」），避免水印被当成单元格文字；
   - `--enhance`：等价于同时开启以上全部 6 项增强。
-- PDF 识别选项（内置 Windows 10/11 `Windows.Data.Pdf` 渲染，零额外依赖；默认开启跨页表格合并，适合银行流水明细）：
+- PDF 识别选项（电子版 PDF 直接读取内置文本层精确重建表格；扫描件回退 Windows 10/11 `Windows.Data.Pdf` 渲染 + OCR；默认开启跨页表格合并，适合银行流水明细）：
   - `--pdf-pages <spec>`：指定 1-based 页码范围（如 `1-5,8`、`2-`，默认全部页面）；
   - `--pdf-password <pwd>`：加密 PDF 打开密码（也可通过环境变量 `SNAP2EXCEL_PDF_PASSWORD` 传入）；
   - `--pdf-dpi <72..400>`：页面渲染分辨率（默认 `200` DPI，兼顾密集流水字形清晰度与内存）；
@@ -359,6 +359,7 @@ build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 | --- | --- |
 | Paddle Inference 3.2.2 (Windows CPU, VS2019 x64) | [paddle_inference.zip](https://paddle-inference-lib.bj.bcebos.com/3.2.2/cxx_c/Windows/CPU/x86-64_avx-mkl-vs2019/paddle_inference.zip) |
 | OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
+| PDFium (Windows x64 prebuilt, BSD) | 运行 `python tools\fetch_pdfium.py` 下载解包至 `third_party/pdfium`；用于电子版 PDF 文本层表格提取（`src/pdf_text.cpp`） |
 | Clipper 6.4.2 | 来自 `pyclipper 1.3.0.post6` sdist 的 `clipper.cpp` / `clipper.hpp` |
 | nlohmann/json 3.11.3 | 单头文件 |
 | miniz 3.0.2 | 读取 Release 更新包（deflate zip），MIT |

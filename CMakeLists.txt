@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #   third_party/clipper.{hpp,cpp} - Clipper 6.4.2 (pyclipper's copy, for DB unclip parity)
 set(PADDLE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/paddle")
 set(OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opencv5_install")
+set(PDFIUM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium")
 
 # resources/app.rc embeds resources/app.manifest (UTF-8 active code page). Point the
 # resource compiler at the resources dir so it can find the manifest, and link the exes
@@ -29,24 +30,27 @@ add_library(table_rec_core STATIC
   src/cloud_ocr.cpp
   src/tencent_ocr.cpp
   src/pdf_render.cpp
+  src/pdf_text.cpp
   third_party/clipper.cpp)
 
 target_include_directories(table_rec_core PUBLIC
   src
   third_party
   ${PADDLE_ROOT}/include
-  ${OPENCV_ROOT}/include)
+  ${OPENCV_ROOT}/include
+  ${PDFIUM_ROOT}/include)
 
 target_link_directories(table_rec_core PUBLIC
   ${PADDLE_ROOT}/lib
-  ${OPENCV_ROOT}/x64/vc17/staticlib)
+  ${OPENCV_ROOT}/x64/vc17/staticlib
+  ${PDFIUM_ROOT}/lib)
 
 # MSVC: statically link the CRT to match the static OpenCV build.
 target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
 # /W4 /WX makes the highest warning level fatal for our code. It is applied per source
 # so vendored translation units can stay at /W0 without cl's "overriding /W4 with /W0"
 # command-line warning. /utf-8 is also per source: clipper.cpp is Latin-1, not UTF-8.
-set_source_files_properties(src/main.cpp src/recognizer.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp
+set_source_files_properties(src/main.cpp src/recognizer.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp
   PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
 set_source_files_properties(third_party/clipper.cpp PROPERTIES COMPILE_OPTIONS "/W0")
 
@@ -57,7 +61,7 @@ target_link_libraries(table_rec_core PUBLIC
   opencv_imgcodecs500 opencv_imgproc500 opencv_geometry500
   opencv_flann500 opencv_features500 opencv_core500
   winhttp windowscodecs ole32 bcrypt runtimeobject shcore
-  libjpeg-turbo libpng zlib libclapack)
+  libjpeg-turbo libpng zlib libclapack pdfium.dll)
 
 # Command-line tool. resources/app.rc gives the console exe the same icon as the GUI
 # (Windows uses the exe's embedded icon for its console window, taskbar and Explorer).
@@ -137,6 +141,8 @@ add_custom_target(copy_runtime_dlls ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib"
     "${CMAKE_BINARY_DIR}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${PDFIUM_ROOT}/bin/pdfium.dll" "${CMAKE_BINARY_DIR}/pdfium.dll"
   ${_copy_vcomp_cmd}
   DEPENDS table_rec table_rec_gui
   COMMENT "Copying Paddle runtime DLLs")

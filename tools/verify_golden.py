@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".pdf"}
 
 # Per-image extra CLI flags, keyed by image stem. Images absent from this map run with
 # the default pipeline. Only use a flag here when the reference itself was produced with
@@ -22,6 +22,18 @@ IMAGE_ARGS = {
     # Translucent page stamp ("第1页") crosses the data rows; removing it is the only way
     # to keep those cells clean.
     "四个一体化_考评表": ["--enhance-watermark"],
+    # Encrypted (RC4) online-banking PDF; PDFium decrypts with this password.
+    "bank_statement_complex_online_6m_encrypted": ["--pdf-password", "123456"],
+}
+
+# Samples that are intentionally NOT part of the strict cell-by-cell gate, with the reason.
+# bank_statement_complex_terminal_scan_2p.pdf is a pure scanned/printed image PDF (no text
+# layer). A red business seal is stamped opaquely over several transaction cells, so the
+# underlying strokes are physically lost: no DPI / enhancement / OCR post-processing can
+# recover the reference characters (verified 200 & 400 DPI). It is kept in verify/ as a
+# manual sample but cannot be used as an exact golden.
+SKIP_STRICT = {
+    "bank_statement_complex_terminal_scan_2p": "扫描件无文本层且红章压字，OCR 无法逐格对齐（已知限制）",
 }
 
 
@@ -32,7 +44,11 @@ def main():
     args = parser.parse_args()
 
     verify_dir = ROOT / "verify"
-    images = sorted(p for p in verify_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+    candidates = sorted(p for p in verify_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+    for p in candidates:
+        if p.stem in SKIP_STRICT:
+            print(f"skip (not strict): verify/{p.name} — {SKIP_STRICT[p.stem]}", flush=True)
+    images = [p for p in candidates if p.stem not in SKIP_STRICT]
     if not images:
         print(f"no images found in {verify_dir}", flush=True)
         return 1

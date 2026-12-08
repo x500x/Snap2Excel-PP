@@ -14,6 +14,7 @@
 #include "image_decode.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
+#include "pdf_text.h"
 #include "pipeline.h"
 #include "preprocess.h"
 #include "profile.h"
@@ -610,6 +611,33 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     if (!doc.isOpen()) {
       throw std::runtime_error("无法读取 PDF：" +
                                narrowUtf8(pdfWhy.empty() ? L"未知原因" : pdfWhy));
+    }
+
+    // Electronic bank statements carry a real text layer. Reconstruct the table
+    // straight from it (exact text / spacing / wrapping) instead of rasterising
+    // and OCR-ing, which cannot reproduce full-width punctuation or cell line
+    // breaks. Scanned PDFs have no text layer and fall through to OCR below.
+    {
+      std::vector<PdfTextTable> textTables;
+      std::wstring textWhy;
+      if (extractPdfTextTables(imagePath, impl_->dirs.pdf.password, impl_->dirs.pdf.pageRange,
+                               &textTables, &textWhy) &&
+          !textTables.empty()) {
+        std::vector<TableResult> out;
+        out.reserve(textTables.size());
+        for (auto& tt : textTables) {
+          TableResult r;
+          r.grid = std::move(tt.grid);
+          r.colPx = std::move(tt.colPx);
+          r.sheetName = textTables.size() == 1 ? "Sheet1" : ("Sheet" + std::to_string(out.size() + 1));
+          r.pageStart = tt.pageStart;
+          r.pageEnd = tt.pageEnd;
+          out.push_back(std::move(r));
+        }
+        checkCancel(cancel);
+        report(100, L"完成");
+        return out;
+      }
     }
 
     std::vector<int> pages;

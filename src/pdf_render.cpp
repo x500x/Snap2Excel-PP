@@ -414,7 +414,9 @@ bool PdfDoc::renderPageToPngBytes(int pageIndex, int dpi, int maxLongEdgePx, std
   opts->put_DestinationHeight(dstH);
   opts->put_BackgroundColor(white);
   opts->put_IsIgnoringHighContrast(TRUE);
-  opts->put_BitmapEncoderId(GUID_ContainerFormatPng);
+  // Note: do NOT call put_BitmapEncoderId() here. Windows.Data.Pdf already encodes the
+  // rendered stream as PNG by default; overriding it with GUID_ContainerFormatPng makes
+  // RenderWithOptionsToStreamAsync fail with E_FAIL (0x80004005) on current Windows 11.
 
   // Activate InMemoryRandomAccessStream for the rendered PNG bytes.
   const HStringRef memClass(
@@ -433,7 +435,8 @@ bool PdfDoc::renderPageToPngBytes(int pageIndex, int dpi, int maxLongEdgePx, std
   ComPtr<IAsyncAction> renderOp;
   HRESULT hr = page->RenderWithOptionsToStreamAsync(memStream.p, opts.p, &renderOp);
   if (FAILED(hr) || !renderOp) {
-    return fail(L"PDF 第 " + std::to_wstring(pageIndex + 1) + L" 页渲染启动失败");
+    return fail(L"PDF 第 " + std::to_wstring(pageIndex + 1) + L" 页渲染启动失败（HRESULT " +
+                std::to_wstring((unsigned long)hr) + L"）");
   }
 
   ABI::Windows::Foundation::AsyncStatus asyncSt = ABI::Windows::Foundation::AsyncStatus::Started;
@@ -441,7 +444,8 @@ bool PdfDoc::renderPageToPngBytes(int pageIndex, int dpi, int maxLongEdgePx, std
   hr = waitWinRtAsync<IAsyncActionHandler, IAsyncAction>(renderOp.p, cancel, &asyncSt, &cancelled);
   if (cancelled) return fail(L"已取消");
   if (FAILED(hr)) {
-    return fail(L"PDF 第 " + std::to_wstring(pageIndex + 1) + L" 页渲染失败");
+    return fail(L"PDF 第 " + std::to_wstring(pageIndex + 1) + L" 页渲染失败（HRESULT " +
+                std::to_wstring((unsigned long)hr) + L"）");
   }
 
   if (!readRandomAccessStreamBytes(memStream.p, outPng)) {

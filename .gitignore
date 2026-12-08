@@ -13,6 +13,7 @@ models/
 third_party/paddle/
 third_party/third_party/
 third_party/opencv5_install/
+third_party/pdfium/
 third_party/tars/
 *.exe
 *.obj
