@@ -51,6 +51,8 @@
 #include <vector>
 
 #include "model_fetch.h"
+#include "pdf_merge.h"
+#include "pdf_render.h"
 #include "recognizer.h"
 #include "runtime_check.h"
 #include "xlsx.h"
@@ -444,7 +446,7 @@ bool isSupportedImagePath(const std::wstring& path) {
   std::wstring ext = path.substr(dot);
   for (wchar_t& ch : ext) ch = (wchar_t)towlower(ch);
   return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" ||
-         ext == L".webp" || ext == L".tif" || ext == L".tiff";
+         ext == L".webp" || ext == L".tif" || ext == L".tiff" || ext == L".pdf";
 }
 
 // ---------------------------------------------------------------------------
@@ -850,6 +852,9 @@ struct AppState {
   ID2D1Bitmap* previewBmp = nullptr;
   std::wstring imagePath;
   std::wstring tempClipboardFile;
+  int pdfPageCount = 0;                   // >0 when current file is a PDF
+  std::wstring pdfPassword;               // cached password for current encrypted PDF
+  tr::PdfOptions pdfOpts;                 // PDF rasterization / page-range / merge options
   UINT imgPixelW = 0, imgPixelH = 0;
   float previewZoom = 1.0f;
   bool previewFitMode = true;
@@ -1190,7 +1195,7 @@ class FluentDropTarget final : public IDropTarget {
         setInfoBar(InfoSeverity::Warning, L"正在识别中，请先取消或等待当前任务完成。");
       } else {
         setInfoBar(InfoSeverity::Warning,
-                   L"不支持的文件格式，请拖入 PNG / JPG / BMP / WebP / TIFF 图片。");
+                   L"不支持的文件格式，请拖入 PNG / JPG / BMP / WebP / TIFF 图片或 PDF 文档。");
       }
       InvalidateRect(g->hwnd, nullptr, FALSE);
     }
@@ -3140,15 +3145,215 @@ void ensureWic() {
   }
 }
 
+// Lightweight Win32 modal dialog for encrypted PDF bank statements.
+bool promptPdfPasswordDialog(HWND owner, const std::wstring& fileName, bool wrongPassword,
+                             std::wstring* outPassword) {
+  if (!outPassword) return false;
+  struct DlgState {
+    HWND edit = nullptr;
+    bool accepted = false;
+    bool done = false;
+    std::wstring password;
+  } st;
+
+  static const wchar_t* kPwdClass = L"Snap2ExcelPdfPwdDlg";
+  static bool registered = false;
+  auto dlgProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+    DlgState* s = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+      case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return 0;
+      }
+      case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        if (s && (id == IDOK || id == IDCANCEL)) {
+          if (id == IDOK && s->edit) {
+            const int len = GetWindowTextLengthW(s->edit);
+            std::wstring buf((size_t)std::max(0, len) + 1, L'\0');
+            GetWindowTextW(s->edit, buf.data(), len + 1);
+            buf.resize((size_t)std::max(0, len));
+            s->password = std::move(buf);
+            s->accepted = true;
+          }
+          s->done = true;
+          DestroyWindow(hwnd);
+          return 0;
+        }
+        break;
+      }
+      case WM_CLOSE:
+        if (s) s->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+  };
+
+  HINSTANCE hInst = GetModuleHandleW(nullptr);
+  if (!registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = dlgProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kPwdClass;
+    RegisterClassExW(&wc);
+    registered = true;
+  }
+
+  const UINT dpi = owner ? GetDpiForWindow(owner) : 96u;
+  auto sc = [dpi](int px) { return MulDiv(px, (int)dpi, 96); };
+  const int w = sc(380), h = sc(175);
+  RECT rcOwner{};
+  if (owner) GetWindowRect(owner, &rcOwner);
+  const int x = owner ? (rcOwner.left + ((rcOwner.right - rcOwner.left) - w) / 2) : CW_USEDEFAULT;
+  const int y = owner ? (rcOwner.top + ((rcOwner.bottom - rcOwner.top) - h) / 2) : CW_USEDEFAULT;
+
+  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, kPwdClass,
+                             L"输入 PDF 打开密码",
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, owner,
+                             nullptr, hInst, &st);
+  if (!dlg) return false;
+
+  HFONT font = CreateFontW(-sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+  const std::wstring prompt =
+      wrongPassword
+          ? (L"密码错误，请重新输入「" + fileName + L"」的打开密码：")
+          : (L"「" + fileName + L"」已加密，请输入 PDF 打开密码：");
+  HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(), WS_CHILD | WS_VISIBLE, sc(18), sc(16),
+                             sc(332), sc(36), dlg, nullptr, hInst, nullptr);
+  st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                            sc(18), sc(58), sc(332), sc(28), dlg, nullptr, hInst, nullptr);
+  HWND btnOk = CreateWindowExW(0, L"BUTTON", L"确定",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, sc(184),
+                               sc(100), sc(78), sc(28), dlg, reinterpret_cast<HMENU>(IDOK), hInst,
+                               nullptr);
+  HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, sc(272),
+                                   sc(100), sc(78), sc(28), dlg, reinterpret_cast<HMENU>(IDCANCEL),
+                                   hInst, nullptr);
+  if (font) {
+    SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+  }
+
+  if (owner) EnableWindow(owner, FALSE);
+  SetFocus(st.edit);
+
+  MSG msg{};
+  while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+      SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+      continue;
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+      SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+      continue;
+    }
+    if (!IsDialogMessageW(dlg, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+
+  if (owner) {
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+  }
+  if (font) DeleteObject(font);
+  if (!st.accepted) return false;
+  *outPassword = std::move(st.password);
+  return true;
+}
+
+bool loadPreviewBitmapFromMemory(const std::string& bytes, std::wstring* err) {
+  IWICStream* stream = nullptr;
+  IWICBitmapDecoder* decoder = nullptr;
+  IWICBitmapFrameDecode* frame = nullptr;
+  IWICFormatConverter* converter = nullptr;
+  bool ok = false;
+  if (SUCCEEDED(g->wic->CreateStream(&stream)) &&
+      SUCCEEDED(stream->InitializeFromMemory(
+          const_cast<BYTE*>(reinterpret_cast<const BYTE*>(bytes.data())), (DWORD)bytes.size())) &&
+      SUCCEEDED(g->wic->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand,
+                                                &decoder)) &&
+      SUCCEEDED(decoder->GetFrame(0, &frame))) {
+    frame->GetSize(&g->imgPixelW, &g->imgPixelH);
+    if (SUCCEEDED(g->wic->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                                        WICBitmapPaletteTypeCustom))) {
+      ok = SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &g->previewBmp));
+    }
+  }
+  if (!ok && err) *err = L"PDF 预览解码失败";
+  release(converter);
+  release(frame);
+  release(decoder);
+  release(stream);
+  return ok;
+}
+
 bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   release(g->previewBmp);
   g->imgPixelW = g->imgPixelH = 0;
+  g->pdfPageCount = 0;
   createDeviceResources();
   ensureWic();
   if (!g->wic || !g->dc) {
     if (err) *err = L"图形设备初始化失败";
     return false;
   }
+
+  if (tr::isPdfPathW(path)) {
+    std::wstring pwd = (path == g->imagePath) ? g->pdfPassword : L"";
+    if (pwd.empty() && !g->pdfOpts.password.empty()) pwd = utf8ToWide(g->pdfOpts.password);
+    tr::PdfDoc doc;
+    bool wrongPwd = false;
+    while (true) {
+      tr::PdfOpenStatus st = tr::PdfOpenStatus::Error;
+      std::wstring pdfWhy;
+      doc = tr::PdfDoc::open(wideToUtf8(path), wideToUtf8(pwd), &st, &pdfWhy);
+      if (st == tr::PdfOpenStatus::Ok && doc.isOpen()) break;
+      if (st == tr::PdfOpenStatus::PasswordRequired) {
+        if (!g->autoExportPath.empty()) {
+          if (err) *err = L"PDF 已加密，请通过 --pdf-password 指定密码";
+          return false;
+        }
+        std::wstring entered;
+        if (!promptPdfPasswordDialog(g->hwnd, fileNameFromPath(path), wrongPwd, &entered)) {
+          if (err) *err = L"已取消输入 PDF 密码";
+          return false;
+        }
+        pwd = std::move(entered);
+        wrongPwd = true;
+        continue;
+      }
+      if (err) *err = pdfWhy.empty() ? L"无法打开 PDF 文档" : pdfWhy;
+      return false;
+    }
+
+    std::string pngBytes;
+    std::wstring renderWhy;
+    if (!doc.renderPageToPngBytes(0, 150, 2400, &pngBytes, &renderWhy)) {
+      if (err) *err = renderWhy.empty() ? L"PDF 首页渲染失败" : renderWhy;
+      return false;
+    }
+    if (!loadPreviewBitmapFromMemory(pngBytes, err)) return false;
+    g->pdfPageCount = doc.pageCount();
+    g->pdfPassword = std::move(pwd);
+    return true;
+  }
+
+  g->pdfPassword.clear();
 
   IWICBitmapDecoder* decoder = nullptr;
   HRESULT hr = g->wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
@@ -3219,6 +3424,11 @@ void loadImageFromPath(const std::wstring& path) {
   g->animProgressPct = 0.0f;
   g->progressStage.clear();
   clearInfoBar();
+  if (g->pdfPageCount > 0) {
+    setInfoBar(InfoSeverity::Info,
+               L"已加载 PDF（共 " + std::to_wstring(g->pdfPageCount) +
+                   L" 页，当前预览第 1 页），识别时将自动逐页提取并合并跨页表格。");
+  }
   layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
@@ -3232,6 +3442,8 @@ void clearImage() {
   }
   g->imagePath.clear();
   g->imgPixelW = g->imgPixelH = 0;
+  g->pdfPageCount = 0;
+  g->pdfPassword.clear();
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
@@ -3397,11 +3609,14 @@ void openImageDialog() {
     return;
   }
   COMDLG_FILTERSPEC filters[] = {
+      {L"图片和 PDF 文件 (*.png;*.jpg;*.bmp;*.webp;*.tif;*.pdf)",
+       L"*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff;*.pdf"},
+      {L"PDF 文档 (*.pdf)", L"*.pdf"},
       {L"图片文件 (*.png;*.jpg;*.bmp;*.webp;*.tif)",
        L"*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff"},
       {L"所有文件 (*.*)", L"*.*"},
   };
-  dlg->SetTitle(L"选择要识别的表格图片");
+  dlg->SetTitle(L"选择要识别的表格图片或 PDF");
   dlg->SetFileTypes(ARRAYSIZE(filters), filters);
   if (SUCCEEDED(dlg->Show(g->hwnd))) {
     IShellItem* item = nullptr;
@@ -3434,14 +3649,16 @@ bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false
   for (size_t i = 0; i < g->tables.size(); ++i) {
     layouts.push_back(tr::SheetLayout::fromPixels(g->tables[i].colPx, g->tables[i].rowPx));
     const std::string name =
-        g->tables.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(i + 1);
+        !g->tables[i].sheetName.empty()
+            ? g->tables[i].sheetName
+            : (g->tables.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(i + 1));
     sheets.push_back(
         {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i]});
   }
   const tr::XlsxOptions opt =
       useDefaultOptions ? tr::XlsxOptions{} : tr::XlsxOptions{g->xlsxSmartTypes, g->xlsxVisualStyle};
   if (sheets.size() == 1)
-    tr::writeXlsx(wideToUtf8(path), g->tables[0].grid, "Sheet1", &g->tables[0].spans,
+    tr::writeXlsx(wideToUtf8(path), g->tables[0].grid, sheets[0].name, &g->tables[0].spans,
                   &layouts[0], opt);
   else
     tr::writeXlsxMultiSheet(wideToUtf8(path), sheets, opt);
@@ -3521,6 +3738,8 @@ void startRecognition() {
   std::string structId, detId, recId;
   tr::ModelDirs dirs;
   dirs.enhance = g->enhance;
+  dirs.pdf = g->pdfOpts;
+  if (!g->pdfPassword.empty()) dirs.pdf.password = wideToUtf8(g->pdfPassword);
   if (!tencent) {
     structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
     detId = wideToUtf8(selDir(kCtrlComboDet, g_config.det));
@@ -3683,9 +3902,15 @@ void startRecognition() {
         if (!g->cachedRec || !g->cachedDirs.sameModels(dirs)) {
           g->cachedRec = std::make_unique<tr::Recognizer>(dirs, provision, true);
           g->cachedDirs = dirs;
-        } else if (g->cachedDirs.enhance != dirs.enhance) {
-          g->cachedRec->setEnhance(dirs.enhance);
-          g->cachedDirs.enhance = dirs.enhance;
+        } else {
+          if (g->cachedDirs.enhance != dirs.enhance) {
+            g->cachedRec->setEnhance(dirs.enhance);
+            g->cachedDirs.enhance = dirs.enhance;
+          }
+          if (g->cachedDirs.pdf != dirs.pdf) {
+            g->cachedRec->setPdfOptions(dirs.pdf);
+            g->cachedDirs.pdf = dirs.pdf;
+          }
         }
         g->cachedRec->setProvision(provision);
         rec = g->cachedRec.get();
@@ -9385,10 +9610,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
                L"内置配置读取失败，模型选项可能不可用。请重新安装，或检查程序目录下的 config.json。");
   }
 
-  // Optional CLI automation: preload image, optionally run and export, then exit.
+  // Optional CLI automation: preload image/PDF, optionally run and export, then exit.
   if (!imageArg.empty()) {
-    loadImageFromPath(imageArg);
     g->autoExportPath = argValue(lpCmdLine, L"--export");
+    const std::wstring pdfPwdArg = argValue(lpCmdLine, L"--pdf-password");
+    if (!pdfPwdArg.empty()) g->pdfOpts.password = wideToUtf8(pdfPwdArg);
+    const std::wstring pdfPagesArg = argValue(lpCmdLine, L"--pdf-pages");
+    if (!pdfPagesArg.empty()) g->pdfOpts.pageRange = wideToUtf8(pdfPagesArg);
+    const std::wstring pdfDpiArg = argValue(lpCmdLine, L"--pdf-dpi");
+    if (!pdfDpiArg.empty()) {
+      const int d = _wtoi(pdfDpiArg.c_str());
+      if (d >= 72 && d <= 400) g->pdfOpts.dpi = d;
+    }
+    if (argValue(lpCmdLine, L"--pdf-no-merge") == L"1") g->pdfOpts.mergePages = false;
+    loadImageFromPath(imageArg);
     std::wstring cloudArg = argValue(lpCmdLine, L"--cloud");
     if (!cloudArg.empty()) {
       initControls();

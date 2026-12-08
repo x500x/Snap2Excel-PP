@@ -45,6 +45,7 @@ struct Args {
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
+  tr::PdfOptions pdf;           // PDF render/page/password/merge options
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -66,6 +67,11 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
     else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
+    else if (s == "--pdf-pages" && i + 1 < argc) a.pdf.pageRange = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--pdf-password" && i + 1 < argc) a.pdf.password = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--pdf-dpi" && i + 1 < argc) a.pdf.dpi = std::atoi(argv[++i]);
+    else if (s == "--pdf-no-merge") a.pdf.mergePages = false;
+    else if (s == "--pdf-keep-noise") a.pdf.stripPageNoise = false;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -148,11 +154,13 @@ int main(int argc, char** argv) {
   }
   if (args.images.empty() || (args.models.empty() && args.tencent.empty())) {
     std::fprintf(stderr,
-                 "usage: Snap2Excel-PP-cli <image>... --models <dir> "
+                 "usage: Snap2Excel-PP-cli <image-or-pdf>... --models <dir> "
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
                  "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] [--styled] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
-                 "--enhance-refine --enhance-color-rules --enhance-watermark]\n");
+                 "--enhance-refine --enhance-color-rules --enhance-watermark] "
+                 "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
+                 "[--pdf-no-merge] [--pdf-keep-noise]\n");
     return 2;
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {
@@ -173,6 +181,14 @@ int main(int argc, char** argv) {
 
   tr::ModelDirs dirs;
   dirs.enhance = args.enhance;
+  dirs.pdf = args.pdf;
+  if (dirs.pdf.dpi < 72 || dirs.pdf.dpi > 400) {
+    std::fprintf(stderr, "--pdf-dpi 必须在 72..400 之间\n");
+    return 2;
+  }
+  if (dirs.pdf.password.empty()) {
+    if (const char* envPwd = std::getenv("SNAP2EXCEL_PDF_PASSWORD")) dirs.pdf.password = envPwd;
+  }
   if (!args.gridSensitivity.empty()) {
     std::string mode = args.gridSensitivity;
     for (char& c : mode) c = (char)std::tolower((unsigned char)c);
@@ -270,12 +286,15 @@ int main(int argc, char** argv) {
       for (size_t ti = 0; ti < results.size(); ++ti) {
         layouts.push_back(tr::SheetLayout::fromPixels(results[ti].colPx, results[ti].rowPx));
         const std::string name =
-            results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1);
+            !results[ti].sheetName.empty()
+                ? results[ti].sheetName
+                : (results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1));
         sheets.push_back(tr::SheetSpec{name, &results[ti].grid, &results[ti].spans, &layouts[ti]});
       }
       const tr::XlsxOptions xlsxOpt{args.styled, args.styled};
       if (sheets.size() == 1)
-        tr::writeXlsx(outPath, results[0].grid, "Sheet1", &results[0].spans, &layouts[0], xlsxOpt);
+        tr::writeXlsx(outPath, results[0].grid, sheets[0].name, &results[0].spans, &layouts[0],
+                      xlsxOpt);
       else
         tr::writeXlsxMultiSheet(outPath, sheets, xlsxOpt);
 

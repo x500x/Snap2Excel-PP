@@ -54,6 +54,24 @@ struct EnhanceOptions {
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };
 
+// Options for PDF document recognition (e.g. multi-page bank statements exported from
+// online banking apps or printed/scanned at offline self-service terminals).
+struct PdfOptions {
+  int dpi = 200;               // rasterization DPI (72..400); 200 DPI fits dense A4 statements
+  int maxLongEdgePx = 3200;    // clamp rendered page long edge to bound peak RAM
+  std::string pageRange;       // 1-based range e.g. "1-5,8"; empty = all pages
+  std::string password;        // optional password for encrypted PDF statements
+  bool mergePages = true;      // stitch compatible consecutive page tables & dedupe headers
+  bool stripPageNoise = true;  // strip page-number / print-timestamp footer rows on merge
+
+  bool operator==(const PdfOptions& o) const {
+    return dpi == o.dpi && maxLongEdgePx == o.maxLongEdgePx && pageRange == o.pageRange &&
+           password == o.password && mergePages == o.mergePages &&
+           stripPageNoise == o.stripPageNoise;
+  }
+  bool operator!=(const PdfOptions& o) const { return !(*this == o); }
+};
+
 // Resolved model directories (each contains inference.json / .pdiparams / .yml).
 struct ModelDirs {
   std::string structure;   // SLANet family
@@ -87,6 +105,9 @@ struct ModelDirs {
   // high-res column-rule text splitting. Defaults to Auto (progressive escalation).
   GridSensitivity gridSensitivity = GridSensitivity::Auto;
 
+  // PDF rasterization, password, page selection, and cross-page merging options.
+  PdfOptions pdf;
+
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
@@ -100,7 +121,8 @@ struct ModelDirs {
   }
 
   bool operator==(const ModelDirs& o) const {
-    return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity;
+    return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity &&
+           pdf == o.pdf;
   }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
@@ -115,6 +137,9 @@ struct TableResult {
   std::vector<double> rowPx;
   std::string html;                            // pred_html before empty-row stripping
   std::string tableCls;                        // "wired_table" / "wireless_table"
+  std::string sheetName;                       // optional worksheet name (e.g. PDF page range)
+  int pageStart = 0;                           // 1-based first PDF page (0 for images)
+  int pageEnd = 0;                             // 1-based last PDF page (0 for images)
 };
 
 // Progress is reported as 0..100 plus a short human-readable stage name.
@@ -155,6 +180,9 @@ class Recognizer {
   // Updates runtime image-enhancement flags in place so toggling enhancements never
   // discards already-loaded neural network predictors.
   void setEnhance(const EnhanceOptions& enhance);
+
+  // Updates PDF options (password, page range, DPI, cross-page merge) without reloading models.
+  void setPdfOptions(const PdfOptions& pdf);
 
   // The directory set this recognizer was constructed with.
   const ModelDirs& dirs() const;

@@ -12,6 +12,8 @@
 
 #include "cloud_ocr.h"
 #include "image_decode.h"
+#include "pdf_merge.h"
+#include "pdf_render.h"
 #include "pipeline.h"
 #include "preprocess.h"
 #include "profile.h"
@@ -132,6 +134,10 @@ void Recognizer::setProvision(ProvisionFn provision) {
 void Recognizer::setEnhance(const EnhanceOptions& enhance) {
   impl_->dirs.enhance = enhance;
   if (impl_->ocr) impl_->ocr->setRefine(enhance.refineLowConf);
+}
+
+void Recognizer::setPdfOptions(const PdfOptions& pdf) {
+  impl_->dirs.pdf = pdf;
 }
 
 namespace {
@@ -588,6 +594,139 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
   if (!impl_->dirs.useTencentOcr) {
     const std::wstring runtimeError = checkLocalRuntime();
     if (!runtimeError.empty()) throw std::runtime_error(narrowUtf8(runtimeError));
+  }
+
+  if (isPdfPath(imagePath)) {
+    report(1, L"正在打开 PDF 文档…");
+    PdfOpenStatus openStatus = PdfOpenStatus::Error;
+    std::wstring pdfWhy;
+    PdfDoc doc = PdfDoc::open(imagePath, impl_->dirs.pdf.password, &openStatus, &pdfWhy, cancel);
+    checkCancel(cancel);
+    if (openStatus == PdfOpenStatus::PasswordRequired) {
+      throw std::runtime_error(impl_->dirs.pdf.password.empty()
+                                   ? "PDF 已加密，请提供打开密码（命令行使用 --pdf-password）"
+                                   : "PDF 密码错误，请检查后重试");
+    }
+    if (!doc.isOpen()) {
+      throw std::runtime_error("无法读取 PDF：" +
+                               narrowUtf8(pdfWhy.empty() ? L"未知原因" : pdfWhy));
+    }
+
+    std::vector<int> pages;
+    std::string rangeErr;
+    if (!parsePdfPageRange(impl_->dirs.pdf.pageRange, doc.pageCount(), &pages, &rangeErr)) {
+      throw std::runtime_error("PDF 页码范围无效：" + rangeErr);
+    }
+
+    // Keep Paddle models resident across pages of a multi-page PDF so a 15-page bank
+    // statement pays model-load overhead once instead of per page, then release them
+    // afterwards when the recognizer was constructed in single-shot (low-memory) mode.
+    const bool prevReuse = impl_->reuseModels;
+    struct ReuseScope {
+      Recognizer::Impl* impl;
+      bool prev;
+      ~ReuseScope() {
+        impl->reuseModels = prev;
+        if (!prev) {
+          impl->ocr.reset();
+          impl->cls.reset();
+          impl->structure.reset();
+          impl->cell.reset();
+          impl->cellDir_.clear();
+        }
+      }
+    } reuseGuard{impl_.get(), prevReuse};
+    if (pages.size() > 1) impl_->reuseModels = true;
+
+    std::vector<PdfPageTable> collected;
+    const size_t totalPages = pages.size();
+    for (size_t pi = 0; pi < totalPages; ++pi) {
+      checkCancel(cancel);
+      const int pageIdx = pages[pi];
+      const int pageNum = pageIdx + 1;
+      const int pctLo = 2 + (int)((96 * pi) / totalPages);
+      const int pctHi = 2 + (int)((96 * (pi + 1)) / totalPages);
+      const std::wstring prefix =
+          totalPages > 1
+              ? (L"第 " + std::to_wstring(pi + 1) + L"/" + std::to_wstring(totalPages) + L" 页 · ")
+              : L"";
+
+      if (progress) progress(pctLo, prefix + L"正在渲染 PDF 页面…");
+      cv::Mat pageBgr;
+      std::wstring renderWhy;
+      {
+        StageTimer rt("render_pdf_page");
+        if (!doc.renderPageBgr(pageIdx, impl_->dirs.pdf.dpi, impl_->dirs.pdf.maxLongEdgePx,
+                               &pageBgr, &renderWhy, cancel)) {
+          checkCancel(cancel);
+          throw std::runtime_error("渲染 PDF 第 " + std::to_string(pageNum) + " 页失败：" +
+                                   narrowUtf8(renderWhy.empty() ? L"未知原因" : renderWhy));
+        }
+      }
+      checkCancel(cancel);
+
+      ProgressFn pageProgress;
+      if (progress) {
+        pageProgress = [&, pctLo, pctHi, prefix](int subPct, const std::wstring& stage) {
+          const int mapped =
+              pctLo + (std::clamp(subPct, 0, 100) * std::max(1, pctHi - pctLo)) / 100;
+          progress(std::clamp(mapped, pctLo, pctHi), prefix + stage);
+        };
+      }
+
+      std::vector<TableResult> pageResults = impl_->runImage(pageBgr, pageProgress, cancel);
+      for (auto& trRes : pageResults) {
+        if (trRes.grid.empty()) continue;
+        PdfPageTable pt;
+        pt.grid = std::move(trRes.grid);
+        pt.spans = std::move(trRes.spans);
+        pt.colPx = std::move(trRes.colPx);
+        pt.rowPx = std::move(trRes.rowPx);
+        pt.html = std::move(trRes.html);
+        pt.tableCls = std::move(trRes.tableCls);
+        pt.pageStart = pageNum;
+        pt.pageEnd = pageNum;
+        collected.push_back(std::move(pt));
+      }
+    }
+
+    if (collected.empty()) throw std::runtime_error("未在 PDF 中识别出表格内容");
+
+    std::vector<PdfPageTable> finalPages;
+    if (impl_->dirs.pdf.mergePages && collected.size() > 1) {
+      report(99, L"正在合并跨页表格…");
+      finalPages = mergePdfPageTables(std::move(collected), impl_->dirs.pdf.stripPageNoise);
+    } else {
+      finalPages = std::move(collected);
+      if (finalPages.size() == 1) {
+        finalPages[0].sheetName = "Sheet1";
+      } else {
+        for (size_t i = 0; i < finalPages.size(); ++i) {
+          finalPages[i].sheetName =
+              finalPages[i].pageStart > 0
+                  ? ("第" + std::to_string(finalPages[i].pageStart) + "页")
+                  : ("Sheet" + std::to_string(i + 1));
+        }
+      }
+    }
+
+    std::vector<TableResult> out;
+    out.reserve(finalPages.size());
+    for (auto& pt : finalPages) {
+      TableResult r;
+      r.grid = std::move(pt.grid);
+      r.spans = std::move(pt.spans);
+      r.colPx = std::move(pt.colPx);
+      r.rowPx = std::move(pt.rowPx);
+      r.html = std::move(pt.html);
+      r.tableCls = std::move(pt.tableCls);
+      r.sheetName = std::move(pt.sheetName);
+      r.pageStart = pt.pageStart;
+      r.pageEnd = pt.pageEnd;
+      out.push_back(std::move(r));
+    }
+    report(100, L"识别完成");
+    return out;
   }
 
   report(2, L"正在读取图片…");
