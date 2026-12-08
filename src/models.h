@@ -314,7 +314,8 @@ inline int recPaddedWidth(const cv::Mat& bgr, const RecConfig& cfg) {
 }
 
 // OCRReisizeNormImg::resize_norm_img
-inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg) {
+inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
+                               int interp = cv::INTER_LINEAR) {
   int imgC = cfg.imgC, imgH = cfg.imgH;
   int imgW = recPaddedWidth(bgr, cfg);
   int h = bgr.rows, w = bgr.cols;
@@ -323,7 +324,7 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg) {
   cv::Mat resized;
   const double ratio = w / (double)h;
   const int resizedW = (int)std::ceil(imgH * ratio) > imgW ? imgW : (int)std::ceil(imgH * ratio);
-  cv::resize(bgr, resized, cv::Size(resizedW, imgH));
+  cv::resize(bgr, resized, cv::Size(resizedW, imgH), 0.0, 0.0, interp);
 
   // (x / 255 - 0.5) / 0.5, in float32 exactly as the Python reference does it. Writing
   // one channel at a time into the tensor avoids a full float32 HWC copy of the crop.
@@ -381,7 +382,11 @@ class DetModel {
 };
 
 // CropByPolys::get_minarea_rect_crop + get_rotate_crop_image
-inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts) {
+// When `medianBoxHeight` is given, narrow single-glyph boxes (e.g. a lone "1" or "I")
+// whose height is comparable to one normal text line are protected from false 90-deg
+// vertical-text rotation.
+inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts,
+                          double medianBoxHeight = 0.0) {
   cv::RotatedRect rrect = cv::minAreaRect(pts);
   cv::Mat bpMat;
   cv::boxPoints(rrect, bpMat);
@@ -398,16 +403,45 @@ inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts)
   if (points[3].y > points[2].y) { ib = 2; ic = 3; } else { ib = 3; ic = 2; }
   std::vector<cv::Point2f> box = {points[ia], points[ib], points[ic], points[id]};
 
-  int cropW = (int)std::max(cv::norm(box[0] - box[1]), cv::norm(box[2] - box[3]));
-  int cropH = (int)std::max(cv::norm(box[0] - box[3]), cv::norm(box[1] - box[2]));
+  int cropW = std::max(1, (int)std::max(cv::norm(box[0] - box[1]), cv::norm(box[2] - box[3])));
+  int cropH = std::max(1, (int)std::max(cv::norm(box[0] - box[3]), cv::norm(box[1] - box[2])));
   std::vector<cv::Point2f> std4 = {{0, 0}, {(float)cropW, 0}, {(float)cropW, (float)cropH},
                                    {0, (float)cropH}};
   cv::Mat M = cv::getPerspectiveTransform(box, std4);
   cv::Mat dst;
   cv::warpPerspective(img, dst, M, cv::Size(cropW, cropH), cv::INTER_CUBIC, cv::BORDER_REPLICATE);
-  if (dst.rows * 1.0 / dst.cols >= 1.5) {
+  const bool likelySingleGlyph =
+      medianBoxHeight > 0.0 && (double)dst.rows <= medianBoxHeight * 1.6;
+  if (!likelySingleGlyph && dst.rows * 1.0 / dst.cols >= 1.5) {
     cv::Mat rot;
     cv::rotate(dst, rot, cv::ROTATE_90_COUNTERCLOCKWISE);  // np.rot90
+    dst = rot;
+  }
+  return dst;
+}
+
+// Axis-aligned padded crop for selective low-confidence re-recognition.
+inline cv::Mat cropByQuadPadded(const cv::Mat& img, const std::vector<cv::Point>& pts,
+                                int padPx, double medianBoxHeight = 0.0) {
+  if (pts.empty() || img.empty()) return {};
+  int x1 = pts[0].x, x2 = pts[0].x, y1 = pts[0].y, y2 = pts[0].y;
+  for (const auto& p : pts) {
+    x1 = std::min(x1, p.x);
+    x2 = std::max(x2, p.x);
+    y1 = std::min(y1, p.y);
+    y2 = std::max(y2, p.y);
+  }
+  x1 = std::max(0, x1 - padPx);
+  y1 = std::max(0, y1 - padPx);
+  x2 = std::min(img.cols, x2 + padPx);
+  y2 = std::min(img.rows, y2 + padPx);
+  if (x2 <= x1 || y2 <= y1) return {};
+  cv::Mat dst = img(cv::Rect(x1, y1, x2 - x1, y2 - y1)).clone();
+  const bool likelySingleGlyph =
+      medianBoxHeight > 0.0 && (double)dst.rows <= medianBoxHeight * 1.6;
+  if (!likelySingleGlyph && dst.rows * 1.0 / dst.cols >= 1.5) {
+    cv::Mat rot;
+    cv::rotate(dst, rot, cv::ROTATE_90_COUNTERCLOCKWISE);
     dst = rot;
   }
   return dst;
@@ -475,6 +509,18 @@ class RecModel {
 
   Result recognize(const cv::Mat& crop) {
     Tensor in = recPreprocessOne(crop, cfg_);
+    Tensor out = eng_.runSingle(in);
+    return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
+  }
+
+  // Higher-fidelity recognition pass for low-confidence crops: mild unsharp mask plus
+  // bicubic resampling to 48 px height, preserving FP32 weights and exact CTC decoding.
+  Result recognizeEnhanced(const cv::Mat& crop) {
+    if (crop.empty()) return {};
+    cv::Mat blurred, sharp;
+    cv::GaussianBlur(crop, blurred, cv::Size(0, 0), 1.0);
+    cv::addWeighted(crop, 1.35, blurred, -0.35, 0.0, sharp);
+    Tensor in = recPreprocessOne(sharp, cfg_, cv::INTER_CUBIC);
     Tensor out = eng_.runSingle(in);
     return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
   }

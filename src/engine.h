@@ -1,6 +1,7 @@
 #pragma once
 // Thin RAII wrapper around Paddle Inference (PIR / inference.json + inference.pdiparams).
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,9 +21,29 @@
 
 namespace tr {
 
-// Physical core count. Hyperthreads do not help Paddle's OMP pool on the CPUs this
-// targets (a 4-core/8-thread laptop), and oversubscribing it only adds contention.
-inline int detectPhysicalCores() {
+// Snapshot of the host CPU and memory used to adapt concurrency, thread budgets,
+// and high-resolution limits to the user's machine without changing model precision.
+struct HardwareProfile {
+  int physicalCores = 2;
+  int perfCores = 2;       // P-cores on hybrid CPUs (EfficiencyClass == max); == physicalCores otherwise
+  uint64_t totalRamMB = 0;
+  uint64_t availRamMB = 0;
+
+  bool lowMemory = false;             // < 3 GB available RAM: avoid concurrent peaks & swap
+  bool highMemory = false;            // >= 8 GB available RAM: allow higher rec concurrency
+  bool allowParallelBranches = false; // OCR + table branch concurrently
+  int tableBranchThreads = 2;         // intra-op threads for det/cls/struct/cell when parallel
+  int recWorkers = 2;                 // predictor clone count for RecModel::recognizeMany
+  int detHighResLimit = 1440;         // capped to 1280 on low-RAM machines
+  int onednnCacheCapacity = 100;
+};
+
+inline HardwareProfile detectHardwareProfile() {
+  HardwareProfile hp;
+
+  int totalPhys = 0;
+  int maxEffClass = -1;
+  std::vector<int> effClasses;
   DWORD len = 0;
   GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
   if (len > 0) {
@@ -31,18 +52,71 @@ inline int detectPhysicalCores() {
                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
                                              buf.data()),
                                          &len)) {
-      int count = 0;
       for (DWORD off = 0; off < len;) {
         auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Relationship == RelationProcessorCore) ++count;
+        if (e->Relationship == RelationProcessorCore) {
+          ++totalPhys;
+          const int eff = (int)e->Processor.EfficiencyClass;
+          effClasses.push_back(eff);
+          if (eff > maxEffClass) maxEffClass = eff;
+        }
         off += e->Size;
       }
-      if (count > 0) return count;
     }
   }
-  const unsigned hw = std::thread::hardware_concurrency();
-  return (int)std::max(1u, hw / 2);
+  if (totalPhys <= 0) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    totalPhys = (int)std::max(1u, hw / 2);
+    hp.physicalCores = totalPhys;
+    hp.perfCores = totalPhys;
+  } else {
+    hp.physicalCores = totalPhys;
+    int pCount = 0;
+    for (int eff : effClasses)
+      if (eff == maxEffClass) ++pCount;
+    hp.perfCores = pCount > 0 ? pCount : totalPhys;
+  }
+
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) {
+    hp.totalRamMB = (uint64_t)(ms.ullTotalPhys / (1024ULL * 1024ULL));
+    hp.availRamMB = (uint64_t)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+  }
+
+  hp.lowMemory = (hp.availRamMB > 0 && hp.availRamMB < 3072ULL);
+  hp.highMemory = (hp.availRamMB >= 8192ULL);
+  hp.allowParallelBranches = !hp.lowMemory && hp.physicalCores >= 4;
+
+  // det/cell are memory-bandwidth bound past ~4 threads, and hybrid E-cores can stall
+  // OpenMP barriers, so size intra-op threads from P-cores.
+  if (hp.allowParallelBranches) {
+    hp.tableBranchThreads = std::clamp(hp.perfCores / 2, 1, 4);
+  } else {
+    hp.tableBranchThreads = std::clamp(hp.perfCores, 1, 6);
+  }
+
+  // Scale RecModel predictor clones to both cores and available RAM (each clone owns
+  // activation buffers while sharing weights).
+  if (hp.lowMemory) {
+    hp.recWorkers = std::clamp(hp.physicalCores, 1, 2);
+    hp.detHighResLimit = 1280;
+    hp.onednnCacheCapacity = 50;
+  } else if (hp.highMemory) {
+    hp.recWorkers = std::clamp(hp.physicalCores, 2, 12);
+    hp.detHighResLimit = 1440;
+    hp.onednnCacheCapacity = 200;
+  } else {
+    hp.recWorkers = std::clamp(hp.perfCores, 1, 4);
+    hp.detHighResLimit = 1440;
+    hp.onednnCacheCapacity = 100;
+  }
+  return hp;
 }
+
+// Physical core count. Hyperthreads do not help Paddle's OMP pool on the CPUs this
+// targets (a 4-core/8-thread laptop), and oversubscribing it only adds contention.
+inline int detectPhysicalCores() { return detectHardwareProfile().physicalCores; }
 
 // Per-model engine configuration. `enableOnednn` is opt-in per model so a model whose
 // FP32 output drifts under oneDNN's reordered accumulation can be left on the reference

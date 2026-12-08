@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cwctype>
 #include <stdexcept>
 #include <string>
@@ -141,6 +142,13 @@ struct SheetLayout {
   }
 };
 
+// Optional formatting upgrades for user-facing exports. Defaults stay false so
+// Golden Test cell-by-cell string comparison remains bit-compatible.
+struct XlsxOptions {
+  bool smartTypes = false;   // write numbers/percentages/amounts as native numeric cells
+  bool visualStyle = false;  // thin borders, shaded bold header row, alignment & wrapping
+};
+
 // One worksheet for the multi-sheet writer. Pointers must outlive the call.
 struct SheetSpec {
   std::string name;
@@ -151,10 +159,126 @@ struct SheetSpec {
 
 namespace xlsx_detail {
 
+struct ParsedNumber {
+  bool ok = false;
+  double value = 0.0;
+  bool isPercent = false;
+  bool hasCommaOrCurrency = false;
+};
+
+// Recognizes plain integers, decimals, percentages, and comma/currency amounts while
+// keeping leading-zero codes (e.g. "00123") and >=12-digit IDs as text.
+inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
+  ParsedNumber out;
+  size_t b = 0, e = raw.size();
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+  if (b >= e) return out;
+
+  std::string s = raw.substr(b, e - b);
+  if (s.rfind("¥", 0) == 0) {
+    s.erase(0, 2);
+    out.hasCommaOrCurrency = true;
+  } else if (s.rfind("￥", 0) == 0) {
+    s.erase(0, 3);
+    out.hasCommaOrCurrency = true;
+  } else if (!s.empty() && s[0] == '$') {
+    s.erase(0, 1);
+    out.hasCommaOrCurrency = true;
+  }
+  while (!s.empty() && s[0] == ' ') s.erase(0, 1);
+  if (s.empty()) return out;
+
+  if (s.back() == '%') {
+    out.isPercent = true;
+    s.pop_back();
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+  }
+  if (s.empty()) return out;
+
+  std::string clean;
+  clean.reserve(s.size());
+  int intDigits = 0;
+  bool seenDot = false;
+  size_t startIdx = (s[0] == '+' || s[0] == '-') ? 1 : 0;
+  if (startIdx == 1) clean.push_back(s[0]);
+  if (startIdx >= s.size()) return out;
+
+  // Reject leading-zero codes like "00123" (allow "0" or "0.xxx").
+  if (s[startIdx] == '0' && startIdx + 1 < s.size() && s[startIdx + 1] != '.') return out;
+
+  for (size_t i = startIdx; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch >= '0' && ch <= '9') {
+      clean.push_back(ch);
+      if (!seenDot) ++intDigits;
+    } else if (ch == '.') {
+      if (seenDot) return out;
+      seenDot = true;
+      clean.push_back(ch);
+    } else if (ch == ',' && !seenDot) {
+      out.hasCommaOrCurrency = true;
+    } else {
+      return out;
+    }
+  }
+  if (intDigits == 0 && !seenDot) return out;
+  if (intDigits >= 12) return out;  // preserve IDs/phone/account numbers as text
+
+  char* endPtr = nullptr;
+  double v = std::strtod(clean.c_str(), &endPtr);
+  if (!endPtr || *endPtr != '\0' || !std::isfinite(v)) return out;
+  if (out.isPercent) v /= 100.0;
+  out.ok = true;
+  out.value = v;
+  return out;
+}
+
+inline std::string buildStylesXml() {
+  return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+         "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+         "<fonts count=\"2\">"
+         "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+         "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+         "</fonts>"
+         "<fills count=\"3\">"
+         "<fill><patternFill patternType=\"none\"/></fill>"
+         "<fill><patternFill patternType=\"gray125\"/></fill>"
+         "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEDF2F7\"/></patternFill></fill>"
+         "</fills>"
+         "<borders count=\"2\">"
+         "<border><left/><right/><top/><bottom/><diagonal/></border>"
+         "<border>"
+         "<left style=\"thin\"><color rgb=\"FFD0D7DE\"/></left>"
+         "<right style=\"thin\"><color rgb=\"FFD0D7DE\"/></right>"
+         "<top style=\"thin\"><color rgb=\"FFD0D7DE\"/></top>"
+         "<bottom style=\"thin\"><color rgb=\"FFD0D7DE\"/></bottom>"
+         "<diagonal/></border>"
+         "</borders>"
+         "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+         "<cellXfs count=\"7\">"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
+         "<alignment wrapText=\"1\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment wrapText=\"1\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
+         "</cellXfs>"
+         "</styleSheet>";
+}
+
 // Builds the <worksheet> XML for one table (shared by the single- and multi-sheet writers).
 inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>& rows,
                                      const std::vector<std::vector<CellSpan>>* spans,
-                                     const SheetLayout* layout) {
+                                     const SheetLayout* layout,
+                                     const XlsxOptions& opt = XlsxOptions{}) {
   int maxCols = 0;
   for (const auto& r : rows) maxCols = std::max(maxCols, (int)r.size());
 
@@ -197,13 +321,47 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
       sheet += " ht=\"" + std::to_string(layout->rowHeight[r]) + "\" customHeight=\"1\"";
     sheet += ">";
     for (size_t c = 0; c < rows[r].size(); ++c) {
-      if (isCovered(r, c)) continue;
-      if (rows[r][c].empty()) continue;
+      if (isCovered(r, c)) {
+        if (opt.visualStyle) {
+          const int st = (r == 0) ? 3 : 2;
+          sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\" s=\"" +
+                   std::to_string(st) + "\"/>";
+        }
+        continue;
+      }
+      if (rows[r][c].empty()) {
+        if (opt.visualStyle) {
+          const int st = (r == 0) ? 3 : 2;
+          sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\" s=\"" +
+                   std::to_string(st) + "\"/>";
+        }
+        continue;
+      }
+      const std::string ref = colName((int)c) + std::to_string(r + 1);
+      if (opt.smartTypes && r > 0) {
+        const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
+        if (pn.ok) {
+          int st = 0;
+          if (opt.visualStyle)
+            st = pn.isPercent ? 5 : (pn.hasCommaOrCurrency ? 6 : 4);
+          else if (pn.isPercent)
+            st = 5;
+          char numBuf[64];
+          std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
+          sheet += "<c r=\"" + ref + "\"" +
+                   (st > 0 ? (" s=\"" + std::to_string(st) + "\"") : "") +
+                   "><v>" + numBuf + "</v></c>";
+          continue;
+        }
+      }
       // Multi-line text (an OCR cell that had a <br>) needs wrapText or Excel
       // renders it on one line and clips the rest.
       const bool multiline = rows[r][c].find('\n') != std::string::npos;
-      sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\"" +
-               (multiline ? " s=\"1\"" : "") + " t=\"inlineStr\"><is><t xml:space=\"preserve\">";
+      int st = multiline ? 1 : 0;
+      if (opt.visualStyle) st = (r == 0) ? 3 : 2;
+      sheet += "<c r=\"" + ref + "\"" +
+               (st > 0 ? (" s=\"" + std::to_string(st) + "\"") : "") +
+               " t=\"inlineStr\"><is><t xml:space=\"preserve\">";
       sheet += xmlEscape(rows[r][c]);
       sheet += "</t></is></c>";
     }
@@ -297,9 +455,10 @@ inline void writeZipFile(const std::string& path, std::vector<ZipEntry>& entries
 inline void writeXlsx(const std::string& path, const std::vector<std::vector<std::string>>& rows,
                       const std::string& sheetName = "Sheet1",
                       const std::vector<std::vector<CellSpan>>* spans = nullptr,
-                      const SheetLayout* layout = nullptr) {
+                      const SheetLayout* layout = nullptr,
+                      const XlsxOptions& opt = XlsxOptions{}) {
   using namespace xlsx_detail;
-  std::string sheet = buildWorksheetXml(rows, spans, layout);
+  std::string sheet = buildWorksheetXml(rows, spans, layout, opt);
 
   std::string contentTypes =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -330,18 +489,7 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
       "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
       "</Relationships>";
 
-  std::string styles =
-      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-      "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
-      "<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
-      "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill>"
-      "<fill><patternFill patternType=\"gray125\"/></fill></fills>"
-      "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
-      "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
-      "<cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
-      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
-      "<alignment wrapText=\"1\" vertical=\"center\"/></xf></cellXfs>"
-      "</styleSheet>";
+  std::string styles = buildStylesXml();
 
   std::vector<ZipEntry> entries = {
       {"[Content_Types].xml", contentTypes},
@@ -357,7 +505,8 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
 
 // Writes one workbook with one worksheet per spec.
 inline void writeXlsxMultiSheet(const std::string& path,
-                                const std::vector<SheetSpec>& sheets) {
+                                const std::vector<SheetSpec>& sheets,
+                                const XlsxOptions& opt = XlsxOptions{}) {
   using namespace xlsx_detail;
   if (sheets.empty()) throw std::runtime_error("没有可写入的工作表");
 
@@ -425,7 +574,7 @@ inline void writeXlsxMultiSheet(const std::string& path,
                     target + "\"/>";
     contentTypes += "<Override PartName=\"/xl/" + target +
                     "\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>";
-    sheetEntries.push_back({"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout)});
+    sheetEntries.push_back({"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout, opt)});
   }
 
   workbook += "</sheets></workbook>";
@@ -439,18 +588,7 @@ inline void writeXlsxMultiSheet(const std::string& path,
       "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
       "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
       "</Relationships>";
-  const std::string styles =
-      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-      "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
-      "<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
-      "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill>"
-      "<fill><patternFill patternType=\"gray125\"/></fill></fills>"
-      "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
-      "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
-      "<cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
-      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
-      "<alignment wrapText=\"1\" vertical=\"center\"/></xf></cellXfs>"
-      "</styleSheet>";
+  const std::string styles = buildStylesXml();
 
   std::vector<ZipEntry> entries = {
       {"[Content_Types].xml", contentTypes},

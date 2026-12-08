@@ -105,7 +105,8 @@ inline double medianOr(std::vector<double> values, double fallback) {
 // rules on white; the light-adaptive channel is gated to dark neighbourhoods so a
 // white rule inside a dark header is found without the channel flooding a normal
 // white page. Filled bands are removed by requiring the candidate to be thin.
-inline void extractGridLineMasks(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask) {
+inline void extractGridLineMasks(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
+                                 bool colorRules) {
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat neutral(h, w, CV_8UC1);
   for (int y = 0; y < h; ++y) {
@@ -133,6 +134,31 @@ inline void extractGridLineMasks(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vM
   cv::Mat cand;
   cv::bitwise_or(neutral, adaptDark, cand);
   cv::bitwise_or(cand, adaptLight, cand);
+
+  // Colored / low-contrast rules (e.g. light blue or green financial grids) miss the
+  // neutral channel; capture them via local Lab color-gradient ridges. Opt-in: a
+  // coloured cell fill also has chroma ridges at its edges, which show up as extra
+  // column boundaries on ordinary tables, so this must not run by default.
+  if (colorRules) {
+    cv::Mat lab;
+    cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
+    std::vector<cv::Mat> labCh;
+    cv::split(lab, labCh);
+    cv::Mat colorEdge = cv::Mat::zeros(h, w, CV_8UC1);
+    for (int c = 1; c < 3; ++c) {  // a and b chroma channels
+      cv::Mat gx, gy, mag;
+      cv::Sobel(labCh[(size_t)c], gx, CV_16S, 1, 0, 3);
+      cv::Sobel(labCh[(size_t)c], gy, CV_16S, 0, 1, 3);
+      cv::Mat ax, ay;
+      cv::convertScaleAbs(gx, ax);
+      cv::convertScaleAbs(gy, ay);
+      cv::max(ax, ay, mag);
+      cv::Mat th;
+      cv::threshold(mag, th, 28, 255, cv::THRESH_BINARY);
+      cv::bitwise_or(colorEdge, th, colorEdge);
+    }
+    cv::bitwise_or(cand, colorEdge, cand);
+  }
 
   const int hLen = std::clamp(w / 40, 15, 45);
   const int vLen = std::clamp(h / 40, 15, 45);
@@ -231,8 +257,8 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
 // True when the shared border between two atoms is drawn. The rule mask is the
 // primary signal; a grey step across the border also counts, because a rule tinted
 // by a coloured fill disappears from the neutral mask while the fills still differ.
-inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
-                        int x, int y, int span, int gradient, double minCoverage) {
+inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
+                             int x, int y, int span, int gradient) {
   const int h = mask.rows, w = mask.cols;
   int drawn = 0, total = 0;
   if (vertical) {
@@ -256,7 +282,12 @@ inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
       ++total;
     }
   }
-  return total > 0 && (double)drawn / (double)total >= minCoverage;
+  return total > 0 ? (double)drawn / (double)total : 0.0;
+}
+
+inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
+                        int x, int y, int span, int gradient, double minCoverage) {
+  return borderCoverage(mask, gray, vertical, x, y, span, gradient) >= minCoverage;
 }
 
 // Text detection runs on a downscaled image, where glyphs of two adjacent cells can
@@ -266,7 +297,8 @@ inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
 // cell has no rule there and stays one box. The split must leave text ink on both
 // sides, which rejects the sliver that unclip adds across a rule to a one-cell box.
 inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
-    const cv::Mat& bgr, const std::vector<std::vector<cv::Point>>& polys) {
+    const cv::Mat& bgr, const std::vector<std::vector<cv::Point>>& polys,
+    bool colorRules = false) {
   if (bgr.empty() || bgr.type() != CV_8UC3 || polys.empty()) return polys;
   // Only high-resolution pages reach the detection scale where a line of text
   // bridges a rule; ordinary screenshots keep the unmodified DB polygons.
@@ -274,7 +306,7 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
 
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat hMask, vMask;
-  extractGridLineMasks(bgr, &hMask, &vMask);
+  extractGridLineMasks(bgr, &hMask, &vMask, colorRules);
   std::vector<int> colProj((size_t)w, 0);
   for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
   std::vector<char> keep((size_t)w, 0);
@@ -325,9 +357,21 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
       const int a = bounds[i], b = bounds[i + 1];
       if (b - a < minPart) continue;
       const cv::Rect r(a, y1, b - a, std::max(1, y2 - y1));
-      cv::Mat dark;
-      cv::compare(gray(r), 128, dark, cv::CMP_LT);
-      if (cv::countNonZero(dark) == 0) continue;  // blank side, no text
+      cv::Mat patch = gray(r);
+      double minV = 0.0, maxV = 0.0;
+      cv::minMaxLoc(patch, &minV, &maxV);
+      // Reject blank slivers and faint low-contrast watermarks (e.g. "第1页") that
+      // straddle a column rule.
+      if (maxV - minV < 38.0) continue;
+      const double midV = (minV + maxV) * 0.5;
+      cv::Mat inkMask;
+      // Support both dark ink on light fill and light ink on dark header fills.
+      const cv::Scalar meanV = cv::mean(patch);
+      if (meanV[0] >= midV)
+        cv::compare(patch, midV - 8.0, inkMask, cv::CMP_LT);
+      else
+        cv::compare(patch, midV + 8.0, inkMask, cv::CMP_GT);
+      if (cv::countNonZero(inkMask) < 3) continue;  // blank side, no real text ink
       out.push_back({cv::Point(a, y1), cv::Point(b, y1), cv::Point(b, y2), cv::Point(a, y2)});
     }
   }
@@ -342,7 +386,13 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
                                       const std::vector<int>& ys, const WiredGridConfig& cfg,
                                       std::vector<CellRegion>* regions) {
   const int R = (int)ys.size() - 1, C = (int)xs.size() - 1;
-  Dsu dsu(R * C);
+  // Store per-edge coverage so minor L-shaped glitches caused by a single faint/broken
+  // edge can be repaired locally rather than discarding the entire grid.
+  std::vector<std::vector<double>> vCov((size_t)R, std::vector<double>((size_t)std::max(0, C - 1), 1.0));
+  std::vector<std::vector<double>> hCov((size_t)std::max(0, R - 1), std::vector<double>((size_t)C, 1.0));
+  std::vector<std::vector<char>> vOpen((size_t)R, std::vector<char>((size_t)std::max(0, C - 1), 0));
+  std::vector<std::vector<char>> hOpen((size_t)std::max(0, R - 1), std::vector<char>((size_t)C, 0));
+
   for (int r = 0; r < R; ++r) {
     const int padY = std::min(3, (ys[(size_t)r + 1] - ys[(size_t)r]) / 5);
     int y0 = ys[(size_t)r] + padY;
@@ -352,10 +402,10 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
       y1 = ys[(size_t)r + 1] - 1;
     }
     for (int c = 0; c + 1 < C; ++c) {
-      const int x = xs[(size_t)c + 1];
-      if (!borderDrawn(vMask, gray, true, x, y0, y1 - y0, cfg.edgeGradient,
-                       cfg.mergeEdgeThreshold))
-        dsu.unite(r * C + c, r * C + c + 1);
+      const double cov = borderCoverage(vMask, gray, true, xs[(size_t)c + 1], y0, y1 - y0,
+                                        cfg.edgeGradient);
+      vCov[(size_t)r][(size_t)c] = cov;
+      vOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
   }
   for (int r = 0; r + 1 < R; ++r) {
@@ -368,37 +418,97 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
         x0 = xs[(size_t)c] + 1;
         x1 = xs[(size_t)c + 1] - 1;
       }
-      if (!borderDrawn(hMask, gray, false, x0, y, x1 - x0, cfg.edgeGradient,
-                       cfg.mergeEdgeThreshold))
-        dsu.unite(r * C + c, (r + 1) * C + c);
+      const double cov = borderCoverage(hMask, gray, false, x0, y, x1 - x0, cfg.edgeGradient);
+      hCov[(size_t)r][(size_t)c] = cov;
+      hOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
   }
 
-  std::vector<int> rootRegion((size_t)(R * C), -1);
-  regions->clear();
-  for (int r = 0; r < R; ++r) {
-    for (int c = 0; c < C; ++c) {
-      const int root = dsu.find(r * C + c);
-      if (rootRegion[(size_t)root] < 0) {
-        rootRegion[(size_t)root] = (int)regions->size();
-        CellRegion reg;
-        reg.r0 = reg.r1 = r;
-        reg.c0 = reg.c1 = c;
-        regions->push_back(reg);
+  auto computeRegions = [&](std::vector<int>* atomRegion) {
+    Dsu dsu(R * C);
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c + 1 < C; ++c)
+        if (vOpen[(size_t)r][(size_t)c]) dsu.unite(r * C + c, r * C + c + 1);
+    for (int r = 0; r + 1 < R; ++r)
+      for (int c = 0; c < C; ++c)
+        if (hOpen[(size_t)r][(size_t)c]) dsu.unite(r * C + c, (r + 1) * C + c);
+
+    std::vector<int> rootRegion((size_t)(R * C), -1);
+    regions->clear();
+    atomRegion->assign((size_t)(R * C), -1);
+    for (int r = 0; r < R; ++r) {
+      for (int c = 0; c < C; ++c) {
+        const int root = dsu.find(r * C + c);
+        if (rootRegion[(size_t)root] < 0) {
+          rootRegion[(size_t)root] = (int)regions->size();
+          CellRegion reg;
+          reg.r0 = reg.r1 = r;
+          reg.c0 = reg.c1 = c;
+          regions->push_back(reg);
+        }
+        const int rid = rootRegion[(size_t)root];
+        (*atomRegion)[(size_t)(r * C + c)] = rid;
+        CellRegion& reg = (*regions)[(size_t)rid];
+        reg.r0 = std::min(reg.r0, r);
+        reg.c0 = std::min(reg.c0, c);
+        reg.r1 = std::max(reg.r1, r);
+        reg.c1 = std::max(reg.c1, c);
+        reg.count += 1;
       }
-      CellRegion& reg = (*regions)[(size_t)rootRegion[(size_t)root]];
-      reg.r0 = std::min(reg.r0, r);
-      reg.c0 = std::min(reg.c0, c);
-      reg.r1 = std::max(reg.r1, r);
-      reg.c1 = std::max(reg.c1, c);
-      reg.count += 1;
     }
+  };
+
+  std::vector<int> atomRegion;
+  for (int pass = 0; pass < 3; ++pass) {
+    computeRegions(&atomRegion);
+    int badCount = 0;
+    bool repaired = false;
+    for (int rid = 0; rid < (int)regions->size(); ++rid) {
+      const CellRegion& reg = (*regions)[(size_t)rid];
+      const int area = (reg.r1 - reg.r0 + 1) * (reg.c1 - reg.c0 + 1);
+      if (reg.count == area) continue;
+      ++badCount;
+      // Find the strongest open internal edge inside this non-rectangular component
+      // and close it (minimum-perturbation L-shape repair).
+      double bestCov = -1.0;
+      bool bestIsV = true;
+      int bestR = -1, bestC = -1;
+      for (int r = reg.r0; r <= reg.r1; ++r) {
+        for (int c = reg.c0; c < reg.c1; ++c) {
+          if (vOpen[(size_t)r][(size_t)c] &&
+              atomRegion[(size_t)(r * C + c)] == rid &&
+              atomRegion[(size_t)(r * C + c + 1)] == rid &&
+              vCov[(size_t)r][(size_t)c] > bestCov) {
+            bestCov = vCov[(size_t)r][(size_t)c];
+            bestIsV = true;
+            bestR = r;
+            bestC = c;
+          }
+        }
+      }
+      for (int r = reg.r0; r < reg.r1; ++r) {
+        for (int c = reg.c0; c <= reg.c1; ++c) {
+          if (hOpen[(size_t)r][(size_t)c] &&
+              atomRegion[(size_t)(r * C + c)] == rid &&
+              atomRegion[(size_t)((r + 1) * C + c)] == rid &&
+              hCov[(size_t)r][(size_t)c] > bestCov) {
+            bestCov = hCov[(size_t)r][(size_t)c];
+            bestIsV = false;
+            bestR = r;
+            bestC = c;
+          }
+        }
+      }
+      if (bestR >= 0 && bestCov >= 0.15) {
+        if (bestIsV) vOpen[(size_t)bestR][(size_t)bestC] = 0;
+        else hOpen[(size_t)bestR][(size_t)bestC] = 0;
+        repaired = true;
+      }
+    }
+    if (badCount == 0) return true;
+    if (!repaired) return false;
   }
-  for (const auto& reg : *regions) {
-    const int area = (reg.r1 - reg.r0 + 1) * (reg.c1 - reg.c0 + 1);
-    if (reg.count != area) return false;
-  }
-  return true;
+  return false;
 }
 
 inline std::string escapeHtml(const std::string& s) {
@@ -564,12 +674,12 @@ inline bool reconstructWiredTableFromGridLines(const cv::Mat& bgr,
                                                const std::vector<OcrBox>& ocrBoxes,
                                                int outerRows, int outerCols, int ocrRows,
                                                int outerMatchedOcrCount, int outerChars,
-                                               TableResult* out,
+                                               TableResult* out, bool colorRules = false,
                                                const WiredGridConfig& cfg = {}) {
   if (bgr.empty() || bgr.type() != CV_8UC3) return false;
 
   cv::Mat hMask, vMask;
-  wired_detail::extractGridLineMasks(bgr, &hMask, &vMask);
+  wired_detail::extractGridLineMasks(bgr, &hMask, &vMask, colorRules);
   std::vector<int> xs, ys;
   if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes, outerCols, &xs, &ys, cfg))
     return false;
@@ -604,6 +714,181 @@ inline bool reconstructWiredTableFromGridLines(const cv::Mat& bgr,
   const int newChars = wired_detail::textCharCount(res.grid);
   if (matched < outerMatchedOcrCount * 0.95) return false;
   if (newChars < outerChars * 0.95) return false;
+
+  *out = std::move(res);
+  return true;
+}
+
+
+// Rebuilds a wireless or three-line table (academic/financial reports without vertical
+// rules) from OCR box whitespace gutters and horizontal rules when SLANet_plus severely
+// under-counts rows or loses text. Pure geometry/CV; zero extra model inference.
+inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
+                                            const std::vector<OcrBox>& ocrBoxes,
+                                            int outerRows, int outerMatchedOcrCount,
+                                            int outerChars, TableResult* out) {
+  if (bgr.empty() || ocrBoxes.size() < 6) return false;
+
+  // Filter valid non-empty boxes.
+  std::vector<int> valid;
+  std::vector<double> heights;
+  valid.reserve(ocrBoxes.size());
+  heights.reserve(ocrBoxes.size());
+  for (int i = 0; i < (int)ocrBoxes.size(); ++i) {
+    if (ocrBoxes[(size_t)i].text.empty()) continue;
+    const double bh = ocrBoxes[(size_t)i].rect.y2 - ocrBoxes[(size_t)i].rect.y1;
+    const double bw = ocrBoxes[(size_t)i].rect.x2 - ocrBoxes[(size_t)i].rect.x1;
+    if (bh <= 1.0 || bw <= 1.0) continue;
+    valid.push_back(i);
+    heights.push_back(bh);
+  }
+  if (valid.size() < 6) return false;
+  const double medH = wired_detail::medianOr(heights, 14.0);
+
+  // 1. Group OCR boxes into rows by vertical center proximity.
+  std::vector<int> byY = valid;
+  std::stable_sort(byY.begin(), byY.end(), [&](int a, int b) {
+    const double ca = (ocrBoxes[(size_t)a].rect.y1 + ocrBoxes[(size_t)a].rect.y2) * 0.5;
+    const double cb = (ocrBoxes[(size_t)b].rect.y1 + ocrBoxes[(size_t)b].rect.y2) * 0.5;
+    return ca < cb;
+  });
+  const double rowTol = std::max(4.0, medH * 0.65);
+  std::vector<std::vector<int>> rows;
+  double curY = 0.0;
+  for (int idx : byY) {
+    const double cy = (ocrBoxes[(size_t)idx].rect.y1 + ocrBoxes[(size_t)idx].rect.y2) * 0.5;
+    if (rows.empty() || std::fabs(cy - curY) > rowTol) {
+      rows.push_back({idx});
+      curY = cy;
+    } else {
+      rows.back().push_back(idx);
+      // Running mean keeps slight baseline drift from splitting a row.
+      double sum = 0.0;
+      for (int id : rows.back())
+        sum += (ocrBoxes[(size_t)id].rect.y1 + ocrBoxes[(size_t)id].rect.y2) * 0.5;
+      curY = sum / (double)rows.back().size();
+    }
+  }
+  const int R = (int)rows.size();
+  if (R < 3) return false;
+
+  // 2. Discover columns from 1D X-occupancy of multi-cell rows (skipping full-width
+  // title rows that would bridge every gutter).
+  const int W = bgr.cols;
+  std::vector<int> xOcc((size_t)W, 0);
+  int multiRows = 0;
+  for (const auto& row : rows) {
+    if (row.size() < 2) continue;
+    ++multiRows;
+    for (int idx : row) {
+      const int x0 = std::clamp((int)std::floor(ocrBoxes[(size_t)idx].rect.x1), 0, W - 1);
+      const int x1 = std::clamp((int)std::ceil(ocrBoxes[(size_t)idx].rect.x2), 0, W - 1);
+      for (int x = x0; x <= x1; ++x) ++xOcc[(size_t)x];
+    }
+  }
+  if (multiRows < 2) return false;
+
+  // A column band is a contiguous run of occupied X coordinates separated by whitespace
+  // gutters (zero occupancy, or <= 5% of multiRows for rare wide outliers).
+  const int occThresh = std::max(1, multiRows / 20);
+  std::vector<std::pair<int, int>> colBands;
+  int start = -1;
+  for (int x = 0; x < W; ++x) {
+    if (xOcc[(size_t)x] >= occThresh) {
+      if (start < 0) start = x;
+    } else if (start >= 0) {
+      if (x - start >= 4) colBands.push_back({start, x - 1});
+      start = -1;
+    }
+  }
+  if (start >= 0 && W - start >= 4) colBands.push_back({start, W - 1});
+
+  // Merge bands separated by tiny gaps (< 4 px) that belong to the same column.
+  std::vector<std::pair<int, int>> mergedBands;
+  for (const auto& b : colBands) {
+    if (!mergedBands.empty() && b.first - mergedBands.back().second < 4)
+      mergedBands.back().second = b.second;
+    else
+      mergedBands.push_back(b);
+  }
+  const int C = (int)mergedBands.size();
+  if (C < 2 || C > 30) return false;
+
+  // Convert column bands into C+1 split coordinates at gutter midpoints.
+  std::vector<int> xs((size_t)C + 1, 0);
+  xs[0] = std::max(0, mergedBands.front().first - 4);
+  for (int c = 0; c + 1 < C; ++c)
+    xs[(size_t)c + 1] = (mergedBands[(size_t)c].second + mergedBands[(size_t)c + 1].first) / 2;
+  xs[(size_t)C] = std::min(W, mergedBands.back().second + 4);
+
+  // Must meaningfully improve on the existing structure result.
+  const bool recoversRows = (R >= outerRows + 2);
+  const bool recoversText = ((int)valid.size() >= (int)(outerMatchedOcrCount * 1.20) + 2);
+  if (!recoversRows && !recoversText) return false;
+
+  TableResult res;
+  res.tableCls = "wireless_table";
+  res.grid.assign((size_t)R, std::vector<std::string>((size_t)C));
+  res.spans.assign((size_t)R, std::vector<CellSpan>((size_t)C));
+  res.colPx.reserve((size_t)C);
+  for (int c = 0; c < C; ++c)
+    res.colPx.push_back(std::max(8.0, (double)(xs[(size_t)c + 1] - xs[(size_t)c])));
+  res.rowPx.reserve((size_t)R);
+
+  for (int r = 0; r < R; ++r) {
+    double minY = 1e18, maxY = -1e18;
+    std::stable_sort(rows[(size_t)r].begin(), rows[(size_t)r].end(), [&](int a, int b) {
+      return ocrBoxes[(size_t)a].rect.x1 < ocrBoxes[(size_t)b].rect.x1;
+    });
+    for (int idx : rows[(size_t)r]) {
+      minY = std::min(minY, ocrBoxes[(size_t)idx].rect.y1);
+      maxY = std::max(maxY, ocrBoxes[(size_t)idx].rect.y2);
+    }
+    res.rowPx.push_back(std::max(12.0, maxY - minY + 6.0));
+
+    // Single wide title row spanning across multiple columns -> colspan=C.
+    if (rows[(size_t)r].size() == 1) {
+      const OcrBox& ob = ocrBoxes[(size_t)rows[(size_t)r][0]];
+      const double boxW = ob.rect.x2 - ob.rect.x1;
+      const double tblW = (double)(xs[(size_t)C] - xs[0]);
+      if (boxW > tblW * 0.45 && C >= 2) {
+        res.grid[(size_t)r][0] = ob.text;
+        res.spans[(size_t)r][0].colspan = C;
+        for (int c = 1; c < C; ++c) {
+          res.spans[(size_t)r][(size_t)c].anchorRow = r;
+          res.spans[(size_t)r][(size_t)c].anchorCol = 0;
+        }
+        continue;
+      }
+    }
+
+    for (int idx : rows[(size_t)r]) {
+      const OcrBox& ob = ocrBoxes[(size_t)idx];
+      const double cx = (ob.rect.x1 + ob.rect.x2) * 0.5;
+      int col = (int)(std::upper_bound(xs.begin(), xs.end(), (int)cx) - xs.begin()) - 1;
+      col = std::clamp(col, 0, C - 1);
+      if (!res.grid[(size_t)r][(size_t)col].empty()) res.grid[(size_t)r][(size_t)col] += " ";
+      res.grid[(size_t)r][(size_t)col] += ob.text;
+    }
+  }
+
+  const int newChars = wired_detail::textCharCount(res.grid);
+  if (newChars < (int)(outerChars * 0.98)) return false;
+
+  res.html = "<html><body><table>";
+  for (int r = 0; r < R; ++r) {
+    res.html += "<tr>";
+    for (int c = 0; c < C; ++c) {
+      const CellSpan& sp = res.spans[(size_t)r][(size_t)c];
+      if (sp.anchorRow >= 0) continue;
+      std::string attrs;
+      if (sp.colspan > 1) attrs += " colspan=\"" + std::to_string(sp.colspan) + "\"";
+      if (sp.rowspan > 1) attrs += " rowspan=\"" + std::to_string(sp.rowspan) + "\"";
+      res.html += "<td" + attrs + ">" + wired_detail::escapeHtml(res.grid[(size_t)r][(size_t)c]) + "</td>";
+    }
+    res.html += "</tr>";
+  }
+  res.html += "</table></body></html>";
 
   *out = std::move(res);
   return true;

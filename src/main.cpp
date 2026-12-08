@@ -42,6 +42,8 @@ struct Args {
   std::string models;
   std::string cloud;    // PP-OCRv6 / PP-OCRv5; empty = local det+rec
   std::string tencent;  // v1 / v2 / v3; empty = not Tencent
+  bool styled = false;   // smart numeric types + borders/header shading
+  bool enhance = false;  // margin crop / dark-mode inversion / deskew + rec refinement
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -54,6 +56,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--models" && i + 1 < argc) a.models = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--cloud" && i + 1 < argc) a.cloud = argv[++i];
     else if (s == "--tencent" && i + 1 < argc) a.tencent = argv[++i];
+    else if (s == "--styled") a.styled = true;
+    else if (s == "--enhance") a.enhance = true;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -138,7 +142,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: Snap2Excel-PP-cli <image>... --models <dir> "
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
-                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3]\n");
+                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] [--styled] [--enhance]\n");
     return 2;
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {
@@ -158,6 +162,7 @@ int main(int argc, char** argv) {
   }
 
   tr::ModelDirs dirs;
+  dirs.enhance = args.enhance;
   if (!args.models.empty()) {
     dirs.structure = joinPath(args.models, "SLANet_plus");
     dirs.det = joinPath(args.models, "PP-OCRv6_medium_det");
@@ -246,10 +251,11 @@ int main(int argc, char** argv) {
             results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1);
         sheets.push_back(tr::SheetSpec{name, &results[ti].grid, &results[ti].spans, &layouts[ti]});
       }
+      const tr::XlsxOptions xlsxOpt{args.styled, args.styled};
       if (sheets.size() == 1)
-        tr::writeXlsx(outPath, results[0].grid, "Sheet1", &results[0].spans, &layouts[0]);
+        tr::writeXlsx(outPath, results[0].grid, "Sheet1", &results[0].spans, &layouts[0], xlsxOpt);
       else
-        tr::writeXlsxMultiSheet(outPath, sheets);
+        tr::writeXlsxMultiSheet(outPath, sheets, xlsxOpt);
 
       const auto ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - t0).count();

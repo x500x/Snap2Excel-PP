@@ -13,6 +13,7 @@
 #include "cloud_ocr.h"
 #include "image_decode.h"
 #include "pipeline.h"
+#include "preprocess.h"
 #include "profile.h"
 #include "runtime_check.h"
 #include "tencent_ocr.h"
@@ -25,6 +26,7 @@ struct Recognizer::Impl {
   ModelDirs dirs;
   ProvisionFn provision;
   bool reuseModels = false;
+  HardwareProfile hwProfile;
   ModelEngineOptions engineOpts;
   // Populated only when reuseModels is set; run() is const, so these are mutable.
   // At most one cell detector is kept: a batch that mixes wired and wireless tables
@@ -45,6 +47,12 @@ struct Recognizer::Impl {
   bool runStructureOnStrip(const cv::Mat& stripBgr, const std::vector<OcrBox>& fullOcr,
                            int xLeft, int xRight, const std::atomic<bool>* cancel,
                            TableResult* out) const;
+
+  // Structure and cell detection of one horizontal row band of a tall dense table,
+  // reusing already-recognised OCR boxes shifted into band coordinates.
+  bool runStructureOnRowStrip(const cv::Mat& stripBgr, const std::vector<OcrBox>& fullOcr,
+                              int yTop, int yBottom, const std::string& tableCls,
+                              const std::atomic<bool>* cancel, TableResult* out) const;
 
   // Shared post-processing: detected cell boxes + structure tokens + OCR boxes ->
   // one table. `matchedOcrCount`, when given, receives the number of distinct OCR
@@ -92,19 +100,19 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   impl_->dirs = dirs;
   impl_->provision = std::move(provision);
   impl_->reuseModels = reuseModels;
+  impl_->hwProfile = detectHardwareProfile();
   impl_->engineOpts = defaultEngineOptions();
-  // When the OCR and table branches run concurrently they share the core budget: the
-  // OCR branch keeps the full core count for its recognizer workers, while the table
-  // branch (det/cls/struct/cell) gets half. det and cell barely scale past two threads
-  // (they are memory-bandwidth bound), so halving them costs almost nothing.
-  const bool parallel = detectPhysicalCores() >= 4 && !dirs.useCloudOcr && !dirs.useTencentOcr;
-  if (parallel) {
-    const int half = std::max(1, detectPhysicalCores() / 2);
-    if (impl_->engineOpts.det.threads == 0) impl_->engineOpts.det.threads = half;
-    if (impl_->engineOpts.cls.threads == 0) impl_->engineOpts.cls.threads = half;
-    if (impl_->engineOpts.structure.threads == 0) impl_->engineOpts.structure.threads = half;
-    if (impl_->engineOpts.cell.threads == 0) impl_->engineOpts.cell.threads = half;
-  }
+  const int cacheCap = impl_->hwProfile.onednnCacheCapacity;
+  impl_->engineOpts.det.onednnCacheCapacity = cacheCap;
+  impl_->engineOpts.cell.onednnCacheCapacity = cacheCap;
+  // Adapt intra-op threads from P-cores and available RAM: low-memory machines stay
+  // serial to avoid swap thrashing; multi-core machines size det/cls/struct/cell to
+  // P-core budgets so E-cores do not stall OpenMP barriers.
+  const int tBudget = impl_->hwProfile.tableBranchThreads;
+  if (impl_->engineOpts.det.threads == 0) impl_->engineOpts.det.threads = tBudget;
+  if (impl_->engineOpts.cls.threads == 0) impl_->engineOpts.cls.threads = tBudget;
+  if (impl_->engineOpts.structure.threads == 0) impl_->engineOpts.structure.threads = tBudget;
+  if (impl_->engineOpts.cell.threads == 0) impl_->engineOpts.cell.threads = tBudget;
 }
 
 void Recognizer::releaseModels() const {
@@ -467,6 +475,73 @@ inline bool stitchColumnChunks(const std::vector<TableResult>& chunks,
   return true;
 }
 
+// Concatenates horizontal row bands of a tall table, dropping the first row of each
+// subsequent band when it duplicates the previous band's last row (from the overlap).
+inline bool stitchRowChunks(const std::vector<TableResult>& chunks, int outerRows,
+                            TableResult* out) {
+  if (chunks.empty()) return false;
+  int targetCols = 0;
+  for (const auto& c : chunks) {
+    if (c.grid.empty() || c.grid[0].empty()) return false;
+    targetCols = std::max(targetCols, (int)c.grid[0].size());
+  }
+  if (targetCols <= 0) return false;
+
+  auto rowSignature = [](const std::vector<std::string>& row) {
+    std::string sig;
+    for (const auto& cell : row) {
+      for (char ch : cell)
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') sig.push_back(ch);
+      sig.push_back('|');
+    }
+    return sig;
+  };
+
+  TableResult st;
+  st.tableCls = chunks[0].tableCls;
+  for (size_t ci = 0; ci < chunks.size(); ++ci) {
+    const TableResult& ch = chunks[ci];
+    const int chRows = (int)ch.grid.size();
+    const int chCols = (int)ch.grid[0].size();
+    int startRow = 0;
+    if (ci > 0 && !st.grid.empty()) {
+      const std::string lastSig = rowSignature(st.grid.back());
+      for (int probe = 0; probe < std::min(3, chRows); ++probe) {
+        if (!lastSig.empty() && rowSignature(ch.grid[(size_t)probe]) == lastSig) {
+          startRow = probe + 1;
+          break;
+        }
+      }
+    }
+    const int baseRow = (int)st.grid.size();
+    for (int r = startRow; r < chRows; ++r) {
+      std::vector<std::string> row((size_t)targetCols);
+      std::vector<CellSpan> spRow((size_t)targetCols);
+      for (int c = 0; c < std::min(chCols, targetCols); ++c) {
+        row[(size_t)c] = ch.grid[(size_t)r][(size_t)c];
+        CellSpan sp = ch.spans[(size_t)r][(size_t)c];
+        if (sp.anchorRow >= 0) {
+          if (sp.anchorRow < startRow) {
+            sp = CellSpan{};
+          } else {
+            sp.anchorRow = baseRow + (sp.anchorRow - startRow);
+          }
+        } else if (r + sp.rowspan > chRows) {
+          sp.rowspan = chRows - r;
+        }
+        spRow[(size_t)c] = sp;
+      }
+      st.grid.push_back(std::move(row));
+      st.spans.push_back(std::move(spRow));
+      if (r < (int)ch.rowPx.size()) st.rowPx.push_back(ch.rowPx[(size_t)r]);
+    }
+  }
+  if ((int)st.grid.size() <= outerRows + 1) return false;
+  if ((int)chunks[0].colPx.size() == targetCols) st.colPx = chunks[0].colPx;
+  *out = std::move(st);
+  return true;
+}
+
 }  // namespace
 
 std::vector<TableResult> Recognizer::run(const std::string& imagePath,
@@ -500,7 +575,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
   return impl_->runImage(bgr, progress, cancel);
 }
 
-std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
+std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                                     const ProgressFn& progress,
                                                     const std::atomic<bool>* cancel) const {
   auto report = [&](int pct, const wchar_t* stage) {
@@ -512,17 +587,20 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
   if (dirs.useTencentOcr) {
     TencentOcr tencent(TencentConfig{dirs.tencentVersion, dirs.tencentSecretId,
                                      dirs.tencentSecretKey, dirs.tencentRegion});
-    return tencent.run(bgr, progress, cancel);
+    return tencent.run(bgrIn, progress, cancel);
   }
+
+  // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Off by
+  // default because cropping the margins rescales detection input, which can change
+  // recognised text; the Golden Test compares against references made without it.
+  const cv::Mat bgr = dirs.enhance ? preprocessTableImage(bgrIn) : bgrIn;
 
   TableResult result;
 
   // The OCR branch (det+rec) and the table branch (cls -> struct -> cell) only read
-  // `bgr`, so they can run concurrently. On a machine with few cores they compete for
-  // the same threads, so concurrency is limited to >= 4 physical cores; cloud/tencent
-  // modes keep the serial path (cloud OCR is network-bound and reports its own progress).
-  const int physCores = detectPhysicalCores();
-  const bool parallelBranches = physCores >= 4 && !dirs.useCloudOcr && !dirs.useTencentOcr;
+  // `bgr`, so they can run concurrently when both core count and available RAM allow.
+  const bool parallelBranches =
+      hwProfile.allowParallelBranches && !dirs.useCloudOcr && !dirs.useTencentOcr;
 
   std::vector<OcrBox> ocrBoxes;
   StructResult structRes;
@@ -547,7 +625,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
       ocrReport(8, L"正在检测文本区域…");
       if (!ocr)
         ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
-                                            engineOpts.rec);
+                                            engineOpts.rec, hwProfile.recWorkers,
+                                            hwProfile.detHighResLimit, dirs.enhance);
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -561,7 +640,12 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
           }
         }
       };
-      ocrBoxes = ocr->run(bgr, onRecProgress, cancel, wired_detail::splitPolygonsAtGridRules);
+      const bool colorRules = dirs.enhance;
+      ocrBoxes = ocr->run(bgr, onRecProgress, cancel,
+                          [colorRules](const cv::Mat& img,
+                                       const std::vector<std::vector<cv::Point>>& polys) {
+                            return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules);
+                          });
       if (!reuseModels) ocr.reset();
     }
   };
@@ -696,11 +780,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
   // reuses the OCR boxes, so the strict checks inside (strictly rectangular merges,
   // rows or columns recovered, >=95% of the text kept) are what decide.
   if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 6) {
+    const int outerChars = wired_detail::textCharCount(result.grid);
+    bool improved = false;
     TableResult rebuilt;
     if (reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
-                                           matchedOcr, wired_detail::textCharCount(result.grid),
-                                           &rebuilt)) {
+                                           matchedOcr, outerChars, &rebuilt, dirs.enhance)) {
       result = std::move(rebuilt);
+      improved = true;
     } else if (result.tableCls == "wired_table" &&
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
       report(94, L"正在重建密集表格网格…");
@@ -740,8 +826,81 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
           checkCancel(cancel);
         }
         TableResult stitched;
-        if (!chunks.empty() && stitchColumnChunks(chunks, x0, x1, ocrBoxes, outerRows, &stitched))
+        if (!chunks.empty() && stitchColumnChunks(chunks, x0, x1, ocrBoxes, outerRows, &stitched)) {
           result = std::move(stitched);
+          improved = true;
+        }
+      }
+    }
+
+    // Layer 2b: Tall dense tables (h/w > 1.8) exceed SLANet's 488-px vertical budget.
+    // Slice horizontally at OCR row gaps with a 2-row overlap, reusing existing OCR boxes.
+    if (!improved && bgr.rows > (int)(bgr.cols * 1.8) && ocrRows >= 25 &&
+        outerRows < (int)(ocrRows * 0.85) && structure && cell) {
+      std::vector<double> heights, centers;
+      for (const auto& b : ocrBoxes) {
+        if (b.text.empty()) continue;
+        heights.push_back(b.rect.y2 - b.rect.y1);
+        centers.push_back((b.rect.y1 + b.rect.y2) * 0.5);
+      }
+      if (!heights.empty()) {
+        std::sort(heights.begin(), heights.end());
+        std::sort(centers.begin(), centers.end());
+        const double tol = std::max(4.0, heights[heights.size() / 2] * 0.75);
+        std::vector<double> rowY{centers[0]};
+        for (size_t i = 1; i < centers.size(); ++i)
+          if (centers[i] - rowY.back() > tol) rowY.push_back(centers[i]);
+        const int nRows = (int)rowY.size();
+        const int bandRows = 20;
+        if (nRows >= 25) {
+          std::vector<std::pair<int, int>> yBands;
+          for (int r0 = 0; r0 < nRows;) {
+            int r1 = std::min(nRows - 1, r0 + bandRows - 1);
+            if (nRows - 1 - r1 < 5) r1 = nRows - 1;
+            const int yTop = r0 == 0 ? 0 : std::max(0, (int)((rowY[(size_t)r0 - 1] + rowY[(size_t)r0]) * 0.5));
+            const int yBot = r1 == nRows - 1
+                                 ? bgr.rows
+                                 : std::min(bgr.rows, (int)((rowY[(size_t)r1] + rowY[(size_t)r1 + 1]) * 0.5));
+            if (yBot - yTop >= 40) yBands.push_back({yTop, yBot});
+            if (r1 == nRows - 1) break;
+            r0 = std::max(r0 + 1, r1 - 1);  // 2-row overlap for stitching
+          }
+          std::vector<TableResult> chunks;
+          for (size_t i = 0; i < yBands.size(); ++i) {
+            if (progress) {
+              progress(95, L"表格较长，正在分段识别 (" + std::to_wstring(i + 1) + L"/" +
+                               std::to_wstring(yBands.size()) + L")…");
+            }
+            const int yt = yBands[i].first, yb = yBands[i].second;
+            TableResult chunk;
+            if (!runStructureOnRowStrip(bgr(cv::Rect(0, yt, bgr.cols, yb - yt)), ocrBoxes, yt, yb,
+                                        result.tableCls, cancel, &chunk) ||
+                chunk.grid.empty()) {
+              chunks.clear();
+              break;
+            }
+            chunks.push_back(std::move(chunk));
+            checkCancel(cancel);
+          }
+          TableResult stitched;
+          if (!chunks.empty() && stitchRowChunks(chunks, outerRows, &stitched)) {
+            result = std::move(stitched);
+            improved = true;
+          }
+        }
+      }
+    }
+
+    // Layer 3: Wireless / three-line table geometric fallback when SLANet_plus severely
+    // under-counted rows or dropped > 20% of recognised OCR boxes.
+    const bool severeDrop =
+        outerRows < (int)(ocrRows * 0.85) ||
+        (ocrBoxes.size() >= 8 && matchedOcr < (int)(ocrBoxes.size() * 0.80));
+    if (!improved && severeDrop) {
+      TableResult wirelessRebuilt;
+      if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
+                                          &wirelessRebuilt)) {
+        result = std::move(wirelessRebuilt);
       }
     }
   }
@@ -899,7 +1058,9 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
   deriveGeometry(structRes.structure, structRes.bbox, &result.colPx, &result.rowPx);
 
   // Drop the leading/trailing empty rows SLANet_plus predicts. Each is a whole <tr>, so
-  // every later row shifts up; the same indices trim the measured row heights.
+  // every later row shifts up; the same indices trim the measured row heights. The
+  // pattern is matched literally (colspan=7, the SLANet_plus layout) to stay aligned
+  // with PaddleX, which also leaves a shorter all-empty row in place.
   const std::string emptyRow = "<tr><td colspan=\"7\"></td></tr>";
   std::vector<int> droppedRows;
   for (size_t p = predHtml.find(emptyRow); p != std::string::npos;) {
@@ -982,6 +1143,35 @@ bool Recognizer::Impl::runStructureOnStrip(const cv::Mat& stripBgr,
   checkCancel(cancel);
   *out = assembleTableResult(stripBgr, structRes, rawCells, stripOcr, "wired_table", cancel,
                              nullptr);
+  return !out->grid.empty() && !out->grid[0].empty();
+}
+
+bool Recognizer::Impl::runStructureOnRowStrip(const cv::Mat& stripBgr,
+                                              const std::vector<OcrBox>& fullOcr, int yTop,
+                                              int yBottom, const std::string& tableCls,
+                                              const std::atomic<bool>* cancel,
+                                              TableResult* out) const {
+  if (!structure || !cell) return false;
+  const int stripW = stripBgr.cols, stripH = stripBgr.rows;
+  std::vector<OcrBox> stripOcr;
+  stripOcr.reserve(fullOcr.size());
+  for (const auto& b : fullOcr) {
+    const double cy = (b.rect.y1 + b.rect.y2) * 0.5;
+    if (cy < (double)yTop || cy >= (double)yBottom) continue;
+    OcrBox nb = b;
+    nb.rect.x1 = std::clamp(b.rect.x1, 0.0, (double)stripW);
+    nb.rect.x2 = std::clamp(b.rect.x2, 0.0, (double)stripW);
+    nb.rect.y1 = std::clamp(b.rect.y1 - yTop, 0.0, (double)stripH);
+    nb.rect.y2 = std::clamp(b.rect.y2 - yTop, 0.0, (double)stripH);
+    for (auto& p : nb.poly) p.y -= yTop;
+    stripOcr.push_back(std::move(nb));
+  }
+
+  StructResult structRes = structure->run(stripBgr);
+  checkCancel(cancel);
+  std::vector<Box> rawCells = cell->detect(stripBgr, 0.3);
+  checkCancel(cancel);
+  *out = assembleTableResult(stripBgr, structRes, rawCells, stripOcr, tableCls, cancel, nullptr);
   return !out->grid.empty() && !out->grid[0].empty();
 }
 

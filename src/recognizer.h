@@ -33,6 +33,11 @@ struct ModelDirs {
   std::string tencentSecretKey;
   std::string tencentRegion;
 
+  // Opt-in capture enhancements: margin crop, dark-mode inversion, deskew, and the
+  // low-confidence re-recognition pass. Off by default because they can change the
+  // recognised text; the Golden Test's references were produced without them.
+  bool enhance = false;
+
   // The GUI keeps one Recognizer alive between runs; a difference in any field means the
   // user changed a model or the backend and the cached models must be rebuilt.
   bool operator==(const ModelDirs& o) const {
@@ -42,7 +47,7 @@ struct ModelDirs {
            cloudToken == o.cloudToken && cloudModel == o.cloudModel &&
            useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
            tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&
-           tencentRegion == o.tencentRegion;
+           tencentRegion == o.tencentRegion && enhance == o.enhance;
   }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };

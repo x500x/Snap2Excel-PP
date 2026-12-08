@@ -159,8 +159,26 @@ struct OcrBox {
 };
 
 // SortQuadBoxes: sort by (y of first point, x of first point), then bubble neighbouring
-// boxes whose first-point y differ by < 10 to the left.
+// boxes whose first-point y differ by less than an adaptive row tolerance to the left.
 inline std::vector<std::vector<cv::Point>> sortQuadBoxes(std::vector<std::vector<cv::Point>> polys) {
+  double rowTol = 10.0;
+  if (polys.size() >= 3) {
+    std::vector<double> heights;
+    heights.reserve(polys.size());
+    for (const auto& poly : polys) {
+      if (poly.empty()) continue;
+      int minY = poly[0].y, maxY = poly[0].y;
+      for (const auto& p : poly) {
+        minY = std::min(minY, p.y);
+        maxY = std::max(maxY, p.y);
+      }
+      if (maxY > minY) heights.push_back((double)(maxY - minY));
+    }
+    if (!heights.empty()) {
+      std::sort(heights.begin(), heights.end());
+      rowTol = std::clamp(heights[heights.size() / 2] * 0.45, 6.0, 25.0);
+    }
+  }
   std::stable_sort(polys.begin(), polys.end(),
                    [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b) {
                      if (a[0].y != b[0].y) return a[0].y < b[0].y;
@@ -169,7 +187,8 @@ inline std::vector<std::vector<cv::Point>> sortQuadBoxes(std::vector<std::vector
   int n = (int)polys.size();
   for (int i = 0; i < n - 1; ++i) {
     for (int j = i; j >= 0; --j) {
-      if (std::abs(polys[j + 1][0].y - polys[j][0].y) < 10 && polys[j + 1][0].x < polys[j][0].x)
+      if ((double)std::abs(polys[j + 1][0].y - polys[j][0].y) < rowTol &&
+          polys[j + 1][0].x < polys[j][0].x)
         std::swap(polys[j], polys[j + 1]);
       else
         break;
@@ -185,12 +204,16 @@ class OcrPipeline {
   // activation tensors are the largest transient in the whole pipeline, so the
   // recognizer's weights must not be resident while it runs.
   OcrPipeline(const std::string& detDir, const std::string& recDir, bool reuseModels = false,
-              EngineOptions detOpt = EngineOptions{}, EngineOptions recOpt = EngineOptions{})
+              EngineOptions detOpt = EngineOptions{}, EngineOptions recOpt = EngineOptions{},
+              int recWorkers = 0, int highResDetLimit = 1440, bool refine = false)
       : detDir_(detDir),
         recDir_(recDir),
         reuseModels_(reuseModels),
         detOpt_(detOpt),
-        recOpt_(recOpt) {}
+        recOpt_(recOpt),
+        recWorkers_(recWorkers),
+        highResDetLimit_(highResDetLimit),
+        refine_(refine) {}
 
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
   // to split a line of text that crossed a drawn column rule in a downscaled scan.
@@ -215,7 +238,7 @@ class OcrPipeline {
       // nearly touch a column rule merge across it. Later stages address original
       // pixels, so only detection needs the extra detail. Ordinary screenshots stay
       // on the PaddleX default; the cap keeps the det activation memory bounded.
-      if (std::max(bgr.rows, bgr.cols) > 1600) det_->config().limitSideLen = 1440;
+      if (std::max(bgr.rows, bgr.cols) > 1600) det_->config().limitSideLen = highResDetLimit_;
       det_->config().thresh = 0.3;
       det_->config().boxThresh = 0.4;
       det_->config().unclipRatio = 1.5;
@@ -230,13 +253,34 @@ class OcrPipeline {
     if (refinePolys) polys = refinePolys(bgr, polys);
     polys = sortQuadBoxes(polys);
 
+    // Compute median text box height to protect narrow single-glyph cells from false
+    // 90-degree vertical rotation in cropByQuad.
+    double medianBoxHeight = 0.0;
+    if (polys.size() >= 3) {
+      std::vector<double> heights;
+      heights.reserve(polys.size());
+      for (const auto& poly : polys) {
+        if (poly.empty()) continue;
+        int minY = poly[0].y, maxY = poly[0].y;
+        for (const auto& p : poly) {
+          minY = std::min(minY, p.y);
+          maxY = std::max(maxY, p.y);
+        }
+        if (maxY > minY) heights.push_back((double)(maxY - minY));
+      }
+      if (!heights.empty()) {
+        std::sort(heights.begin(), heights.end());
+        medianBoxHeight = heights[heights.size() / 2];
+      }
+    }
+
     // Crop every poly, sort crops by aspect ratio, recognize, then map back.
     struct Item { int idx; double ratio; };
     std::vector<Item> order;
     std::vector<cv::Mat> crops(polys.size());
     for (int i = 0; i < (int)polys.size(); ++i) {
-      crops[i] = cropByQuad(bgr, polys[i]);
-      double ratio = (double)crops[i].cols / (double)crops[i].rows;
+      crops[i] = cropByQuad(bgr, polys[i], medianBoxHeight);
+      double ratio = (double)crops[i].cols / (double)std::max(1, crops[i].rows);
       order.push_back({i, ratio});
     }
     std::stable_sort(order.begin(), order.end(),
@@ -253,8 +297,7 @@ class OcrPipeline {
       // than from intra-op threads (which add OMP dispatch overhead per 48-px crop).
       // Each clone is therefore single-threaded, and the number of clones scales with
       // the physical cores.
-      const int cores = recOpt_.threads > 0 ? recOpt_.threads : detectPhysicalCores();
-      const int workers = std::clamp(cores * 2, 1, 8);
+      const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
       EngineOptions opt = recOpt_;
       opt.threads = 1;
       rec_ = std::make_unique<RecModel>(recDir_, opt);
@@ -279,6 +322,24 @@ class OcrPipeline {
         return {};
       }
       for (int k = 0; k < total; ++k) results[order[k].idx] = std::move(ordered[(size_t)k]);
+
+      // Selective high-fidelity refinement for the small tail of low-confidence crops
+      // (typically 3-8% of boxes, capped at 24 per image so latency overhead stays tiny).
+      // Opt-in: the re-recognition can replace a correct low-score reading with a
+      // higher-score wrong one, so it must not run by default.
+      if (refine_) {
+        int refined = 0;
+        for (int i = 0; i < (int)polys.size() && refined < 24; ++i) {
+          if (cancel && cancel->load()) break;
+          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= 0.85) continue;
+          cv::Mat padded = cropByQuadPadded(bgr, polys[(size_t)i], 2, medianBoxHeight);
+          if (padded.empty()) continue;
+          RecModel::Result cand = rec_->recognizeEnhanced(padded);
+          ++refined;
+          if (!cand.text.empty() && cand.score > results[(size_t)i].score + 0.03)
+            results[(size_t)i] = std::move(cand);
+        }
+      }
     }
     if (!reuseModels_) rec_.reset();
 
@@ -307,6 +368,9 @@ class OcrPipeline {
   bool reuseModels_ = false;
   EngineOptions detOpt_;
   EngineOptions recOpt_;
+  int recWorkers_ = 0;
+  int highResDetLimit_ = 1440;
+  bool refine_ = false;
   std::unique_ptr<DetModel> det_;
   std::unique_ptr<RecModel> rec_;
 };
@@ -631,9 +695,21 @@ inline std::vector<CellBox> cellsDetResultsReprocessing(std::vector<CellBox> cel
   return finalResults;
 }
 
-// sort_table_cells_boxes: group into rows (tolerance 10 on y1), sort each row by x1.
+// sort_table_cells_boxes: group into rows using adaptive tolerance on y1, sort each row by x1.
 inline void sortTableCellsBoxes(const std::vector<CellBox>& boxes, std::vector<CellBox>* sorted,
                                 std::vector<int>* flag) {
+  double rowTol = 10.0;
+  if (boxes.size() >= 3) {
+    std::vector<double> heights;
+    heights.reserve(boxes.size());
+    for (const auto& b : boxes) {
+      if (b.y2 > b.y1) heights.push_back(b.y2 - b.y1);
+    }
+    if (!heights.empty()) {
+      std::sort(heights.begin(), heights.end());
+      rowTol = std::clamp(heights[heights.size() / 2] * 0.45, 6.0, 25.0);
+    }
+  }
   std::vector<CellBox> byY = boxes;
   std::stable_sort(byY.begin(), byY.end(), [](const CellBox& a, const CellBox& b) { return a.y1 < b.y1; });
   std::vector<std::vector<CellBox>> rows;
@@ -642,7 +718,7 @@ inline void sortTableCellsBoxes(const std::vector<CellBox>& boxes, std::vector<C
   double currentY = 0;
   for (const auto& box : byY) {
     if (!haveY) { currentRow.push_back(box); currentY = box.y1; haveY = true; }
-    else if (std::fabs(box.y1 - currentY) <= 10) currentRow.push_back(box);
+    else if (std::fabs(box.y1 - currentY) <= rowTol) currentRow.push_back(box);
     else {
       std::stable_sort(currentRow.begin(), currentRow.end(),
                        [](const CellBox& a, const CellBox& b) { return a.x1 < b.x1; });
@@ -701,12 +777,16 @@ inline std::vector<std::map<int, std::vector<int>>> matchTableAndOcr(
     const std::vector<CellBox>& cells, const std::vector<CellBox>& ocrBoxes,
     const std::vector<int>& flags, const std::vector<int>& rowStart) {
   std::vector<std::map<int, std::vector<int>>> allMatched;
+  std::vector<char> claimed(ocrBoxes.size(), 0);
   for (int k = 0; k < (int)flags.size() - 1; ++k) {
     std::map<int, std::vector<int>> matched;
     for (int i = 0; i < flags[k + 1] - flags[k]; ++i) {
       const CellBox& tb = cells[flags[k] + i];
       for (int j = 0; j < (int)ocrBoxes.size(); ++j) {
-        if (computeInter(tb, ocrBoxes[j]) > 0.7) matched[i].push_back(j);
+        if (computeInter(tb, ocrBoxes[j]) > 0.7) {
+          matched[i].push_back(j);
+          claimed[(size_t)j] = 1;
+        }
       }
     }
     int realLen = matched.empty() ? 0 : (matched.rbegin()->first + 1);
@@ -721,6 +801,34 @@ inline std::vector<std::map<int, std::vector<int>>> matchTableAndOcr(
       }
     }
     allMatched.push_back(matched);
+  }
+
+  // Center-point fallback for OCR boxes that straddled a border (< 0.7 area inside any
+  // single cell) so narrow digits and single characters are not silently dropped.
+  for (int j = 0; j < (int)ocrBoxes.size(); ++j) {
+    if (claimed[(size_t)j]) continue;
+    const double cx = (ocrBoxes[(size_t)j].x1 + ocrBoxes[(size_t)j].x2) * 0.5;
+    const double cy = (ocrBoxes[(size_t)j].y1 + ocrBoxes[(size_t)j].y2) * 0.5;
+    int bestK = -1, bestI = -1;
+    double bestScore = 0.0;
+    for (int k = 0; k < (int)flags.size() - 1; ++k) {
+      for (int i = 0; i < flags[k + 1] - flags[k]; ++i) {
+        const CellBox& tb = cells[(size_t)(flags[k] + i)];
+        const bool centerIn = (cx >= tb.x1 && cx <= tb.x2 && cy >= tb.y1 && cy <= tb.y2);
+        const double cov = computeInter(tb, ocrBoxes[(size_t)j]);
+        if (!centerIn && cov <= 0.35) continue;
+        const double score = (centerIn ? 1.0 : 0.0) + cov;
+        if (score > bestScore) {
+          bestScore = score;
+          bestK = k;
+          bestI = i;
+        }
+      }
+    }
+    if (bestK >= 0 && bestI >= 0) {
+      allMatched[(size_t)bestK][bestI].push_back(j);
+      claimed[(size_t)j] = 1;
+    }
   }
   return allMatched;
 }
@@ -738,8 +846,7 @@ inline std::string getHtmlResult(const std::vector<std::map<int, std::vector<int
     if (tag.find("</td>") != std::string::npos) {
       if (tag == "<td></td>") predHtml += "<td>";
       auto it = matchedIndex.find(tdIndex);
-      if (it != matchedIndex.end()) {
-        if (it->second.empty()) continue;
+      if (it != matchedIndex.end() && !it->second.empty()) {
         bool bWith = false;
         const std::string& firstContent = ocrTexts[it->second[0]];
         if (firstContent.find("<b>") != std::string::npos && it->second.size() > 1) {
