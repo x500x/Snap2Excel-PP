@@ -754,7 +754,26 @@ inline std::string ocrNormalizeCell(const std::string& in) {
   };
   replaceAll(t, " \xEF\xBC\x88", "\xEF\xBC\x88");  // " （" -> "（"
   replaceAll(t, "\xEF\xBC\x89 ", "\xEF\xBC\x89");  // "） " -> "）"
-  return t;
+
+  // "摘要/对手" -> "摘要 / 对手" but keep ASCII-adjacent forms like "柜面/ATM".
+  std::string u;
+  u.reserve(t.size() + 8);
+  for (size_t i = 0; i < t.size(); ++i) {
+    const unsigned char c = (unsigned char)t[i];
+    if (c == '/' && i > 0 && i + 1 < t.size() && (unsigned char)t[i - 1] >= 0x80 &&
+        (unsigned char)t[i + 1] >= 0x80) {
+      u += " / ";
+    } else {
+      u.push_back((char)c);
+    }
+  }
+  // A leading space before a sub-field label becomes a line break (as in the source
+  // layout): "...月付） 附言：..." -> "...月付）\n附言：...".
+  replaceAll(u, " \xE9\x99\x84\xE8\xA8\x80", "\n\xE9\x99\x84\xE8\xA8\x80");  // 附言
+  replaceAll(u, " \xE5\xA4\x87\xE6\xB3\xA8", "\n\xE5\xA4\x87\xE6\xB3\xA8");  // 备注
+  replaceAll(u, " \xE6\x88\xB7\xE5\x8F\xB7", "\n\xE6\x88\xB7\xE5\x8F\xB7");  // 户号
+  replaceAll(u, " \xE8\xB4\xA6\xE5\x8F\xB7", "\n\xE8\xB4\xA6\xE5\x8F\xB7");  // 账号
+  return u;
 }
 
 }  // namespace pdf_merge_detail
