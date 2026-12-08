@@ -140,13 +140,53 @@ constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
 // Legacy registry value from earlier versions; read once for migration and removed on save.
 constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
 constexpr const wchar_t* kAutoCopyTsvValue = L"AutoCopyTsv";
+constexpr const wchar_t* kEnhanceValue = L"Enhance";
+constexpr const wchar_t* kXlsxSmartTypesValue = L"XlsxSmartTypes";
+constexpr const wchar_t* kXlsxVisualStyleValue = L"XlsxVisualStyle";
+constexpr const wchar_t* kCloseActionValue = L"CloseAction";
+constexpr const wchar_t* kThemeModeValue = L"ThemeMode";
+constexpr const wchar_t* kModelCachePolicyValue = L"ModelCachePolicy";
+constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
 
-// Hit-test target IDs inside the Settings (快捷键设置) modal.
+enum SettingsTab {
+  kSettingsTabRecognition = 0,
+  kSettingsTabShortcuts = 1,
+  kSettingsTabGeneral = 2,
+  kSettingsTabCount = 3,
+};
+
+enum CloseActionMode {
+  kCloseAsk = 0,
+  kCloseMinimizeToTray = 1,
+  kCloseExitDirect = 2,
+};
+
+enum ThemeModeSetting {
+  kThemeFollowSystem = 0,
+  kThemeLight = 1,
+  kThemeDark = 2,
+};
+
+enum ModelCachePolicy {
+  kModelCacheReleaseNow = 0,
+  kModelCacheIdle5Min = 1,
+  kModelCacheKeepResident = 2,
+};
+
+// Hit-test target IDs inside the Settings (设置) modal.
 constexpr int kSetHitNone = 0;
 constexpr int kSetHitClose = 1;
 constexpr int kSetHitDone = 2;
 constexpr int kSetHitResetAll = 3;
 constexpr int kSetHitAutoCopyTsv = 4;
+constexpr int kSetHitEnhance = 5;
+constexpr int kSetHitXlsxSmartTypes = 6;
+constexpr int kSetHitXlsxVisualStyle = 7;
+constexpr int kSetHitAutoCheckUpdate = 8;
+constexpr int kSetHitTabBase = 50;          // 50..52: left nav tabs
+constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
+constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
+constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
 constexpr int kSetHitFieldBase = 100;
 constexpr int kSetHitClearBase = 200;
 
@@ -215,6 +255,8 @@ constexpr int kCtrlTableZoomOut = 131;
 constexpr int kCtrlTableZoomFit = 132;
 constexpr int kCtrlTableZoom100 = 133;
 constexpr int kCtrlTableZoomIn = 134;
+constexpr int kCtrlToggleEnhance = 135;
+constexpr int kCtrlToggleAutoCopy = 136;
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -560,7 +602,7 @@ int defaultChoiceIndex(const ModelChoice* items, int count) {
 // ---------------------------------------------------------------------------
 // UI Control Model & State
 // ---------------------------------------------------------------------------
-enum class CtrlKind { Button, Combo, Edit };
+enum class CtrlKind { Button, Combo, Edit, Toggle };
 enum class BtnVariant { Standard, Accent, Subtle, Danger };
 enum class IconKind {
   None,
@@ -588,6 +630,8 @@ enum class IconKind {
   TrayMinimize,
   PowerExit,
   Spreadsheet,
+  Sliders,
+  Keyboard,
 };
 
 struct ExportOptionMeta {
@@ -651,6 +695,7 @@ struct Layout {
   D2D1_RECT_F capMin{}, capMax{}, capClose{};
   D2D1_RECT_F sidebar{};
   D2D1_RECT_F modelCard{};
+  float modelOptionsDividerY = 0.0f;
   D2D1_RECT_F infoBar{};
   D2D1_RECT_F previewCard{};
   D2D1_RECT_F previewHeader{};
@@ -781,6 +826,13 @@ struct AppState {
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
   bool autoCopyTsv = false;               // copy table as TSV automatically after recognition
+  bool enhance = false;                   // capture enhancements (crop/invert/deskew/re-rec)
+  bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
+  bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
+  int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
+  int themeMode = kThemeFollowSystem;     // 0=system, 1=light, 2=dark
+  int modelCachePolicy = kModelCacheIdle5Min;  // 0=release immediately, 1=5 min, 2=resident
+  bool autoCheckUpdate = true;            // check GitHub updates automatically on startup
   bool showExportDialogAfterRun = false;  // hotkey flow: open export chooser modal on done
   bool hotkeyTriggeredFromTray = false;   // true if main window was hidden/minimized on hotkey
   bool firstTrayTipShown = false;
@@ -811,17 +863,35 @@ struct AppState {
   D2D1_RECT_F popupConfirmBtn{};
   D2D1_RECT_F popupOptionRects[kExportOptionCount]{};
 
-  // Settings (快捷键设置) modal.
+  // Settings (设置) modal with left navigation categories.
   bool settingsOpen = false;
+  int settingsTab = kSettingsTabRecognition;
   int capturingSlot = -1;          // >= 0: armed to capture shortcut for this ShortcutId
   UINT capturingMods = 0;          // live held modifiers while capturing
   std::wstring hotkeyError;        // inline validation message
   int settingsHot = kSetHitNone;
   int settingsDown = kSetHitNone;
   D2D1_RECT_F settingsRect{};
+  float settingsNavRight = 0.0f;
+  float settingsFooterTop = 0.0f;
+  D2D1_RECT_F settingsTabRects[kSettingsTabCount]{};
+  // Tab 0: 识别与导出
+  D2D1_RECT_F settingsEnhanceRect{};
   D2D1_RECT_F settingsAutoCopyRect{};
+  D2D1_RECT_F settingsXlsxSmartRect{};
+  D2D1_RECT_F settingsXlsxStyleRect{};
+  // Tab 1: 快捷键
   D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
   D2D1_RECT_F settingsClearRects[kShortcutCount]{};
+  // Tab 2: 常规
+  D2D1_RECT_F settingsCloseCardRect{};
+  D2D1_RECT_F settingsCloseSegRects[3]{};
+  D2D1_RECT_F settingsThemeCardRect{};
+  D2D1_RECT_F settingsThemeSegRects[3]{};
+  D2D1_RECT_F settingsCacheCardRect{};
+  D2D1_RECT_F settingsCacheSegRects[3]{};
+  D2D1_RECT_F settingsAutoUpdateRect{};
+  // Shared footer/header buttons
   D2D1_RECT_F settingsResetBtn{};
   D2D1_RECT_F settingsDoneBtn{};
   D2D1_RECT_F settingsCloseBtn{};
@@ -954,6 +1024,9 @@ void executeExportDialogOption(int idx);
 void showTrayBalloon(const std::wstring& title, const std::wstring& msg);
 void applyPopupBackdrop();
 void createResultPopupWindow();
+void saveHotkeySettings();
+void applyModelCachePolicyAfterRun();
+void applyThemeMode(int mode, bool persist);
 
 // ---------------------------------------------------------------------------
 // OLE IDropTarget for Real-Time Fluent Drag-Over Feedback
@@ -1644,6 +1717,41 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       sw * 0.85f, st);
       break;
     }
+    case IconKind::Sliders: {
+      // Three horizontal Fluent adjustment sliders with circular thumbs.
+      const float r = std::max(1.8f, h * 0.22f);
+      const float ys[3] = {cy - h * 0.56f, cy, cy + h * 0.56f};
+      const float ks[3] = {cx - h * 0.26f, cx + h * 0.30f, cx - h * 0.08f};
+      const float xL = cx - h * 0.82f;
+      const float xR = cx + h * 0.82f;
+      for (int i = 0; i < 3; ++i) {
+        if (ks[i] - r > xL) {
+          g->dc->DrawLine(D2D1::Point2F(xL, ys[i]), D2D1::Point2F(ks[i] - r, ys[i]), g->brush, sw,
+                          st);
+        }
+        if (ks[i] + r < xR) {
+          g->dc->DrawLine(D2D1::Point2F(ks[i] + r, ys[i]), D2D1::Point2F(xR, ys[i]), g->brush, sw,
+                          st);
+        }
+        g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ks[i], ys[i]), r, r), g->brush, sw);
+      }
+      break;
+    }
+    case IconKind::Keyboard: {
+      // Clean Fluent keyboard outline with two key rows and a spacebar.
+      D2D1_RECT_F box = D2D1::RectF(cx - h * 0.86f, cy - h * 0.58f, cx + h * 0.86f, cy + h * 0.58f);
+      g->dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.2f, 2.2f), g->brush, sw, st);
+      const float row1 = cy - h * 0.18f;
+      const float row2 = cy + h * 0.24f;
+      for (int k = -2; k <= 2; ++k) {
+        float kx = cx + (float)k * h * 0.28f;
+        g->dc->DrawLine(D2D1::Point2F(kx - h * 0.05f, row1), D2D1::Point2F(kx + h * 0.05f, row1),
+                        g->brush, sw * 1.15f, st);
+      }
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.42f, row2), D2D1::Point2F(cx + h * 0.42f, row2),
+                      g->brush, sw, st);
+      break;
+    }
     default:
       break;
   }
@@ -1725,6 +1833,14 @@ void initControls() {
     return v && *v ? utf8ToWide(v) : std::wstring();
   };
 
+  auto addToggle = [&](int id, const wchar_t* label, const wchar_t* tip) {
+    Ctrl c{};
+    c.id = id;
+    c.kind = CtrlKind::Toggle;
+    c.label = label;
+    c.tooltip = tip;
+    g->controls.push_back(std::move(c));
+  };
   auto setTip = [&](int id, const wchar_t* tip) {
     if (Ctrl* c = findCtrl(id)) c->tooltip = tip;
   };
@@ -1735,7 +1851,7 @@ void initControls() {
   addBtn(kCtrlSettings, L"", BtnVariant::Subtle, IconKind::Settings);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
-  setTip(kCtrlSettings, L"快捷键设置");
+  setTip(kCtrlSettings, L"设置");
   setTip(kCtrlCheckUpdate, L"检查 GitHub 更新 (v" APP_VERSION_W L")");
   setTip(kCtrlAbout, L"打开 GitHub 仓库");
   setTip(kCtrlPinToggle, L"窗口置顶");
@@ -1763,6 +1879,10 @@ void initControls() {
     addEdit(kCtrlTencentKeyEdit, L"腾讯云 SecretKey", key, L"SecretKey", true, true);
   }
   addBtn(kCtrlTencentSave, L"保存腾讯云密钥", BtnVariant::Subtle, IconKind::Check);
+  addToggle(kCtrlToggleEnhance, L"图像增强",
+            L"去留白、暗色反色、纠偏与低置信度重识别（暗色/倾斜/彩色线截图推荐）");
+  addToggle(kCtrlToggleAutoCopy, L"自动复制 TSV",
+            L"识别完成后自动将表格复制到剪贴板，可直接粘贴到 Excel / WPS");
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
   addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
@@ -1817,6 +1937,17 @@ void syncControlStates() {
   const bool multiTables = g->tables.size() > 1;
   setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
   setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
+  setState(kCtrlToggleEnhance, !g->busy && !tencent, true);
+  if (Ctrl* enh = findCtrl(kCtrlToggleEnhance)) {
+    enh->checked = g->enhance;
+    enh->tooltip =
+        tencent ? L"腾讯云模式由云端直接处理，不适用本地图像增强"
+                : L"去留白、暗色反色、纠偏与低置信度重识别（暗色/倾斜/彩色线截图推荐）";
+  }
+  setState(kCtrlToggleAutoCopy, !g->busy, true);
+  if (Ctrl* ac = findCtrl(kCtrlToggleAutoCopy)) {
+    ac->checked = g->autoCopyTsv;
+  }
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
@@ -1915,7 +2046,7 @@ void layoutUI() {
   if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
     c->rect = D2D1::RectF(sx + halfW + 8.0f, y, sx + sw, y + 36.0f);
   }
-  y += 36.0f + 16.0f;
+  y += 36.0f + 14.0f;
 
   const float cardTop = y;
   const float innerX = sx + 12.0f;
@@ -1923,32 +2054,32 @@ void layoutUI() {
   float cy = cardTop + 34.0f;
 
   auto placeCombo = [&](int id) {
-    cy += 20.0f;
-    if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
-    cy += 34.0f + 8.0f;
+    cy += 18.0f;
+    if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
+    cy += 32.0f + 6.0f;
   };
   const bool paddleCloud = sourceIsPaddleCloud();
   const bool tencent = sourceIsTencent();
 
   auto placeEdit = [&](int id) {
-    cy += 20.0f;
-    if (Ctrl* e = findCtrl(id)) e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 34.0f);
-    cy += 34.0f + 8.0f;
+    cy += 18.0f;
+    if (Ctrl* e = findCtrl(id)) e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
+    cy += 32.0f + 6.0f;
   };
 
   placeCombo(kCtrlComboSource);
   if (paddleCloud) {
     placeEdit(kCtrlCloudTokenEdit);
     if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
-      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
-    cy += 32.0f + 8.0f;
+      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+    cy += 30.0f + 6.0f;
   }
   if (tencent) {
     placeEdit(kCtrlTencentIdEdit);
     placeEdit(kCtrlTencentKeyEdit);
     if (Ctrl* b = findCtrl(kCtrlTencentSave))
-      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
-    cy += 32.0f + 8.0f;
+      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+    cy += 30.0f + 6.0f;
   }
   if (!tencent) placeCombo(kCtrlComboStruct);
   if (!paddleCloud && !tencent) {
@@ -1956,10 +2087,22 @@ void layoutUI() {
     placeCombo(kCtrlComboRec);
   }
 
-  if (Ctrl* c = findCtrl(kCtrlResetModels)) {
-    c->rect = D2D1::RectF(innerX, cy + 2.0f, innerX + innerW, cy + 32.0f);
+  // Hairline divider + quick recognition toggles right inside the card.
+  g->layout.modelOptionsDividerY = cy + 3.0f;
+  cy += 9.0f;
+  if (Ctrl* c = findCtrl(kCtrlToggleEnhance)) {
+    c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
   }
-  cy += 32.0f + 8.0f;
+  cy += 28.0f + 2.0f;
+  if (Ctrl* c = findCtrl(kCtrlToggleAutoCopy)) {
+    c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
+  }
+  cy += 28.0f + 6.0f;
+
+  if (Ctrl* c = findCtrl(kCtrlResetModels)) {
+    c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+  }
+  cy += 30.0f + 8.0f;
   g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cy);
 
   const float bottomGroupH = 42.0f + 10.0f + 36.0f + 8.0f + 36.0f;
@@ -2113,42 +2256,55 @@ void layoutModals() {
                                         btnRight - minW - bGap, btnBottom);
   }
 
-  // Settings dialog: clamp to leave a margin so it always fits the window.
+  // Settings dialog: WinUI 3 two-pane Fluent layout (left nav rail + right content pane).
   {
-    const float setW = std::min(620.0f, W - 40.0f);
-    const float setH = std::min(576.0f, H - 40.0f);
+    const float setW = std::min(744.0f, W - 40.0f);
+    const float setH = std::min(568.0f, H - 40.0f);
     const float scx = W * 0.5f, scy = H * 0.5f;
     D2D1_RECT_F& sr = g->settingsRect;
     sr = D2D1::RectF(scx - setW * 0.5f, scy - setH * 0.5f, scx + setW * 0.5f, scy + setH * 0.5f);
-    const float L = sr.left, T = sr.top, R = sr.right;
+    const float L = sr.left, T = sr.top, R = sr.right, B = sr.bottom;
+    const float footerH = 60.0f;
+    const float footerTop = B - footerH;
+    const float navW = 166.0f;
+    const float navR = L + navW;
+    g->settingsNavRight = navR;
+    g->settingsFooterTop = footerTop;
+
     g->settingsCloseBtn = D2D1::RectF(R - 40.0f, T + 12.0f, R - 12.0f, T + 40.0f);
-    g->settingsResetBtn =
-        D2D1::RectF(L + 24.0f, sr.bottom - 50.0f, L + 136.0f, sr.bottom - 16.0f);
-    g->settingsDoneBtn =
-        D2D1::RectF(R - 116.0f, sr.bottom - 50.0f, R - 24.0f, sr.bottom - 16.0f);
+    g->settingsResetBtn = D2D1::RectF(L + 24.0f, B - 47.0f, L + 156.0f, B - 13.0f);
+    g->settingsDoneBtn = D2D1::RectF(R - 116.0f, B - 47.0f, R - 24.0f, B - 13.0f);
 
-    const float fieldL = L + 244.0f;
-    const float fieldR = R - 24.0f;
+    // Left navigation rail items
+    for (int i = 0; i < kSettingsTabCount; ++i) {
+      float ty = T + 62.0f + (float)i * 42.0f;
+      g->settingsTabRects[i] = D2D1::RectF(L + 12.0f, ty, navR - 12.0f, ty + 38.0f);
+    }
 
-    // Row 0: Global hotkey
-    const float gTop = T + 96.0f;
+    const float contentL = navR + 24.0f;
+    const float contentR = R - 24.0f;
+
+    // Tab 0: 识别与导出
+    g->settingsEnhanceRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
+    g->settingsAutoCopyRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
+    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 258.0f, contentR, T + 314.0f);
+    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 322.0f, contentR, T + 378.0f);
+
+    // Tab 1: 快捷键
+    const float fieldL = contentL + 196.0f;
+    const float fieldR = contentR;
+    const float gTop = T + 94.0f;
     const float gH = 34.0f;
     g->settingsFieldRects[kScGlobalClipboard] = D2D1::RectF(fieldL, gTop, fieldR, gTop + gH);
     g->settingsClearRects[kScGlobalClipboard] =
         D2D1::RectF(fieldR - 28.0f, gTop + 5.0f, fieldR - 4.0f, gTop + 29.0f);
 
-    // Auto-copy TSV toggle row below global hotkey status line
-    const float autoTop = T + 160.0f;
-    const float autoH = 36.0f;
-    g->settingsAutoCopyRect = D2D1::RectF(L + 24.0f, autoTop, R - 24.0f, autoTop + autoH);
-
-    // Rows 1..kShortcutCount-1: In-app shortcuts
-    const float listTop = T + 238.0f;
-    const float listBot = sr.bottom - 66.0f;
+    const float listTop = T + 196.0f;
+    const float listBot = footerTop - 14.0f;
     const int inAppCount = kShortcutCount - 1;
     const float availH = std::max(140.0f, listBot - listTop);
-    const float rowStep = std::min(38.0f, availH / (float)inAppCount);
-    const float rowH = std::min(32.0f, std::max(24.0f, rowStep - 6.0f));
+    const float rowStep = std::min(40.0f, availH / (float)inAppCount);
+    const float rowH = std::min(32.0f, std::max(24.0f, rowStep - 8.0f));
     for (int i = 1; i < kShortcutCount; ++i) {
       float ry = listTop + (float)(i - 1) * rowStep;
       g->settingsFieldRects[i] = D2D1::RectF(fieldL, ry, fieldR, ry + rowH);
@@ -2156,6 +2312,25 @@ void layoutModals() {
       g->settingsClearRects[i] =
           D2D1::RectF(fieldR - 28.0f, cy - 12.0f, fieldR - 4.0f, cy + 12.0f);
     }
+
+    // Tab 2: 常规 (segmented cards + update toggle)
+    auto layoutSegCard = [&](D2D1_RECT_F& card, D2D1_RECT_F segs[3], float top, float totalW) {
+      card = D2D1::RectF(contentL, top, contentR, top + 62.0f);
+      const float trackR = card.right - 14.0f;
+      const float trackL = trackR - totalW;
+      const float midY = (card.top + card.bottom) * 0.5f;
+      const float segTop = midY - 15.0f;
+      const float segBot = midY + 15.0f;
+      const float segW = (totalW - 6.0f) / 3.0f;
+      for (int k = 0; k < 3; ++k) {
+        float x0 = trackL + 3.0f + (float)k * segW;
+        segs[k] = D2D1::RectF(x0, segTop + 2.0f, x0 + segW, segBot - 2.0f);
+      }
+    };
+    layoutSegCard(g->settingsCloseCardRect, g->settingsCloseSegRects, T + 96.0f, 246.0f);
+    layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 166.0f, 216.0f);
+    layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 270.0f, 228.0f);
+    g->settingsAutoUpdateRect = D2D1::RectF(contentL, T + 340.0f, contentR, T + 396.0f);
   }
 }
 
@@ -2913,7 +3088,7 @@ void openImageDialog() {
 
 // Writes every detected table: one worksheet per table, or the single-sheet writer when
 // there is only one (keeps the Golden-equivalent output path).
-bool writeAllTablesXlsx(const std::wstring& path) {
+bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false) {
   if (g->tables.empty()) return false;
   std::vector<tr::SheetLayout> layouts;
   layouts.reserve(g->tables.size());
@@ -2926,11 +3101,13 @@ bool writeAllTablesXlsx(const std::wstring& path) {
     sheets.push_back(
         {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i]});
   }
+  const tr::XlsxOptions opt =
+      useDefaultOptions ? tr::XlsxOptions{} : tr::XlsxOptions{g->xlsxSmartTypes, g->xlsxVisualStyle};
   if (sheets.size() == 1)
     tr::writeXlsx(wideToUtf8(path), g->tables[0].grid, "Sheet1", &g->tables[0].spans,
-                  &layouts[0]);
+                  &layouts[0], opt);
   else
-    tr::writeXlsxMultiSheet(wideToUtf8(path), sheets);
+    tr::writeXlsxMultiSheet(wideToUtf8(path), sheets, opt);
   return true;
 }
 
@@ -3006,6 +3183,7 @@ void startRecognition() {
 
   std::string structId, detId, recId;
   tr::ModelDirs dirs;
+  dirs.enhance = g->enhance;
   if (!tencent) {
     structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
     detId = wideToUtf8(selDir(kCtrlComboDet, g_config.det));
@@ -3292,12 +3470,18 @@ void paintSidebarSurface() {
   const D2D1_RECT_F& mc = g->layout.modelCard;
   fillRound(mc, kRadiusCard, g->theme.cardFill);
   strokeRound(mc, kRadiusCard, 1.0f, g->theme.cardStroke);
-  drawText(L"模型配置", g->fmtSection,
+  drawText(L"识别配置", g->fmtSection,
            D2D1::RectF(mc.left + 12.0f, mc.top + 8.0f, mc.right - 12.0f, mc.top + 32.0f),
            g->theme.textPrimary);
   setBrush(g->theme.divider);
   g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, mc.top + 34.0f),
                   D2D1::Point2F(mc.right - 12.0f, mc.top + 34.0f), g->brush, 1.0f);
+  if (g->layout.modelOptionsDividerY > mc.top + 40.0f &&
+      g->layout.modelOptionsDividerY < mc.bottom - 10.0f) {
+    g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, g->layout.modelOptionsDividerY),
+                    D2D1::Point2F(mc.right - 12.0f, g->layout.modelOptionsDividerY), g->brush,
+                    1.0f);
+  }
 }
 
 void paintInfoBar() {
@@ -4120,6 +4304,48 @@ void paintControls() {
     const D2D1_RECT_F& r = c.rect;
     if (r.right <= r.left || r.bottom <= r.top) continue;
 
+    if (c.kind == CtrlKind::Toggle) {
+      if (c.enabled && (c.hoverAnim > 0.005f || c.down)) {
+        D2D1_COLOR_F rowBg =
+            c.down ? g->theme.subtlePressed
+                   : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover, c.hoverAnim);
+        fillRound(r, kRadiusCtrl, rowBg);
+      }
+      const float swW = 34.0f;
+      const float swH = 18.0f;
+      const float swR = r.right - 4.0f;
+      const float swL = swR - swW;
+      const float midY = (r.top + r.bottom) * 0.5f;
+      const D2D1_RECT_F track = D2D1::RectF(swL, midY - swH * 0.5f, swR, midY + swH * 0.5f);
+
+      drawText(c.label, g->fmtBody,
+               D2D1::RectF(r.left + 4.0f, r.top, swL - 8.0f, r.bottom),
+               c.enabled ? g->theme.textPrimary : g->theme.textDisabled);
+
+      if (c.checked) {
+        D2D1_COLOR_F tf =
+            !c.enabled
+                ? g->theme.ctrlDisabled
+                : (c.down ? g->theme.accentPressed
+                          : lerpColor(g->theme.accent, g->theme.accentHover, c.hoverAnim));
+        fillRound(track, swH * 0.5f, tf);
+        setBrush(c.enabled ? g->theme.textOnAccent : g->theme.textDisabled);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swR - 9.0f, midY), 5.5f, 5.5f), g->brush);
+      } else {
+        D2D1_COLOR_F tf =
+            !c.enabled
+                ? g->theme.ctrlDisabled
+                : (c.down ? g->theme.ctrlPressed
+                          : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim));
+        fillRound(track, swH * 0.5f, tf);
+        strokeRound(track, swH * 0.5f, 1.0f, g->theme.ctrlStroke);
+        setBrush(!c.enabled ? g->theme.textDisabled
+                            : (c.hot ? g->theme.textPrimary : g->theme.textSecondary));
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 9.0f, midY), 5.5f, 5.5f), g->brush);
+      }
+      continue;
+    }
+
     if (c.kind == CtrlKind::Edit) {
       drawText(c.captionLabel, g->fmtCaption,
                D2D1::RectF(r.left + 2.0f, r.top - 20.0f, r.right, r.top - 2.0f),
@@ -4699,151 +4925,89 @@ void paintSettings() {
   if (!g->settingsOpen) return;
   const D2D1_RECT_F& d = g->settingsRect;
   const float L = d.left, T = d.top, R = d.right;
+  const float navR = g->settingsNavRight;
+  const float footerTop = g->settingsFooterTop;
+  const float contentL = navR + 24.0f;
+  const float contentR = R - 24.0f;
 
   paintModalSurface(d, g->settingsCloseBtn, g->settingsHot == kSetHitClose,
-                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose, 62.0f);
+                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose, 60.0f);
 
-  drawText(L"快捷键设置", g->fmtDialogTitle,
-           D2D1::RectF(L + 24.0f, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
-  drawText(L"点击输入框录制组合键；留空即关闭，设置不冲突的组合键即生效。", g->fmtCaption,
-           D2D1::RectF(L + 24.0f, T + 44.0f, R - 24.0f, T + 62.0f), g->theme.textTertiary);
-
-  auto paintShortcutRow = [&](int idx) {
-    const D2D1_RECT_F& fld = g->settingsFieldRects[idx];
-    const D2D1_RECT_F& clr = g->settingsClearRects[idx];
-    const ShortcutBinding& sc = g->shortcuts[idx];
-    const bool capturing = (g->capturingSlot == idx);
-    const bool fieldHot = (g->settingsHot == kSetHitFieldBase + idx);
-    const bool clearHot = (g->settingsHot == kSetHitClearBase + idx);
-    const bool clearDown = clearHot && (g->settingsDown == kSetHitClearBase + idx);
-    const bool globalConflict = (idx == kScGlobalClipboard && !sc.empty() && !g->hotkeyRegistered);
-
-    drawText(kShortcutMeta[idx].label, g->fmtBody,
-             D2D1::RectF(L + 24.0f, fld.top, fld.left - 12.0f, fld.bottom),
-             g->theme.textPrimary);
-
-    D2D1_COLOR_F fill = capturing
-                            ? g->theme.accentSubtle
-                            : (sc.empty() ? (fieldHot ? g->theme.ctrlHover : g->theme.ctrlDisabled)
-                                          : ((fieldHot || clearHot) ? g->theme.ctrlHover
-                                                                    : g->theme.ctrlFill));
-    D2D1_COLOR_F stroke = capturing ? g->theme.accent
-                                    : (globalConflict ? g->theme.warnAccent : g->theme.ctrlStroke);
-    fillRound(fld, kRadiusCtrl, fill);
-    strokeRound(fld, kRadiusCtrl, capturing ? 1.6f : 1.0f, stroke);
-    if (!capturing && !sc.empty()) {
-      setBrush(g->theme.ctrlStrokeBottom);
-      g->dc->DrawLine(D2D1::Point2F(fld.left + 5.0f, fld.bottom - 0.5f),
-                      D2D1::Point2F(fld.right - 5.0f, fld.bottom - 0.5f), g->brush, 1.0f);
-    }
-
-    const float fldMidY = (fld.top + fld.bottom) * 0.5f;
-    if (capturing) {
-      std::vector<std::wstring> held = hotkeyTokens(g->capturingMods, 0);
-      if (!held.empty()) {
-        float endX =
-            paintKeycapRow(held, fld.left + 10.0f, fldMidY, fld.right - 84.0f, true, false);
-        drawText(L"+ 按主键…", g->fmtCaption,
-                 D2D1::RectF(endX + 6.0f, fld.top, fld.right - 10.0f, fld.bottom),
-                 g->theme.accent);
-      } else {
-        drawText(kShortcutMeta[idx].isGlobal ? L"请按下组合键（如 Ctrl + Shift + V）…"
-                                             : L"请按下快捷键（Backspace 清空）…",
-                 g->fmtCaption,
-                 D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 12.0f, fld.bottom),
-                 g->theme.accent);
-      }
-    } else if (sc.empty()) {
-      drawText(L"未设置（已关闭）", g->fmtCaption,
-               D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 72.0f, fld.bottom),
-               g->theme.textTertiary);
-      if (fieldHot) {
-        drawText(L"点击录制", g->fmtCaption,
-                 D2D1::RectF(fld.right - 64.0f, fld.top, fld.right - 10.0f, fld.bottom),
-                 g->theme.accent);
-      }
-    } else {
-      std::vector<std::wstring> tokens = hotkeyTokens(sc.mods, sc.vk);
-      float endX = paintKeycapRow(tokens, fld.left + 10.0f, fldMidY, clr.left - 8.0f, false,
-                                  globalConflict);
-      if (fieldHot && clr.left - endX > 64.0f) {
-        drawText(L"点击修改", g->fmtCaption,
-                 D2D1::RectF(clr.left - 62.0f, fld.top, clr.left - 6.0f, fld.bottom),
-                 g->theme.accent);
-      }
-      // Inline clear (×) button to leave the shortcut empty (disabled).
-      if (clearHot) {
-        fillRound(clr, 4.0f, clearDown ? g->theme.ctrlPressed : g->theme.ctrlFill);
-      }
-      float cx = (clr.left + clr.right) * 0.5f;
-      float cy = (clr.top + clr.bottom) * 0.5f;
-      float s = 4.0f;
-      setBrush(clearHot ? g->theme.textPrimary : g->theme.textTertiary);
-      g->dc->DrawLine(D2D1::Point2F(cx - s, cy - s), D2D1::Point2F(cx + s, cy + s), g->brush,
-                      1.3f, g->roundStroke);
-      g->dc->DrawLine(D2D1::Point2F(cx + s, cy - s), D2D1::Point2F(cx - s, cy + s), g->brush,
-                      1.3f, g->roundStroke);
-    }
-  };
-
-  // --- Global hotkey section ---
-  drawText(L"全局快捷键", g->fmtSection, D2D1::RectF(L + 24.0f, T + 70.0f, L + 140.0f, T + 90.0f),
-           g->theme.textPrimary);
-  drawText(L"在任意窗口可用，支持后台托盘", g->fmtCaption,
-           D2D1::RectF(L + 114.0f, T + 71.0f, R - 24.0f, T + 90.0f), g->theme.textTertiary);
-  paintShortcutRow(kScGlobalClipboard);
-
-  // Status / validation line below the global hotkey row
+  // Subtle recessed left navigation rail surface (clipped to modal top-left corner).
   {
-    D2D1_COLOR_F dotCol = g->theme.textTertiary;
-    D2D1_COLOR_F txtCol = g->theme.textTertiary;
-    std::wstring statusMsg;
-    if (!g->hotkeyError.empty()) {
-      dotCol = txtCol = g->theme.errorAccent;
-      statusMsg = g->hotkeyError;
-    } else if (g->capturingSlot >= 0) {
-      dotCol = txtCol = g->theme.accent;
-      statusMsg = L"正在录制：按下新快捷键，Esc 取消，Backspace / Delete 清空（关闭）";
-    } else if (g->shortcuts[kScGlobalClipboard].empty()) {
-      dotCol = txtCol = g->theme.textTertiary;
-      statusMsg = L"全局快捷键已留空（已关闭）";
-    } else if (g->hotkeyRegistered) {
-      dotCol = g->theme.successAccent;
-      txtCol = g->theme.textSecondary;
-      statusMsg = L"全局快捷键已生效 — 后台运行时也可一键识别剪贴板表格";
-    } else {
-      dotCol = txtCol = g->theme.warnAccent;
-      statusMsg = L"全局快捷键冲突（已被其他程序占用），未生效 — 请更换或清空";
-    }
-    const float sy = T + 146.0f;
-    setBrush(dotCol);
-    g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(L + 29.0f, sy), 3.5f, 3.5f), g->brush);
-    drawText(statusMsg, g->fmtCaption, D2D1::RectF(L + 40.0f, sy - 10.0f, R - 24.0f, sy + 10.0f),
-             txtCol);
+    D2D1_COLOR_F railFill = g->dark ? rgba(31, 31, 33, 0.99f) : rgba(246, 246, 248, 0.99f);
+    g->dc->PushAxisAlignedClip(D2D1::RectF(L, T, navR, footerTop),
+                               D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    fillRound(d, kRadiusModal, railFill);
+    g->dc->PopAxisAlignedClip();
+    strokeRound(d, kRadiusModal, 1.0f, g->theme.flyoutStroke);
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(navR, T + 1.0f), D2D1::Point2F(navR, footerTop), g->brush, 1.0f);
   }
 
-  // Auto-copy TSV option row
-  {
-    const D2D1_RECT_F& ar = g->settingsAutoCopyRect;
-    const bool hot = (g->settingsHot == kSetHitAutoCopyTsv);
-    const bool down = hot && (g->settingsDown == kSetHitAutoCopyTsv);
-    if (hot) {
-      fillRound(ar, kRadiusCtrl, down ? g->theme.subtlePressed : g->theme.subtleHover);
+  // Left navigation header & items (WinUI 3 NavigationView style).
+  drawText(L"设置", g->fmtDialogTitle, D2D1::RectF(L + 22.0f, T + 16.0f, navR - 12.0f, T + 44.0f),
+           g->theme.textPrimary);
+
+  struct NavItemMeta {
+    const wchar_t* label;
+    IconKind icon;
+  };
+  constexpr NavItemMeta kNavItems[kSettingsTabCount] = {
+      {L"识别与导出", IconKind::Sliders},
+      {L"快捷键", IconKind::Keyboard},
+      {L"常规", IconKind::Settings},
+  };
+  for (int i = 0; i < kSettingsTabCount; ++i) {
+    const D2D1_RECT_F& nr = g->settingsTabRects[i];
+    const bool active = (g->settingsTab == i);
+    const bool hot = (g->settingsHot == kSetHitTabBase + i);
+    const bool down = hot && (g->settingsDown == kSetHitTabBase + i);
+    if (active || hot) {
+      D2D1_COLOR_F bg = active ? (down ? g->theme.ctrlPressed : g->theme.ctrlFill)
+                               : (down ? g->theme.subtlePressed : g->theme.subtleHover);
+      fillRound(nr, kRadiusCtrl, bg);
+      if (active) strokeRound(nr, kRadiusCtrl, 1.0f, g->theme.cardStroke);
     }
-    const float swR = ar.right - 6.0f;
+    if (active) {
+      const float midY = (nr.top + nr.bottom) * 0.5f;
+      fillRound(D2D1::RectF(nr.left + 2.0f, midY - 8.5f, nr.left + 5.0f, midY + 8.5f), 1.5f,
+                g->theme.accent);
+    }
+    const D2D1_COLOR_F fg = active ? g->theme.textPrimary
+                                   : (hot ? g->theme.textPrimary : g->theme.textSecondary);
+    drawIcon(kNavItems[i].icon, nr.left + 20.0f, (nr.top + nr.bottom) * 0.5f, 14.5f,
+             active ? g->theme.accent : fg);
+    drawText(kNavItems[i].label, active ? g->fmtBodyStrong : g->fmtBody,
+             D2D1::RectF(nr.left + 36.0f, nr.top, nr.right - 8.0f, nr.bottom), fg);
+  }
+
+  // Reusable WinUI 3 SettingsCard toggle row helper.
+  auto paintToggleCard = [&](const D2D1_RECT_F& r, int hitId, const wchar_t* title,
+                             const wchar_t* subtitle, bool value) {
+    const bool hot = (g->settingsHot == hitId);
+    const bool down = hot && (g->settingsDown == hitId);
+    fillRound(r, kRadiusCtrl + 2.0f,
+              down ? g->theme.ctrlPressed
+                   : (hot ? g->theme.ctrlHover : g->theme.cardFillSecondary));
+    strokeRound(r, kRadiusCtrl + 2.0f, 1.0f, g->theme.cardStroke);
+
+    const float swR = r.right - 14.0f;
     const float swL = swR - 40.0f;
-    const float swMidY = (ar.top + ar.bottom) * 0.5f;
+    const float swMidY = (r.top + r.bottom) * 0.5f;
     const D2D1_RECT_F swTrack = D2D1::RectF(swL, swMidY - 10.0f, swR, swMidY + 10.0f);
-    drawText(L"识别后自动复制表格 (TSV)", g->fmtBody,
-             D2D1::RectF(ar.left + 4.0f, ar.top + 1.0f, swL - 52.0f, ar.top + 19.0f),
+
+    drawText(title, g->fmtBodyStrong,
+             D2D1::RectF(r.left + 14.0f, r.top + 8.0f, swL - 54.0f, r.top + 28.0f),
              g->theme.textPrimary);
-    drawText(L"识别完成自动写入剪贴板，后台快捷键识别时不弹出导出窗口", g->fmtCaption,
-             D2D1::RectF(ar.left + 4.0f, ar.top + 19.0f, swL - 52.0f, ar.bottom),
+    drawText(subtitle, g->fmtCaption,
+             D2D1::RectF(r.left + 14.0f, r.top + 29.0f, swL - 54.0f, r.bottom - 6.0f),
              g->theme.textTertiary);
-    drawText(g->autoCopyTsv ? L"已开启" : L"已关闭", g->fmtCaption,
-             D2D1::RectF(swL - 48.0f, ar.top, swL - 8.0f, ar.bottom),
-             g->autoCopyTsv ? g->theme.accent : g->theme.textTertiary);
-    if (g->autoCopyTsv) {
+    drawText(value ? L"已开启" : L"已关闭", g->fmtCaption,
+             D2D1::RectF(swL - 50.0f, r.top, swL - 8.0f, r.bottom),
+             value ? g->theme.accent : g->theme.textTertiary);
+
+    if (value) {
       fillRound(swTrack, 10.0f,
                 down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent));
       setBrush(g->theme.textOnAccent);
@@ -4855,22 +5019,230 @@ void paintSettings() {
       setBrush(hot ? g->theme.textPrimary : g->theme.textSecondary);
       g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 10.0f, swMidY), 6.0f, 6.0f), g->brush);
     }
+  };
+
+  // Reusable WinUI 3 SettingsCard with 3-way segmented pill control.
+  auto paintSegmentedCard = [&](const D2D1_RECT_F& card, const D2D1_RECT_F segs[3], int hitBase,
+                                const wchar_t* title, const wchar_t* subtitle,
+                                const wchar_t* labels[3], int selectedIdx) {
+    fillRound(card, kRadiusCtrl + 2.0f, g->theme.cardFillSecondary);
+    strokeRound(card, kRadiusCtrl + 2.0f, 1.0f, g->theme.cardStroke);
+
+    const float trackL = segs[0].left - 3.0f;
+    const float trackR = segs[2].right + 3.0f;
+    const D2D1_RECT_F track =
+        D2D1::RectF(trackL, segs[0].top - 2.0f, trackR, segs[0].bottom + 2.0f);
+
+    drawText(title, g->fmtBodyStrong,
+             D2D1::RectF(card.left + 14.0f, card.top + 10.0f, trackL - 12.0f, card.top + 30.0f),
+             g->theme.textPrimary);
+    drawText(subtitle, g->fmtCaption,
+             D2D1::RectF(card.left + 14.0f, card.top + 32.0f, trackL - 12.0f, card.bottom - 8.0f),
+             g->theme.textTertiary);
+
+    fillRound(track, kRadiusCtrl, g->dark ? rgba(20, 20, 22, 0.55f) : rgba(0, 0, 0, 0.045f));
+    strokeRound(track, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+
+    for (int k = 0; k < 3; ++k) {
+      const bool sel = (selectedIdx == k);
+      const bool hot = (g->settingsHot == hitBase + k);
+      const bool down = hot && (g->settingsDown == hitBase + k);
+      if (sel) {
+        fillRound(segs[k], kRadiusCtrl - 1.5f,
+                  down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent));
+        drawText(labels[k], g->fmtCaptionWrapCenter, segs[k], g->theme.textOnAccent);
+      } else {
+        if (hot) {
+          fillRound(segs[k], kRadiusCtrl - 1.5f,
+                    down ? g->theme.subtlePressed : g->theme.subtleHover);
+        }
+        drawText(labels[k], g->fmtCaptionWrapCenter, segs[k],
+                 hot ? g->theme.textPrimary : g->theme.textSecondary);
+      }
+    }
+  };
+
+  if (g->settingsTab == kSettingsTabRecognition) {
+    drawText(L"识别与导出", g->fmtDialogTitle,
+             D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
+    drawText(L"配置识别预处理与 XLSX 导出格式；常用识别项也可在主界面左侧直接切换。",
+             g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
+             g->theme.textTertiary);
+
+    drawText(L"识别选项", g->fmtSection,
+             D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
+    paintToggleCard(g->settingsEnhanceRect, kSetHitEnhance, L"图像增强",
+                    L"去纯色留白、暗色反色、自动纠偏与低置信度重识别（与主界面同步）",
+                    g->enhance);
+    paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"识别后自动复制表格 (TSV)",
+                    L"识别完成自动写入剪贴板，后台快捷键识别时不弹出导出窗口", g->autoCopyTsv);
+
+    drawText(L"XLSX 导出", g->fmtSection,
+             D2D1::RectF(contentL, T + 234.0f, contentR, T + 254.0f), g->theme.textPrimary);
+    paintToggleCard(g->settingsXlsxSmartRect, kSetHitXlsxSmartTypes, L"智能识别数值类型",
+                    L"数字、百分比和金额按数值写入，保留前导零编号与长数字为文本",
+                    g->xlsxSmartTypes);
+    paintToggleCard(g->settingsXlsxStyleRect, kSetHitXlsxVisualStyle, L"启用表格视觉样式",
+                    L"导出时自动添加细边框、浅灰加粗表头行与对齐换行", g->xlsxVisualStyle);
+  } else if (g->settingsTab == kSettingsTabShortcuts) {
+    drawText(L"快捷键", g->fmtDialogTitle,
+             D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
+    drawText(L"点击输入框录制组合键；留空即关闭，设置不冲突的组合键即生效。", g->fmtCaption,
+             D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f), g->theme.textTertiary);
+
+    auto paintShortcutRow = [&](int idx) {
+      const D2D1_RECT_F& fld = g->settingsFieldRects[idx];
+      const D2D1_RECT_F& clr = g->settingsClearRects[idx];
+      const ShortcutBinding& sc = g->shortcuts[idx];
+      const bool capturing = (g->capturingSlot == idx);
+      const bool fieldHot = (g->settingsHot == kSetHitFieldBase + idx);
+      const bool clearHot = (g->settingsHot == kSetHitClearBase + idx);
+      const bool clearDown = clearHot && (g->settingsDown == kSetHitClearBase + idx);
+      const bool globalConflict =
+          (idx == kScGlobalClipboard && !sc.empty() && !g->hotkeyRegistered);
+
+      drawText(kShortcutMeta[idx].label, g->fmtBody,
+               D2D1::RectF(contentL, fld.top, fld.left - 12.0f, fld.bottom),
+               g->theme.textPrimary);
+
+      D2D1_COLOR_F fill =
+          capturing ? g->theme.accentSubtle
+                    : (sc.empty() ? (fieldHot ? g->theme.ctrlHover : g->theme.ctrlDisabled)
+                                  : ((fieldHot || clearHot) ? g->theme.ctrlHover
+                                                            : g->theme.ctrlFill));
+      D2D1_COLOR_F stroke = capturing
+                                ? g->theme.accent
+                                : (globalConflict ? g->theme.warnAccent : g->theme.ctrlStroke);
+      fillRound(fld, kRadiusCtrl, fill);
+      strokeRound(fld, kRadiusCtrl, capturing ? 1.6f : 1.0f, stroke);
+      if (!capturing && !sc.empty()) {
+        setBrush(g->theme.ctrlStrokeBottom);
+        g->dc->DrawLine(D2D1::Point2F(fld.left + 5.0f, fld.bottom - 0.5f),
+                        D2D1::Point2F(fld.right - 5.0f, fld.bottom - 0.5f), g->brush, 1.0f);
+      }
+
+      const float fldMidY = (fld.top + fld.bottom) * 0.5f;
+      if (capturing) {
+        std::vector<std::wstring> held = hotkeyTokens(g->capturingMods, 0);
+        if (!held.empty()) {
+          float endX =
+              paintKeycapRow(held, fld.left + 10.0f, fldMidY, fld.right - 84.0f, true, false);
+          drawText(L"+ 按主键…", g->fmtCaption,
+                   D2D1::RectF(endX + 6.0f, fld.top, fld.right - 10.0f, fld.bottom),
+                   g->theme.accent);
+        } else {
+          drawText(kShortcutMeta[idx].isGlobal ? L"请按下组合键（如 Ctrl + Shift + V）…"
+                                               : L"请按下快捷键（Backspace 清空）…",
+                   g->fmtCaption,
+                   D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 12.0f, fld.bottom),
+                   g->theme.accent);
+        }
+      } else if (sc.empty()) {
+        drawText(L"未设置（已关闭）", g->fmtCaption,
+                 D2D1::RectF(fld.left + 12.0f, fld.top, fld.right - 72.0f, fld.bottom),
+                 g->theme.textTertiary);
+        if (fieldHot) {
+          drawText(L"点击录制", g->fmtCaption,
+                   D2D1::RectF(fld.right - 64.0f, fld.top, fld.right - 10.0f, fld.bottom),
+                   g->theme.accent);
+        }
+      } else {
+        std::vector<std::wstring> tokens = hotkeyTokens(sc.mods, sc.vk);
+        float endX = paintKeycapRow(tokens, fld.left + 10.0f, fldMidY, clr.left - 8.0f, false,
+                                    globalConflict);
+        if (fieldHot && clr.left - endX > 64.0f) {
+          drawText(L"点击修改", g->fmtCaption,
+                   D2D1::RectF(clr.left - 62.0f, fld.top, clr.left - 6.0f, fld.bottom),
+                   g->theme.accent);
+        }
+        if (clearHot) {
+          fillRound(clr, 4.0f, clearDown ? g->theme.ctrlPressed : g->theme.ctrlFill);
+        }
+        float cx = (clr.left + clr.right) * 0.5f;
+        float cy = (clr.top + clr.bottom) * 0.5f;
+        float s = 4.0f;
+        setBrush(clearHot ? g->theme.textPrimary : g->theme.textTertiary);
+        g->dc->DrawLine(D2D1::Point2F(cx - s, cy - s), D2D1::Point2F(cx + s, cy + s), g->brush,
+                        1.3f, g->roundStroke);
+        g->dc->DrawLine(D2D1::Point2F(cx + s, cy - s), D2D1::Point2F(cx - s, cy + s), g->brush,
+                        1.3f, g->roundStroke);
+      }
+    };
+
+    drawText(L"全局快捷键", g->fmtSection,
+             D2D1::RectF(contentL, T + 70.0f, contentL + 96.0f, T + 90.0f), g->theme.textPrimary);
+    drawText(L"在任意窗口可用，支持后台托盘", g->fmtCaption,
+             D2D1::RectF(contentL + 90.0f, T + 71.0f, contentR, T + 90.0f), g->theme.textTertiary);
+    paintShortcutRow(kScGlobalClipboard);
+
+    {
+      D2D1_COLOR_F dotCol = g->theme.textTertiary;
+      D2D1_COLOR_F txtCol = g->theme.textTertiary;
+      std::wstring statusMsg;
+      if (!g->hotkeyError.empty()) {
+        dotCol = txtCol = g->theme.errorAccent;
+        statusMsg = g->hotkeyError;
+      } else if (g->capturingSlot >= 0) {
+        dotCol = txtCol = g->theme.accent;
+        statusMsg = L"正在录制：按下新快捷键，Esc 取消，Backspace / Delete 清空（关闭）";
+      } else if (g->shortcuts[kScGlobalClipboard].empty()) {
+        dotCol = txtCol = g->theme.textTertiary;
+        statusMsg = L"全局快捷键已留空（已关闭）";
+      } else if (g->hotkeyRegistered) {
+        dotCol = g->theme.successAccent;
+        txtCol = g->theme.textSecondary;
+        statusMsg = L"全局快捷键已生效 — 后台运行时也可一键识别剪贴板表格";
+      } else {
+        dotCol = txtCol = g->theme.warnAccent;
+        statusMsg = L"全局快捷键冲突（已被其他程序占用），未生效 — 请更换或清空";
+      }
+      const float sy = T + 142.0f;
+      setBrush(dotCol);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(contentL + 5.0f, sy), 3.5f, 3.5f), g->brush);
+      drawText(statusMsg, g->fmtCaption,
+               D2D1::RectF(contentL + 16.0f, sy - 10.0f, contentR, sy + 10.0f), txtCol);
+    }
+
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(contentL, T + 160.0f), D2D1::Point2F(contentR, T + 160.0f),
+                    g->brush, 1.0f);
+
+    drawText(L"应用内快捷键", g->fmtSection,
+             D2D1::RectF(contentL, T + 170.0f, contentR, T + 190.0f), g->theme.textPrimary);
+    for (int i = 1; i < kShortcutCount; ++i) {
+      if (g->settingsFieldRects[i].bottom > footerTop - 6.0f) break;
+      paintShortcutRow(i);
+    }
+  } else {
+    drawText(L"常规", g->fmtDialogTitle, D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f),
+             g->theme.textPrimary);
+    drawText(L"管理窗口关闭行为、界面主题、本地模型内存缓存与更新检查。", g->fmtCaption,
+             D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f), g->theme.textTertiary);
+
+    drawText(L"窗口与外观", g->fmtSection,
+             D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
+    const wchar_t* closeLabels[3] = {L"每次询问", L"最小化托盘", L"直接退出"};
+    paintSegmentedCard(g->settingsCloseCardRect, g->settingsCloseSegRects, kSetHitCloseActionBase,
+                       L"点击关闭按钮时", L"控制关闭主窗口时的默认行为", closeLabels,
+                       g->closeAction);
+    const wchar_t* themeLabels[3] = {L"跟随系统", L"浅色", L"深色"};
+    paintSegmentedCard(g->settingsThemeCardRect, g->settingsThemeSegRects, kSetHitThemeModeBase,
+                       L"界面主题", L"立即生效，并同步标题栏与 Mica 背景", themeLabels,
+                       g->themeMode);
+
+    drawText(L"性能与更新", g->fmtSection,
+             D2D1::RectF(contentL, T + 246.0f, contentR, T + 266.0f), g->theme.textPrimary);
+    const wchar_t* cacheLabels[3] = {L"立即释放", L"5 分钟", L"常驻内存"};
+    paintSegmentedCard(g->settingsCacheCardRect, g->settingsCacheSegRects, kSetHitCachePolicyBase,
+                       L"本地模型缓存策略", L"控制识别完成后本地模型在内存中的保留时长",
+                       cacheLabels, g->modelCachePolicy);
+    paintToggleCard(g->settingsAutoUpdateRect, kSetHitAutoCheckUpdate, L"启动时自动检查更新",
+                    L"启动后在后台检查 GitHub 新版本与模型配置更新", g->autoCheckUpdate);
   }
 
-  setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 204.0f), D2D1::Point2F(R - 24.0f, T + 204.0f),
-                  g->brush, 1.0f);
-
-  // --- In-app shortcuts section (all customizable) ---
-  drawText(L"应用内快捷键", g->fmtSection,
-           D2D1::RectF(L + 24.0f, T + 212.0f, R - 24.0f, T + 232.0f), g->theme.textPrimary);
-  for (int i = 1; i < kShortcutCount; ++i) {
-    if (g->settingsFieldRects[i].bottom > d.bottom - 64.0f) break;
-    paintShortcutRow(i);
-  }
-
-  paintModalButton(g->settingsResetBtn, L"全部恢复默认", false,
-                   g->settingsHot == kSetHitResetAll,
+  const wchar_t* resetLabel =
+      (g->settingsTab == kSettingsTabShortcuts) ? L"恢复默认快捷键" : L"恢复本页默认";
+  paintModalButton(g->settingsResetBtn, resetLabel, false, g->settingsHot == kSetHitResetAll,
                    g->settingsDown == kSetHitResetAll && g->settingsHot == kSetHitResetAll);
   paintModalButton(g->settingsDoneBtn, L"完成", true, g->settingsHot == kSetHitDone,
                    g->settingsDown == kSetHitDone && g->settingsHot == kSetHitDone);
@@ -5004,15 +5376,31 @@ int hitSettingsElement(float x, float y) {
   if (ptInRect(g->settingsCloseBtn, x, y)) return kSetHitClose;
   if (ptInRect(g->settingsResetBtn, x, y)) return kSetHitResetAll;
   if (ptInRect(g->settingsDoneBtn, x, y)) return kSetHitDone;
-  if (ptInRect(g->settingsAutoCopyRect, x, y)) return kSetHitAutoCopyTsv;
-  for (int i = 0; i < kShortcutCount; ++i) {
-    if (!g->shortcuts[i].empty() && g->capturingSlot != i &&
-        ptInRect(g->settingsClearRects[i], x, y)) {
-      return kSetHitClearBase + i;
+  for (int i = 0; i < kSettingsTabCount; ++i) {
+    if (ptInRect(g->settingsTabRects[i], x, y)) return kSetHitTabBase + i;
+  }
+  if (g->settingsTab == kSettingsTabRecognition) {
+    if (ptInRect(g->settingsEnhanceRect, x, y)) return kSetHitEnhance;
+    if (ptInRect(g->settingsAutoCopyRect, x, y)) return kSetHitAutoCopyTsv;
+    if (ptInRect(g->settingsXlsxSmartRect, x, y)) return kSetHitXlsxSmartTypes;
+    if (ptInRect(g->settingsXlsxStyleRect, x, y)) return kSetHitXlsxVisualStyle;
+  } else if (g->settingsTab == kSettingsTabShortcuts) {
+    for (int i = 0; i < kShortcutCount; ++i) {
+      if (!g->shortcuts[i].empty() && g->capturingSlot != i &&
+          ptInRect(g->settingsClearRects[i], x, y)) {
+        return kSetHitClearBase + i;
+      }
+      if (ptInRect(g->settingsFieldRects[i], x, y)) {
+        return kSetHitFieldBase + i;
+      }
     }
-    if (ptInRect(g->settingsFieldRects[i], x, y)) {
-      return kSetHitFieldBase + i;
+  } else if (g->settingsTab == kSettingsTabGeneral) {
+    for (int k = 0; k < 3; ++k) {
+      if (ptInRect(g->settingsCloseSegRects[k], x, y)) return kSetHitCloseActionBase + k;
+      if (ptInRect(g->settingsThemeSegRects[k], x, y)) return kSetHitThemeModeBase + k;
+      if (ptInRect(g->settingsCacheSegRects[k], x, y)) return kSetHitCachePolicyBase + k;
     }
+    if (ptInRect(g->settingsAutoUpdateRect, x, y)) return kSetHitAutoCheckUpdate;
   }
   return kSetHitNone;
 }
@@ -5089,6 +5477,19 @@ void applyTheme(bool followSystem) {
   syncControlStates();
   InvalidateRect(g->hwnd, nullptr, FALSE);
   if (g->popupHwnd) InvalidateRect(g->popupHwnd, nullptr, FALSE);
+}
+
+void applyThemeMode(int mode, bool persist) {
+  g->themeMode = std::clamp(mode, (int)kThemeFollowSystem, (int)kThemeDark);
+  if (g->themeMode == kThemeFollowSystem) {
+    g->manualThemeOverride = false;
+    g->dark = systemUsesDarkMode();
+  } else {
+    g->manualThemeOverride = true;
+    g->dark = (g->themeMode == kThemeDark);
+  }
+  if (g->hwnd) applyTheme(false);
+  if (persist) saveHotkeySettings();
 }
 
 void updateDpi(HWND hwnd) {
@@ -5209,6 +5610,13 @@ bool isGlobalHotkeyActive() {
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
   g->autoCopyTsv = false;
+  g->enhance = false;
+  g->xlsxSmartTypes = false;
+  g->xlsxVisualStyle = false;
+  g->closeAction = kCloseAsk;
+  g->themeMode = kThemeFollowSystem;
+  g->modelCachePolicy = kModelCacheIdle5Min;
+  g->autoCheckUpdate = true;
   for (int i = 0; i < kShortcutCount; ++i) {
     g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
   }
@@ -5239,10 +5647,20 @@ void loadHotkeySettings() {
   if (readDword(kLegacyHotkeyEnabledValue, legacyEn) && legacyEn == 0) {
     g->shortcuts[kScGlobalClipboard] = {0, 0};
   }
-  DWORD autoCopy = 0;
-  if (readDword(kAutoCopyTsvValue, autoCopy)) {
-    g->autoCopyTsv = (autoCopy != 0);
+  DWORD v = 0;
+  if (readDword(kAutoCopyTsvValue, v)) g->autoCopyTsv = (v != 0);
+  if (readDword(kEnhanceValue, v)) g->enhance = (v != 0);
+  if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
+  if (readDword(kXlsxVisualStyleValue, v)) g->xlsxVisualStyle = (v != 0);
+  if (readDword(kCloseActionValue, v) && v <= kCloseExitDirect) g->closeAction = (int)v;
+  if (readDword(kThemeModeValue, v) && v <= kThemeDark) {
+    g->themeMode = (int)v;
+    g->manualThemeOverride = (g->themeMode != kThemeFollowSystem);
   }
+  if (readDword(kModelCachePolicyValue, v) && v <= kModelCacheKeepResident) {
+    g->modelCachePolicy = (int)v;
+  }
+  if (readDword(kAutoCheckUpdateValue, v)) g->autoCheckUpdate = (v != 0);
   RegCloseKey(key);
 }
 
@@ -5251,23 +5669,49 @@ void saveHotkeySettings() {
   if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
                       nullptr) != ERROR_SUCCESS)
     return;
+  auto writeDword = [&](const wchar_t* name, DWORD val) {
+    RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+  };
   for (int i = 0; i < kShortcutCount; ++i) {
-    DWORD mods = g->shortcuts[i].mods;
-    DWORD vk = g->shortcuts[i].vk;
-    RegSetValueExW(key, kShortcutMeta[i].regModsName, 0, REG_DWORD, (const BYTE*)&mods,
-                   sizeof(mods));
-    RegSetValueExW(key, kShortcutMeta[i].regVkName, 0, REG_DWORD, (const BYTE*)&vk, sizeof(vk));
+    writeDword(kShortcutMeta[i].regModsName, g->shortcuts[i].mods);
+    writeDword(kShortcutMeta[i].regVkName, g->shortcuts[i].vk);
   }
-  DWORD autoCopy = g->autoCopyTsv ? 1 : 0;
-  RegSetValueExW(key, kAutoCopyTsvValue, 0, REG_DWORD, (const BYTE*)&autoCopy, sizeof(autoCopy));
+  writeDword(kAutoCopyTsvValue, g->autoCopyTsv ? 1 : 0);
+  writeDword(kEnhanceValue, g->enhance ? 1 : 0);
+  writeDword(kXlsxSmartTypesValue, g->xlsxSmartTypes ? 1 : 0);
+  writeDword(kXlsxVisualStyleValue, g->xlsxVisualStyle ? 1 : 0);
+  writeDword(kCloseActionValue, (DWORD)g->closeAction);
+  writeDword(kThemeModeValue, (DWORD)g->themeMode);
+  writeDword(kModelCachePolicyValue, (DWORD)g->modelCachePolicy);
+  writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
   // Remove legacy toggle value so empty/non-empty is the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegCloseKey(key);
 }
 
+void applyModelCachePolicyAfterRun() {
+  if (!g->hwnd) return;
+  KillTimer(g->hwnd, kModelIdleTimerId);
+  if (g->busy) return;
+  if (g->modelCachePolicy == kModelCacheReleaseNow) {
+    std::lock_guard<std::mutex> lock(g->recMutex);
+    if (g->cachedRec) g->cachedRec->releaseModels();
+  } else if (g->modelCachePolicy == kModelCacheIdle5Min) {
+    SetTimer(g->hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
+  }
+}
+
 void toggleAutoCopyTsv() {
   g->autoCopyTsv = !g->autoCopyTsv;
   saveHotkeySettings();
+  syncControlStates();
+  if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void toggleEnhance() {
+  g->enhance = !g->enhance;
+  saveHotkeySettings();
+  syncControlStates();
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -5354,6 +5798,28 @@ void resetAllShortcutsToDefault() {
   updateTrayTooltip();
   if (!ok) {
     g->hotkeyError = L"已恢复默认；但全局快捷键 Ctrl + Win + V 已被其他程序占用，请更换或清空。";
+  }
+}
+
+void resetCurrentSettingsTab() {
+  if (g->settingsTab == kSettingsTabShortcuts) {
+    resetAllShortcutsToDefault();
+    return;
+  }
+  if (g->settingsTab == kSettingsTabRecognition) {
+    g->enhance = false;
+    g->autoCopyTsv = false;
+    g->xlsxSmartTypes = false;
+    g->xlsxVisualStyle = false;
+    saveHotkeySettings();
+    syncControlStates();
+  } else if (g->settingsTab == kSettingsTabGeneral) {
+    g->closeAction = kCloseAsk;
+    g->modelCachePolicy = kModelCacheIdle5Min;
+    g->autoCheckUpdate = true;
+    applyThemeMode(kThemeFollowSystem, false);
+    applyModelCachePolicyAfterRun();
+    saveHotkeySettings();
   }
 }
 
@@ -5531,7 +5997,7 @@ void showTrayMenu() {
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
-  AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"快捷键设置…");
+  AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"设置…");
   AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片");
   AppendMenuW(menu, MF_STRING | (g->autoCopyTsv ? MF_CHECKED : MF_UNCHECKED),
               kTrayMenuAutoCopyTsv, L"识别后自动复制表格 (TSV)");
@@ -6224,10 +6690,14 @@ void onCommand(int id) {
         g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
       }
       break;
+    case kCtrlToggleEnhance:
+      toggleEnhance();
+      break;
+    case kCtrlToggleAutoCopy:
+      toggleAutoCopyTsv();
+      break;
     case kCtrlThemeToggle:
-      g->manualThemeOverride = true;
-      g->dark = !g->dark;
-      applyTheme(false);
+      applyThemeMode(g->dark ? kThemeLight : kThemeDark, true);
       break;
     case kCtrlAbout:
       if (!g_config.githubOwner.empty() && !g_config.githubRepo.empty()) {
@@ -6334,7 +6804,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CREATE: {
       g->hwnd = hwnd;
       updateDpi(hwnd);
-      g->dark = systemUsesDarkMode();
+      g->dark = (g->themeMode == kThemeFollowSystem) ? systemUsesDarkMode()
+                                                     : (g->themeMode == kThemeDark);
       g->theme = buildTheme(g->dark);
       createDeviceResources();
       createTextFormats();
@@ -6364,15 +6835,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                    L"全局快捷键 " +
                        hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
                                       g->shortcuts[kScGlobalClipboard].vk) +
-                       L" 注册失败（可能已被其他程序占用），可在「快捷键设置」中更换或清空。");
+                       L" 注册失败（可能已被其他程序占用），可在「设置 → 快捷键」中更换或清空。");
       }
       return 0;
     }
 
     case WM_CLOSE:
-      // Never destroy directly: if a modal is open close it first, else ask minimize/exit.
+      // Never destroy directly: if a modal is open close it first, else follow closeAction.
       if (g->settingsOpen) {
         closeSettings();
+        return 0;
+      }
+      if (g->closeAction == kCloseMinimizeToTray) {
+        minimizeToTray();
+        return 0;
+      }
+      if (g->closeAction == kCloseExitDirect) {
+        requestExit();
         return 0;
       }
       if (!g->closeDialogOpen) openCloseDialog();
@@ -6431,7 +6910,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
       float scale = g ? (g->dpi / 96.0f) : 1.0f;
       mmi->ptMinTrackSize.x = (LONG)(960.0f * scale);
-      mmi->ptMinTrackSize.y = (LONG)(580.0f * scale);
+      mmi->ptMinTrackSize.y = (LONG)(620.0f * scale);
       return 0;
     }
 
@@ -6977,10 +7456,36 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->settingsDown = kSetHitNone;
         ReleaseCapture();
         if (b != kSetHitNone && b == down) {
-          if (b == kSetHitResetAll) {
-            resetAllShortcutsToDefault();
+          if (b >= kSetHitTabBase && b < kSetHitTabBase + kSettingsTabCount) {
+            int nextTab = b - kSetHitTabBase;
+            if (nextTab != g->settingsTab) {
+              cancelShortcutCapture();
+              g->settingsTab = nextTab;
+            }
+          } else if (b == kSetHitResetAll) {
+            resetCurrentSettingsTab();
+          } else if (b == kSetHitEnhance) {
+            toggleEnhance();
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
+          } else if (b == kSetHitXlsxSmartTypes) {
+            g->xlsxSmartTypes = !g->xlsxSmartTypes;
+            saveHotkeySettings();
+          } else if (b == kSetHitXlsxVisualStyle) {
+            g->xlsxVisualStyle = !g->xlsxVisualStyle;
+            saveHotkeySettings();
+          } else if (b == kSetHitAutoCheckUpdate) {
+            g->autoCheckUpdate = !g->autoCheckUpdate;
+            saveHotkeySettings();
+          } else if (b >= kSetHitCloseActionBase && b < kSetHitCloseActionBase + 3) {
+            g->closeAction = b - kSetHitCloseActionBase;
+            saveHotkeySettings();
+          } else if (b >= kSetHitThemeModeBase && b < kSetHitThemeModeBase + 3) {
+            applyThemeMode(b - kSetHitThemeModeBase, true);
+          } else if (b >= kSetHitCachePolicyBase && b < kSetHitCachePolicyBase + 3) {
+            g->modelCachePolicy = b - kSetHitCachePolicyBase;
+            saveHotkeySettings();
+            applyModelCachePolicyAfterRun();
           } else if (b >= kSetHitClearBase && b < kSetHitClearBase + kShortcutCount) {
             clearShortcut(b - kSetHitClearBase);
           } else if (b == kSetHitDone || b == kSetHitClose) {
@@ -7401,7 +7906,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressStage = g->grid.empty() ? L"未识别出表格" : L"识别完成";
       if (g->worker.joinable()) g->worker.join();
       g->busy = false;
-      SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
+      applyModelCachePolicyAfterRun();
       syncControlStates();
       layoutUI();
       bool autoCopied = false;
@@ -7424,7 +7929,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (!g->autoExportPath.empty()) {
         try {
-          writeAllTablesXlsx(g->autoExportPath);
+          writeAllTablesXlsx(g->autoExportPath, true);
           DestroyWindow(hwnd);
         } catch (const std::exception& e) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));
@@ -7460,7 +7965,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
-      SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
+      applyModelCachePolicyAfterRun();
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -7522,7 +8027,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
-      SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
+      applyModelCachePolicyAfterRun();
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
@@ -7704,7 +8209,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
                  L"新版本 " + g->stagedUpdateVersion +
                      L" 已下载并校验，退出程序后会自动更新。");
     }
-    startUpdateCheck(false);
+    if (g->autoCheckUpdate) startUpdateCheck(false);
   }
 
   MSG msg{};
