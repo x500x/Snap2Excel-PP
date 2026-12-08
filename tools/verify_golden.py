@@ -15,6 +15,15 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
+# Per-image extra CLI flags, keyed by image stem. Images absent from this map run with
+# the default pipeline. Only use a flag here when the reference itself was produced with
+# it — the reference and the actual output must come from the same settings.
+IMAGE_ARGS = {
+    # Translucent page stamp ("第1页") crosses the data rows; removing it is the only way
+    # to keep those cells clean.
+    "四个一体化_考评表": ["--enhance-watermark"],
+}
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -37,11 +46,17 @@ def main():
     actual_dir = ROOT / "out" / "verify_actual"
     actual_dir.mkdir(parents=True, exist_ok=True)
 
-    run = subprocess.run([args.cli, *map(str, images), "--models", args.models,
-                          "--out-dir", str(actual_dir)])
-    if run.returncode != 0:
-        print(f"recognition failed (exit {run.returncode})", flush=True)
-        return 1
+    # Group images by their extra flags so the default-pipeline images still share one
+    # CLI run (model load dominates; per-image invocations would reload every time).
+    batches = {}
+    for image in images:
+        batches.setdefault(tuple(IMAGE_ARGS.get(image.stem, [])), []).append(image)
+    for extra, batch in batches.items():
+        run = subprocess.run([args.cli, *map(str, batch), "--models", args.models,
+                              "--out-dir", str(actual_dir), *extra])
+        if run.returncode != 0:
+            print(f"recognition failed (exit {run.returncode})", flush=True)
+            return 1
 
     failures = 0
     for image in images:
