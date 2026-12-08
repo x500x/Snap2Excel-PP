@@ -63,6 +63,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-deskew") a.enhance.deskew = true;
     else if (s == "--enhance-refine") a.enhance.refineLowConf = true;
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
+    else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -149,7 +150,7 @@ int main(int argc, char** argv) {
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
                  "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] [--styled] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
-                 "--enhance-refine --enhance-color-rules]\n");
+                 "--enhance-refine --enhance-color-rules --enhance-watermark]\n");
     return 2;
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {

@@ -18,23 +18,26 @@ struct EnhanceOptions {
   bool deskew = false;          // correct small rotation angles (0.6..15 deg) via Hough lines
   bool refineLowConf = false;   // sharpen + bicubic re-recognition for low-confidence (< 0.85) boxes
   bool colorRules = false;      // detect colored / low-contrast table grid lines
+  bool removeWatermark = false; // erase large translucent watermarks before recognition
 
   bool any() const {
-    return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules;
+    return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules ||
+           removeWatermark;
   }
   bool all() const {
-    return cropMargins && invertDarkMode && deskew && refineLowConf && colorRules;
+    return cropMargins && invertDarkMode && deskew && refineLowConf && colorRules &&
+           removeWatermark;
   }
   int enabledCount() const {
     return (cropMargins ? 1 : 0) + (invertDarkMode ? 1 : 0) + (deskew ? 1 : 0) +
-           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0);
+           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0) + (removeWatermark ? 1 : 0);
   }
-  static EnhanceOptions allEnabled() { return {true, true, true, true, true}; }
+  static EnhanceOptions allEnabled() { return {true, true, true, true, true, true}; }
 
   bool operator==(const EnhanceOptions& o) const {
     return cropMargins == o.cropMargins && invertDarkMode == o.invertDarkMode &&
            deskew == o.deskew && refineLowConf == o.refineLowConf &&
-           colorRules == o.colorRules;
+           colorRules == o.colorRules && removeWatermark == o.removeWatermark;
   }
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };

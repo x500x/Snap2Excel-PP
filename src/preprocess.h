@@ -18,13 +18,15 @@ struct PreprocessOptions {
   bool cropMargins = true;
   bool invertDarkMode = true;
   bool deskew = true;
-  bool any() const { return cropMargins || invertDarkMode || deskew; }
+  bool removeWatermark = true;
+  bool any() const { return cropMargins || invertDarkMode || deskew || removeWatermark; }
 };
 
 struct PreprocessInfo {
   bool cropped = false;
   bool invertedDarkMode = false;
   bool deskewed = false;
+  bool watermarkRemoved = false;
   double deskewAngleDeg = 0.0;
   int cropX = 0;
   int cropY = 0;
@@ -155,6 +157,103 @@ inline cv::Mat maybeInvertDarkMode(const cv::Mat& bgr, PreprocessInfo* info) {
   return inv;
 }
 
+// Removes large translucent watermarks (e.g. a page number stamped over a scanned
+// form) so the OCR stage does not read the stamp as cell text. Candidates are clusters
+// of mid-gray, low-saturation pixels that are much larger than the body text glyphs,
+// carry no dark ink, and are not solid fills (which would be shaded table cells).
+// Accepted clusters are painted out with the local background estimated by dilation.
+inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 160 || w < 160) return bgr;
+
+  cv::Mat gray, hsv, sat;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
+  cv::extractChannel(hsv, sat, 1);
+
+  // Body-text glyph height, measured from the dark (ink) components. It is the scale
+  // reference that separates a stamp from ordinary text.
+  cv::Mat dark;
+  cv::threshold(gray, dark, 100, 255, cv::THRESH_BINARY_INV);
+  cv::Mat labels, stats, centroids;
+  const int darkCount =
+      cv::connectedComponentsWithStats(dark, labels, stats, centroids, 8, CV_32S);
+  std::vector<int> glyphHeights;
+  glyphHeights.reserve(512);
+  for (int i = 1; i < darkCount; ++i) {
+    const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+    if (area >= 20 && bh >= 6 && bh < 200 && bw < 300) glyphHeights.push_back(bh);
+  }
+  if (glyphHeights.size() < 30) return bgr;
+  std::nth_element(glyphHeights.begin(), glyphHeights.begin() + (std::ptrdiff_t)(glyphHeights.size() / 2),
+                   glyphHeights.end());
+  const double medGlyph = (double)glyphHeights[glyphHeights.size() / 2];
+
+  // Mid-gray, unsaturated pixels: the watermark body and its antialiased fringe.
+  cv::Mat band;
+  cv::inRange(bgr, cv::Scalar(110, 110, 110), cv::Scalar(245, 245, 245), band);
+  cv::Mat satMask;
+  cv::threshold(sat, satMask, 45, 255, cv::THRESH_BINARY_INV);
+  cv::bitwise_and(band, satMask, band);
+
+  // Cluster the band into stamp-sized blobs; a body-text line is far shorter than this.
+  const int closeK = std::max(5, (int)std::lround(medGlyph * 0.9) | 1);
+  cv::Mat closed;
+  cv::morphologyEx(band, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(closeK, closeK)));
+  cv::Mat clLabels, clStats, clCentroids;
+  const int clCount = cv::connectedComponentsWithStats(closed, clLabels, clStats, clCentroids, 8, CV_32S);
+
+  cv::Mat mask = cv::Mat::zeros(h, w, CV_8U);
+  int accepted = 0;
+  for (int i = 1; i < clCount; ++i) {
+    const int bx = clStats.at<int>(i, cv::CC_STAT_LEFT);
+    const int by = clStats.at<int>(i, cv::CC_STAT_TOP);
+    const int bw = clStats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = clStats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = clStats.at<int>(i, cv::CC_STAT_AREA);
+    if (area < 400 || bw > w * 9 / 10 || bh > h * 3 / 5) continue;
+    if (bh < 2.5 * medGlyph || bw < 0.4 * bh) continue;
+
+    const cv::Rect box(bx, by, bw, bh);
+    const cv::Mat clRegion = clLabels(box) == i;
+    const cv::Mat bandRegion = band(box) > 0;
+    const int bandPx = cv::countNonZero(bandRegion & clRegion);
+    if (bandPx < 100) continue;
+    // Real text or rules inside the box mean this is content, not a stamp.
+    if ((double)cv::countNonZero(dark(box)) / (double)(bw * bh) > 0.06) continue;
+    // Solid fills are shaded cells, not translucent stamps.
+    if ((double)bandPx / (double)(bw * bh) > 0.55) continue;
+
+    mask(box) |= band(box);
+    ++accepted;
+  }
+  if (accepted == 0) return bgr;
+
+  // Never paint over ink or grid rules.
+  cv::Mat guard;
+  cv::dilate(dark, guard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  mask.setTo(0, guard);
+  if (cv::countNonZero(mask) == 0) return bgr;
+
+  // Fill from the surrounding background: dilation takes the brightest nearby pixel,
+  // which is the page white for a translucent stamp over a cell.
+  cv::Rect bounds = cv::boundingRect(mask);
+  const int pad = closeK + 2;
+  bounds.x = std::max(0, bounds.x - pad);
+  bounds.y = std::max(0, bounds.y - pad);
+  bounds.width = std::min(w - bounds.x, bounds.width + 2 * pad);
+  bounds.height = std::min(h - bounds.y, bounds.height + 2 * pad);
+  cv::Mat bg;
+  cv::dilate(bgr(bounds), bg, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(closeK, closeK)));
+  cv::Mat out = bgr.clone();
+  bg.copyTo(out(bounds), mask(bounds));
+  if (info) info->watermarkRemoved = true;
+  return out;
+}
+
 // Estimates small rotation angles (-15..+15 deg) from long straight segments using
 // probabilistic Hough transform on a downscaled copy. Rotates only when >= 4 segments
 // strongly agree on an angle >= 0.6 degrees.
@@ -260,6 +359,7 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
   cv::Mat cur = bgr;
   if (opt.cropMargins) cur = preprocess_detail::autoCropSolidMargins(cur, info);
   if (opt.invertDarkMode) cur = preprocess_detail::maybeInvertDarkMode(cur, info);
+  if (opt.removeWatermark) cur = preprocess_detail::maybeRemoveWatermark(cur, info);
   if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, info);
   return cur;
 }

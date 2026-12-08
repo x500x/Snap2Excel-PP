@@ -600,7 +600,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   // transforms detection input, which can change recognised text; the Golden Test
   // compares against references made without them.
   const PreprocessOptions ppOpt{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
-                                dirs.enhance.deskew};
+                                dirs.enhance.deskew, dirs.enhance.removeWatermark};
   const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
 
   TableResult result;

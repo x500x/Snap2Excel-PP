@@ -147,6 +147,7 @@ constexpr const wchar_t* kEnhanceInvertDarkModeValue = L"EnhanceInvertDarkMode";
 constexpr const wchar_t* kEnhanceDeskewValue = L"EnhanceDeskew";
 constexpr const wchar_t* kEnhanceRefineLowConfValue = L"EnhanceRefineLowConf";
 constexpr const wchar_t* kEnhanceColorRulesValue = L"EnhanceColorRules";
+constexpr const wchar_t* kEnhanceWatermarkValue = L"EnhanceWatermark";
 constexpr const wchar_t* kXlsxSmartTypesValue = L"XlsxSmartTypes";
 constexpr const wchar_t* kXlsxVisualStyleValue = L"XlsxVisualStyle";
 constexpr const wchar_t* kCloseActionValue = L"CloseAction";
@@ -195,6 +196,7 @@ constexpr int kSetHitEnhanceDeskew = 10;
 constexpr int kSetHitEnhanceRefine = 11;
 constexpr int kSetHitEnhanceColorRules = 12;
 constexpr int kSetHitAutoRecognize = 13;
+constexpr int kSetHitEnhanceWatermark = 14;
 constexpr int kSetHitTabBase = 50;          // 50..53: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
@@ -207,13 +209,14 @@ struct EnhanceItemMeta {
   bool tr::EnhanceOptions::*field;
 };
 
-constexpr int kEnhanceItemCount = 5;
+constexpr int kEnhanceItemCount = 6;
 constexpr EnhanceItemMeta kEnhanceItems[kEnhanceItemCount] = {
     {L"去留白", L"纯色留白裁剪", L"裁掉四周占比 ≥ 8% 的纯色留白或壁纸", &tr::EnhanceOptions::cropMargins},
     {L"深色反色", L"深色模式反色", L"深色背景与浅色文字自动反色为浅色底", &tr::EnhanceOptions::invertDarkMode},
     {L"纠偏", L"轻微倾斜校正", L"检测 0.6°~15° 拍摄或截图倾斜并拉正", &tr::EnhanceOptions::deskew},
     {L"二次精识", L"低置信度二次识别", L"对低置信度文本区域扩边锐化后重识别", &tr::EnhanceOptions::refineLowConf},
     {L"彩色格线", L"彩色表格线检测", L"额外检测浅蓝、浅绿等低对比度彩色边框", &tr::EnhanceOptions::colorRules},
+    {L"去水印", L"水印去除", L"识别前擦除覆盖在表格上的大面积半透明水印", &tr::EnhanceOptions::removeWatermark},
 };
 
 constexpr float kToggleSwitchW = 34.0f;
@@ -288,8 +291,8 @@ constexpr int kCtrlTableZoomFit = 132;
 constexpr int kCtrlTableZoom100 = 133;
 constexpr int kCtrlTableZoomIn = 134;
 constexpr int kCtrlToggleAutoCopy = 136;
-constexpr int kCtrlEnhanceChipBase = 137;  // 137..141: direct 1-click enhance toggle chips
-constexpr int kCtrlEnhanceClear = 142;     // reset all enhance chips to off
+constexpr int kCtrlEnhanceChipBase = 137;  // 137..142: direct 1-click enhance toggle chips
+constexpr int kCtrlEnhanceClear = 143;     // reset all enhance chips to off
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -919,6 +922,7 @@ struct AppState {
   D2D1_RECT_F settingsEnhanceCropRect{};
   D2D1_RECT_F settingsEnhanceInvertRect{};
   D2D1_RECT_F settingsEnhanceDeskewRect{};
+  D2D1_RECT_F settingsEnhanceWatermarkRect{};
   D2D1_RECT_F settingsEnhanceRefineRect{};
   D2D1_RECT_F settingsEnhanceColorRulesRect{};
   // Tab 2: 快捷键
@@ -2159,21 +2163,15 @@ void layoutUI() {
   const float chipGap = 5.0f;
   const float chipH = 24.0f;
   const float chipW3 = (innerW - 2.0f * chipGap) / 3.0f;
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < kEnhanceItemCount; ++i) {
+    const int row = i / 3, col = i % 3;
     if (Ctrl* c = findCtrl(kCtrlEnhanceChipBase + i)) {
-      float x0 = innerX + (float)i * (chipW3 + chipGap);
-      c->rect = D2D1::RectF(x0, cy, x0 + chipW3, cy + chipH);
+      const float x0 = innerX + (float)col * (chipW3 + chipGap);
+      const float y0 = cy + (float)row * (chipH + chipGap);
+      c->rect = D2D1::RectF(x0, y0, x0 + chipW3, y0 + chipH);
     }
   }
-  cy += chipH + 5.0f;
-  const float chipW2 = (innerW - chipGap) * 0.5f;
-  for (int i = 0; i < 2; ++i) {
-    if (Ctrl* c = findCtrl(kCtrlEnhanceChipBase + 3 + i)) {
-      float x0 = innerX + (float)i * (chipW2 + chipGap);
-      c->rect = D2D1::RectF(x0, cy, x0 + chipW2, cy + chipH);
-    }
-  }
-  cy += chipH + 6.0f;
+  cy += 2.0f * chipH + chipGap + 6.0f;
 
   if (Ctrl* c = findCtrl(kCtrlToggleAutoCopy)) {
     c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 26.0f);
@@ -2371,12 +2369,13 @@ void layoutModals() {
     g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 254.0f, contentR, T + 310.0f);
     g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 318.0f, contentR, T + 374.0f);
 
-    // Tab 1: 图像增强
+    // Tab 1: 图像增强 (six 56-high cards; tighter 6 px gap keeps them above the footer)
     g->settingsEnhanceCropRect = D2D1::RectF(contentL, T + 92.0f, contentR, T + 148.0f);
-    g->settingsEnhanceInvertRect = D2D1::RectF(contentL, T + 156.0f, contentR, T + 212.0f);
-    g->settingsEnhanceDeskewRect = D2D1::RectF(contentL, T + 220.0f, contentR, T + 276.0f);
-    g->settingsEnhanceRefineRect = D2D1::RectF(contentL, T + 316.0f, contentR, T + 372.0f);
-    g->settingsEnhanceColorRulesRect = D2D1::RectF(contentL, T + 380.0f, contentR, T + 436.0f);
+    g->settingsEnhanceInvertRect = D2D1::RectF(contentL, T + 154.0f, contentR, T + 210.0f);
+    g->settingsEnhanceDeskewRect = D2D1::RectF(contentL, T + 216.0f, contentR, T + 272.0f);
+    g->settingsEnhanceWatermarkRect = D2D1::RectF(contentL, T + 278.0f, contentR, T + 334.0f);
+    g->settingsEnhanceRefineRect = D2D1::RectF(contentL, T + 372.0f, contentR, T + 428.0f);
+    g->settingsEnhanceColorRulesRect = D2D1::RectF(contentL, T + 434.0f, contentR, T + 490.0f);
 
     // Tab 2: 快捷键
     const float fieldL = contentL + 196.0f;
@@ -5229,9 +5228,12 @@ void paintSettings() {
     paintToggleCard(g->settingsEnhanceDeskewRect, kSetHitEnhanceDeskew, L"轻微倾斜校正",
                     L"基于霍夫直线检测 0.6°~15° 拍摄或截图倾斜并自动旋转拉正",
                     g->enhance.deskew);
+    paintToggleCard(g->settingsEnhanceWatermarkRect, kSetHitEnhanceWatermark, L"水印去除",
+                    L"识别前擦除覆盖在表格上的大面积半透明水印（如页脚页码），避免水印被读成单元格文字",
+                    g->enhance.removeWatermark);
 
     drawText(L"识别与网格增强", g->fmtSection,
-             D2D1::RectF(contentL, T + 292.0f, contentR, T + 310.0f), g->theme.textPrimary);
+             D2D1::RectF(contentL, T + 348.0f, contentR, T + 366.0f), g->theme.textPrimary);
     paintToggleCard(g->settingsEnhanceRefineRect, kSetHitEnhanceRefine, L"低置信度二次识别",
                     L"对置信度 < 0.85 的文本区域扩边、锐化并放大重识别（每图最多 24 处）",
                     g->enhance.refineLowConf);
@@ -5542,6 +5544,7 @@ int hitSettingsElement(float x, float y) {
     if (ptInRect(g->settingsEnhanceCropRect, x, y)) return kSetHitEnhanceCrop;
     if (ptInRect(g->settingsEnhanceInvertRect, x, y)) return kSetHitEnhanceInvert;
     if (ptInRect(g->settingsEnhanceDeskewRect, x, y)) return kSetHitEnhanceDeskew;
+    if (ptInRect(g->settingsEnhanceWatermarkRect, x, y)) return kSetHitEnhanceWatermark;
     if (ptInRect(g->settingsEnhanceRefineRect, x, y)) return kSetHitEnhanceRefine;
     if (ptInRect(g->settingsEnhanceColorRulesRect, x, y)) return kSetHitEnhanceColorRules;
   } else if (g->settingsTab == kSettingsTabShortcuts) {
@@ -5832,6 +5835,10 @@ void loadHotkeySettings() {
     g->enhance.colorRules = (v != 0);
     hasGranularEnhance = true;
   }
+  if (readDword(kEnhanceWatermarkValue, v)) {
+    g->enhance.removeWatermark = (v != 0);
+    hasGranularEnhance = true;
+  }
   // Migrate legacy single Enhance toggle into all granular options once.
   if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
     g->enhance = tr::EnhanceOptions::allEnabled();
@@ -5869,6 +5876,7 @@ void saveHotkeySettings() {
   writeDword(kEnhanceDeskewValue, g->enhance.deskew ? 1 : 0);
   writeDword(kEnhanceRefineLowConfValue, g->enhance.refineLowConf ? 1 : 0);
   writeDword(kEnhanceColorRulesValue, g->enhance.colorRules ? 1 : 0);
+  writeDword(kEnhanceWatermarkValue, g->enhance.removeWatermark ? 1 : 0);
   writeDword(kXlsxSmartTypesValue, g->xlsxSmartTypes ? 1 : 0);
   writeDword(kXlsxVisualStyleValue, g->xlsxVisualStyle ? 1 : 0);
   writeDword(kCloseActionValue, (DWORD)g->closeAction);
@@ -7688,6 +7696,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             toggleEnhanceOption(g->enhance.refineLowConf);
           } else if (b == kSetHitEnhanceColorRules) {
             toggleEnhanceOption(g->enhance.colorRules);
+          } else if (b == kSetHitEnhanceWatermark) {
+            toggleEnhanceOption(g->enhance.removeWatermark);
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
           } else if (b == kSetHitAutoRecognize) {
