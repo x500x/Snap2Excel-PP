@@ -68,17 +68,19 @@ struct ModelDirs {
   // produced without them.
   EnhanceOptions enhance;
 
-  // The GUI keeps one Recognizer alive between runs; a difference in any field means the
-  // user changed a model or the backend and the cached models must be rebuilt.
-  bool operator==(const ModelDirs& o) const {
+  // Returns true when all model paths and backend credentials match (ignoring runtime-only
+  // image-enhancement flags that can be updated in place without reloading models).
+  bool sameModels(const ModelDirs& o) const {
     return structure == o.structure && det == o.det && rec == o.rec &&
            tableCls == o.tableCls && wiredCell == o.wiredCell &&
            wirelessCell == o.wirelessCell && useCloudOcr == o.useCloudOcr &&
            cloudToken == o.cloudToken && cloudModel == o.cloudModel &&
            useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
            tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&
-           tencentRegion == o.tencentRegion && enhance == o.enhance;
+           tencentRegion == o.tencentRegion;
   }
+
+  bool operator==(const ModelDirs& o) const { return sameModels(o) && enhance == o.enhance; }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
 
@@ -128,6 +130,10 @@ class Recognizer {
   // Replaces the on-demand model provisioner. The GUI uses this so a long-lived
   // recognizer picks up the current run's download callback instead of a stale one.
   void setProvision(ProvisionFn provision);
+
+  // Updates runtime image-enhancement flags in place so toggling enhancements never
+  // discards already-loaded neural network predictors.
+  void setEnhance(const EnhanceOptions& enhance);
 
   // The directory set this recognizer was constructed with.
   const ModelDirs& dirs() const;

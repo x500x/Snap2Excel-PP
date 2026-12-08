@@ -141,6 +141,7 @@ constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
 constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
 constexpr const wchar_t* kLegacyEnhanceValue = L"Enhance";
 constexpr const wchar_t* kAutoCopyTsvValue = L"AutoCopyTsv";
+constexpr const wchar_t* kAutoRecognizeValue = L"AutoRecognize";
 constexpr const wchar_t* kEnhanceCropMarginsValue = L"EnhanceCropMargins";
 constexpr const wchar_t* kEnhanceInvertDarkModeValue = L"EnhanceInvertDarkMode";
 constexpr const wchar_t* kEnhanceDeskewValue = L"EnhanceDeskew";
@@ -193,18 +194,14 @@ constexpr int kSetHitEnhanceInvert = 9;
 constexpr int kSetHitEnhanceDeskew = 10;
 constexpr int kSetHitEnhanceRefine = 11;
 constexpr int kSetHitEnhanceColorRules = 12;
-constexpr int kSetHitTabBase = 50;          // 50..52: left nav tabs
+constexpr int kSetHitAutoRecognize = 13;
+constexpr int kSetHitTabBase = 50;          // 50..53: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
 constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
 
-// Hit-test target IDs inside the main-window Image Enhance flyout popover.
-constexpr int kEnhHitNone = 0;
-constexpr int kEnhHitEnableAll = 1;
-constexpr int kEnhHitDisableAll = 2;
-constexpr int kEnhHitItemBase = 10;  // 10..14: individual EnhanceOptions flags
-
 struct EnhanceItemMeta {
+  const wchar_t* shortLabel;
   const wchar_t* title;
   const wchar_t* subtitle;
   bool tr::EnhanceOptions::*field;
@@ -212,11 +209,11 @@ struct EnhanceItemMeta {
 
 constexpr int kEnhanceItemCount = 5;
 constexpr EnhanceItemMeta kEnhanceItems[kEnhanceItemCount] = {
-    {L"纯色留白裁剪", L"裁掉四周占比 ≥ 8% 的纯色留白或壁纸", &tr::EnhanceOptions::cropMargins},
-    {L"深色模式反色", L"深色背景与浅色文字自动反色为浅色底", &tr::EnhanceOptions::invertDarkMode},
-    {L"轻微倾斜校正", L"检测 0.6°~15° 拍摄或截图倾斜并拉正", &tr::EnhanceOptions::deskew},
-    {L"低置信度二次识别", L"对低置信度文本区域扩边锐化后重识别", &tr::EnhanceOptions::refineLowConf},
-    {L"彩色表格线检测", L"额外检测浅蓝、浅绿等低对比度彩色边框", &tr::EnhanceOptions::colorRules},
+    {L"去留白", L"纯色留白裁剪", L"裁掉四周占比 ≥ 8% 的纯色留白或壁纸", &tr::EnhanceOptions::cropMargins},
+    {L"深色反色", L"深色模式反色", L"深色背景与浅色文字自动反色为浅色底", &tr::EnhanceOptions::invertDarkMode},
+    {L"纠偏", L"轻微倾斜校正", L"检测 0.6°~15° 拍摄或截图倾斜并拉正", &tr::EnhanceOptions::deskew},
+    {L"二次精识", L"低置信度二次识别", L"对低置信度文本区域扩边锐化后重识别", &tr::EnhanceOptions::refineLowConf},
+    {L"彩色格线", L"彩色表格线检测", L"额外检测浅蓝、浅绿等低对比度彩色边框", &tr::EnhanceOptions::colorRules},
 };
 
 constexpr float kToggleSwitchW = 34.0f;
@@ -290,8 +287,9 @@ constexpr int kCtrlTableZoomOut = 131;
 constexpr int kCtrlTableZoomFit = 132;
 constexpr int kCtrlTableZoom100 = 133;
 constexpr int kCtrlTableZoomIn = 134;
-constexpr int kCtrlToggleEnhance = 135;
 constexpr int kCtrlToggleAutoCopy = 136;
+constexpr int kCtrlEnhanceChipBase = 137;  // 137..141: direct 1-click enhance toggle chips
+constexpr int kCtrlEnhanceClear = 142;     // reset all enhance chips to off
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -637,7 +635,7 @@ int defaultChoiceIndex(const ModelChoice* items, int count) {
 // ---------------------------------------------------------------------------
 // UI Control Model & State
 // ---------------------------------------------------------------------------
-enum class CtrlKind { Button, Combo, Edit, Toggle };
+enum class CtrlKind { Button, Combo, Edit, Toggle, Chip };
 enum class BtnVariant { Standard, Accent, Subtle, Danger };
 enum class IconKind {
   None,
@@ -740,11 +738,8 @@ struct Layout {
   D2D1_RECT_F tableCard{};
   D2D1_RECT_F tableHeader{};
   D2D1_RECT_F tableBody{};
+  D2D1_RECT_F enhanceHeader{};
   D2D1_RECT_F comboPopup{};
-  D2D1_RECT_F enhancePopup{};
-  D2D1_RECT_F enhanceAllOnBtn{};
-  D2D1_RECT_F enhanceAllOffBtn{};
-  D2D1_RECT_F enhanceItemRects[kEnhanceItemCount]{};
 };
 
 class FluentDropTarget;
@@ -856,11 +851,6 @@ struct AppState {
   int focusEdit = -1;
   bool caretPhase = true;
   int hotPopupItem = -1;
-  bool enhancePopupOpen = false;
-  int hotEnhanceItem = kEnhHitNone;
-  int enhanceDown = kEnhHitNone;
-  int enhanceHotPart = 0;   // 0=none, 1=expand label area, 2=master switch
-  int enhanceDownPart = 0;  // 0=none, 1=expand label area, 2=master switch
   int hotCaptionBtn = 0;  // 0=none, 1=min, 2=max, 3=close
   InfoBarState infoBar;
 
@@ -870,6 +860,7 @@ struct AppState {
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
   bool autoCopyTsv = false;               // copy table as TSV automatically after recognition
+  bool autoRecognize = false;             // start recognition automatically after loading an image
   tr::EnhanceOptions enhance;             // granular capture enhancements
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
   bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
@@ -921,6 +912,7 @@ struct AppState {
   D2D1_RECT_F settingsTabRects[kSettingsTabCount]{};
   // Tab 0: 识别与导出
   D2D1_RECT_F settingsAutoCopyRect{};
+  D2D1_RECT_F settingsAutoRecognizeRect{};
   D2D1_RECT_F settingsXlsxSmartRect{};
   D2D1_RECT_F settingsXlsxStyleRect{};
   // Tab 1: 图像增强
@@ -1060,6 +1052,7 @@ tr::AppConfig g_config;
 void layoutUI();
 void layoutModals();
 void loadImageFromPath(const std::wstring& path);
+void startRecognition();
 void ensureAnimTimer();
 void setInfoBar(InfoSeverity sev, const std::wstring& msg);
 void syncControlStates();
@@ -1133,6 +1126,7 @@ class FluentDropTarget final : public IDropTarget {
       g->dragOver = false;
       if (ok && !g->busy) {
         loadImageFromPath(path);
+        if (g->autoRecognize && !g->imagePath.empty()) startRecognition();
       } else if (ok && g->busy) {
         setInfoBar(InfoSeverity::Warning, L"正在识别中，请先取消或等待当前任务完成。");
       } else {
@@ -1815,31 +1809,6 @@ void drawChevronDown(float cx, float cy, float size, const D2D1_COLOR_F& color) 
                   g->roundStroke);
 }
 
-void drawChevronRight(float cx, float cy, float size, const D2D1_COLOR_F& color) {
-  setBrush(color);
-  float w = size * 0.24f, h = size * 0.42f;
-  g->dc->DrawLine(D2D1::Point2F(cx - w, cy - h), D2D1::Point2F(cx + w, cy), g->brush, 1.3f,
-                  g->roundStroke);
-  g->dc->DrawLine(D2D1::Point2F(cx + w, cy), D2D1::Point2F(cx - w, cy + h), g->brush, 1.3f,
-                  g->roundStroke);
-}
-
-void closeEnhancePopup() {
-  g->enhancePopupOpen = false;
-  g->hotEnhanceItem = kEnhHitNone;
-  g->enhanceDown = kEnhHitNone;
-}
-
-D2D1_RECT_F enhanceExpandHitRect(const D2D1_RECT_F& r) {
-  const float swL = r.right - kToggleSwitchPadR - kToggleSwitchW;
-  return D2D1::RectF(r.left, r.top, swL - 6.0f, r.bottom);
-}
-
-bool isEnhanceSwitchHit(const Ctrl& c, float x, float y) {
-  return x >= (c.rect.right - kToggleSwitchPadR - kToggleSwitchW - 4.0f) &&
-         x <= c.rect.right && y >= c.rect.top && y <= c.rect.bottom;
-}
-
 // ---------------------------------------------------------------------------
 // Controls Initialization & 3-Column Responsive Layout (Pure DIPs)
 // ---------------------------------------------------------------------------
@@ -1915,6 +1884,14 @@ void initControls() {
     c.tooltip = tip;
     g->controls.push_back(std::move(c));
   };
+  auto addChip = [&](int id, const wchar_t* label, const std::wstring& tip) {
+    Ctrl c{};
+    c.id = id;
+    c.kind = CtrlKind::Chip;
+    c.label = label;
+    c.tooltip = tip;
+    g->controls.push_back(std::move(c));
+  };
   auto setTip = [&](int id, const wchar_t* tip) {
     if (Ctrl* c = findCtrl(id)) c->tooltip = tip;
   };
@@ -1953,8 +1930,12 @@ void initControls() {
     addEdit(kCtrlTencentKeyEdit, L"腾讯云 SecretKey", key, L"SecretKey", true, true);
   }
   addBtn(kCtrlTencentSave, L"保存腾讯云密钥", BtnVariant::Subtle, IconKind::Check);
-  addToggle(kCtrlToggleEnhance, L"图像增强",
-            L"点击左侧展开 5 项独立开关，或点击右侧开关一键全开");
+  for (int i = 0; i < kEnhanceItemCount; ++i) {
+    addChip(kCtrlEnhanceChipBase + i, kEnhanceItems[i].shortLabel,
+            std::wstring(kEnhanceItems[i].title) + L"：" + kEnhanceItems[i].subtitle);
+  }
+  addBtn(kCtrlEnhanceClear, L"清空", BtnVariant::Subtle, IconKind::None);
+  setTip(kCtrlEnhanceClear, L"关闭所有图像增强选项，恢复基线识别");
   addToggle(kCtrlToggleAutoCopy, L"自动复制 TSV",
             L"识别完成后自动将表格复制到剪贴板，可直接粘贴到 Excel / WPS");
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
@@ -2011,37 +1992,19 @@ void syncControlStates() {
   const bool multiTables = g->tables.size() > 1;
   setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
   setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
-  auto formatEnhanceSummary = [](const tr::EnhanceOptions& e) {
-    std::wstring s;
-    auto add = [&](const wchar_t* name) {
-      if (!s.empty()) s += L"、";
-      s += name;
-    };
-    if (e.cropMargins) add(L"纯色留白裁剪");
-    if (e.invertDarkMode) add(L"深色模式反色");
-    if (e.deskew) add(L"轻微倾斜校正");
-    if (e.refineLowConf) add(L"低置信度二次识别");
-    if (e.colorRules) add(L"彩色表格线检测");
-    return s;
-  };
-  setState(kCtrlToggleEnhance, !g->busy && !tencent, true);
-  if ((g->busy || tencent) && g->enhancePopupOpen) {
-    closeEnhancePopup();
-  }
-  if (Ctrl* enh = findCtrl(kCtrlToggleEnhance)) {
-    const int cnt = g->enhance.enabledCount();
-    enh->checked = (cnt > 0);
-    enh->label =
-        (cnt > 0) ? (L"图像增强 (" + std::to_wstring(cnt) + L"/5)") : L"图像增强";
-    if (tencent) {
-      enh->tooltip = L"腾讯云模式由云端直接处理，不适用本地图像增强";
-    } else if (cnt > 0) {
-      enh->tooltip = L"已开启：" + formatEnhanceSummary(g->enhance) +
-                     L"（点击左侧展开单项开关，点击右侧开关一键全关）";
-    } else {
-      enh->tooltip = L"点击左侧展开 5 项独立开关，或点击右侧开关一键全开";
+  for (int i = 0; i < kEnhanceItemCount; ++i) {
+    if (Ctrl* chip = findCtrl(kCtrlEnhanceChipBase + i)) {
+      chip->enabled = !g->busy && !tencent;
+      chip->visible = true;
+      chip->checked = g->enhance.*(kEnhanceItems[i].field);
+      chip->tooltip = tencent
+                          ? L"腾讯云模式由云端直接处理，不适用本地图像增强"
+                          : (std::wstring(kEnhanceItems[i].title) + L"：" +
+                             kEnhanceItems[i].subtitle);
     }
   }
+  const bool hasAnyEnhance = g->enhance.any();
+  setState(kCtrlEnhanceClear, !g->busy && !tencent && hasAnyEnhance, !tencent && hasAnyEnhance);
   setState(kCtrlToggleAutoCopy, !g->busy, true);
   if (Ctrl* ac = findCtrl(kCtrlToggleAutoCopy)) {
     ac->checked = g->autoCopyTsv;
@@ -2092,7 +2055,7 @@ void syncControlStates() {
       runBtn->enabled = hasImg;
       runBtn->variant = BtnVariant::Accent;
       runBtn->icon = IconKind::Play;
-      runBtn->label = L"开始识别";
+      runBtn->label = hasGrid ? L"重新识别" : L"开始识别";
     }
   }
 }
@@ -2149,20 +2112,20 @@ void layoutUI() {
   const float cardTop = y;
   const float innerX = sx + 12.0f;
   const float innerW = sw - 24.0f;
-  float cy = cardTop + 34.0f;
+  float cy = cardTop + 32.0f;
 
   auto placeCombo = [&](int id) {
-    cy += 18.0f;
-    if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
-    cy += 32.0f + 6.0f;
+    cy += 17.0f;
+    if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+    cy += 31.0f + 5.0f;
   };
   const bool paddleCloud = sourceIsPaddleCloud();
   const bool tencent = sourceIsTencent();
 
   auto placeEdit = [&](int id) {
-    cy += 18.0f;
-    if (Ctrl* e = findCtrl(id)) e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 32.0f);
-    cy += 32.0f + 6.0f;
+    cy += 17.0f;
+    if (Ctrl* e = findCtrl(id)) e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+    cy += 31.0f + 5.0f;
   };
 
   placeCombo(kCtrlComboSource);
@@ -2185,22 +2148,42 @@ void layoutUI() {
     placeCombo(kCtrlComboRec);
   }
 
-  // Hairline divider + quick recognition toggles right inside the card.
-  g->layout.modelOptionsDividerY = cy + 3.0f;
-  cy += 9.0f;
-  if (Ctrl* c = findCtrl(kCtrlToggleEnhance)) {
-    c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
+  // Hairline divider + direct 1-click image-enhancement chips + auto-copy toggle.
+  g->layout.modelOptionsDividerY = cy + 2.0f;
+  cy += 7.0f;
+  g->layout.enhanceHeader = D2D1::RectF(innerX, cy, innerX + innerW - 42.0f, cy + 18.0f);
+  if (Ctrl* clr = findCtrl(kCtrlEnhanceClear)) {
+    clr->rect = D2D1::RectF(innerX + innerW - 38.0f, cy - 1.0f, innerX + innerW + 2.0f, cy + 19.0f);
   }
-  cy += 28.0f + 2.0f;
+  cy += 21.0f;
+  const float chipGap = 5.0f;
+  const float chipH = 24.0f;
+  const float chipW3 = (innerW - 2.0f * chipGap) / 3.0f;
+  for (int i = 0; i < 3; ++i) {
+    if (Ctrl* c = findCtrl(kCtrlEnhanceChipBase + i)) {
+      float x0 = innerX + (float)i * (chipW3 + chipGap);
+      c->rect = D2D1::RectF(x0, cy, x0 + chipW3, cy + chipH);
+    }
+  }
+  cy += chipH + 5.0f;
+  const float chipW2 = (innerW - chipGap) * 0.5f;
+  for (int i = 0; i < 2; ++i) {
+    if (Ctrl* c = findCtrl(kCtrlEnhanceChipBase + 3 + i)) {
+      float x0 = innerX + (float)i * (chipW2 + chipGap);
+      c->rect = D2D1::RectF(x0, cy, x0 + chipW2, cy + chipH);
+    }
+  }
+  cy += chipH + 6.0f;
+
   if (Ctrl* c = findCtrl(kCtrlToggleAutoCopy)) {
-    c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
+    c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 26.0f);
   }
-  cy += 28.0f + 6.0f;
+  cy += 26.0f + 5.0f;
 
   if (Ctrl* c = findCtrl(kCtrlResetModels)) {
-    c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+    c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 28.0f);
   }
-  cy += 30.0f + 8.0f;
+  cy += 28.0f + 8.0f;
   g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cy);
 
   const float bottomGroupH = 42.0f + 10.0f + 36.0f + 8.0f + 36.0f;
@@ -2384,8 +2367,9 @@ void layoutModals() {
 
     // Tab 0: 识别与导出
     g->settingsAutoCopyRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
-    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 194.0f, contentR, T + 250.0f);
-    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 258.0f, contentR, T + 314.0f);
+    g->settingsAutoRecognizeRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
+    g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 254.0f, contentR, T + 310.0f);
+    g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 318.0f, contentR, T + 374.0f);
 
     // Tab 1: 图像增强
     g->settingsEnhanceCropRect = D2D1::RectF(contentL, T + 92.0f, contentR, T + 148.0f);
@@ -3151,7 +3135,11 @@ void pasteImageFromClipboard() {
     g->tempClipboardFile = path;
   }
   loadImageFromPath(path);
-  if (isTemp) setInfoBar(InfoSeverity::Info, L"已从剪贴板导入图片。");
+  if (g->autoRecognize && !g->imagePath.empty()) {
+    startRecognition();
+  } else if (isTemp) {
+    setInfoBar(InfoSeverity::Info, L"已从剪贴板导入图片。");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3183,6 +3171,7 @@ void openImageDialog() {
         std::wstring wpath = path;
         CoTaskMemFree(path);
         loadImageFromPath(wpath);
+        if (g->autoRecognize && !g->imagePath.empty()) startRecognition();
       }
       release(item);
     }
@@ -3376,7 +3365,6 @@ void startRecognition() {
   g->ringPhase = 0.0f;
   g->progressStage = missingModels.empty() ? L"正在准备识别…" : L"正在检查缺失模型…";
   g->openCombo = -1;
-  closeEnhancePopup();
   clearInfoBar();
   syncControlStates();
   ensureAnimTimer();
@@ -3444,14 +3432,16 @@ void startRecognition() {
       };
 
       // Reuse the cached recognizer when the selected models and backend are unchanged;
-      // the predictors stay loaded and the next run skips the model-load time. Rebuilt
-      // only when the selection differs (or after the idle release cleared it).
+      // toggling image-enhancement options updates them in place without reloading models.
       tr::Recognizer* rec;
       {
         std::lock_guard<std::mutex> lock(g->recMutex);
-        if (!g->cachedRec || g->cachedDirs != dirs) {
+        if (!g->cachedRec || !g->cachedDirs.sameModels(dirs)) {
           g->cachedRec = std::make_unique<tr::Recognizer>(dirs, provision, true);
           g->cachedDirs = dirs;
+        } else if (g->cachedDirs.enhance != dirs.enhance) {
+          g->cachedRec->setEnhance(dirs.enhance);
+          g->cachedDirs.enhance = dirs.enhance;
         }
         g->cachedRec->setProvision(provision);
         rec = g->cachedRec.get();
@@ -3576,16 +3566,20 @@ void paintSidebarSurface() {
   fillRound(mc, kRadiusCard, g->theme.cardFill);
   strokeRound(mc, kRadiusCard, 1.0f, g->theme.cardStroke);
   drawText(L"识别配置", g->fmtSection,
-           D2D1::RectF(mc.left + 12.0f, mc.top + 8.0f, mc.right - 12.0f, mc.top + 32.0f),
+           D2D1::RectF(mc.left + 12.0f, mc.top + 7.0f, mc.right - 12.0f, mc.top + 30.0f),
            g->theme.textPrimary);
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, mc.top + 34.0f),
-                  D2D1::Point2F(mc.right - 12.0f, mc.top + 34.0f), g->brush, 1.0f);
+  g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, mc.top + 32.0f),
+                  D2D1::Point2F(mc.right - 12.0f, mc.top + 32.0f), g->brush, 1.0f);
   if (g->layout.modelOptionsDividerY > mc.top + 40.0f &&
       g->layout.modelOptionsDividerY < mc.bottom - 10.0f) {
     g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, g->layout.modelOptionsDividerY),
                     D2D1::Point2F(mc.right - 12.0f, g->layout.modelOptionsDividerY), g->brush,
                     1.0f);
+  }
+  if (g->layout.enhanceHeader.bottom > g->layout.enhanceHeader.top) {
+    drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
+             sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
   }
 }
 
@@ -4409,7 +4403,39 @@ void paintControls() {
     const D2D1_RECT_F& r = c.rect;
     if (r.right <= r.left || r.bottom <= r.top) continue;
 
+    if (c.kind == CtrlKind::Chip) {
+      const float rad = 5.0f;
+      if (!c.enabled) {
+        fillRound(r, rad, g->theme.ctrlDisabled);
+        strokeRound(r, rad, 1.0f, g->theme.divider);
+        drawText(c.label, g->fmtCaptionWrapCenter, r, g->theme.textDisabled);
+      } else if (c.checked) {
+        D2D1_COLOR_F bg = c.down
+                              ? g->theme.accentPressed
+                              : lerpColor(g->theme.accentSubtle, g->theme.subtleHover,
+                                          c.hoverAnim * 0.35f);
+        fillRound(r, rad, bg);
+        strokeRound(r, rad, 1.0f, c.down ? g->theme.accentPressed : g->theme.accent);
+        D2D1_COLOR_F fg = c.down ? g->theme.textOnAccent : g->theme.accent;
+        drawText(c.label, g->fmtCaptionWrapCenter, r, fg);
+      } else {
+        D2D1_COLOR_F bg = c.down ? g->theme.ctrlPressed
+                                 : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim);
+        fillRound(r, rad, bg);
+        strokeRound(r, rad, 1.0f, g->theme.ctrlStroke);
+        D2D1_COLOR_F fg = c.hot ? g->theme.textPrimary : g->theme.textSecondary;
+        drawText(c.label, g->fmtCaptionWrapCenter, r, fg);
+      }
+      continue;
+    }
+
     if (c.kind == CtrlKind::Toggle) {
+      if (c.enabled && (c.hoverAnim > 0.005f || c.down)) {
+        D2D1_COLOR_F rowBg =
+            c.down ? g->theme.subtlePressed
+                   : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover, c.hoverAnim);
+        fillRound(r, kRadiusCtrl, rowBg);
+      }
       const float swW = kToggleSwitchW;
       const float swH = kToggleSwitchH;
       const float swR = r.right - kToggleSwitchPadR;
@@ -4417,54 +4443,16 @@ void paintControls() {
       const float midY = (r.top + r.bottom) * 0.5f;
       const D2D1_RECT_F track = D2D1::RectF(swL, midY - swH * 0.5f, swR, midY + swH * 0.5f);
 
-      const bool isEnhance = (c.id == kCtrlToggleEnhance);
-      if (isEnhance) {
-        const D2D1_RECT_F leftZone = enhanceExpandHitRect(r);
-        const bool leftHot = c.enabled && (g->enhanceHotPart == 1);
-        const bool leftDown = leftHot && (g->enhanceDownPart == 1);
-        if (g->enhancePopupOpen && c.enabled) {
-          fillRound(leftZone, kRadiusCtrl, g->theme.accentSubtle);
-        } else if (leftHot || leftDown) {
-          D2D1_COLOR_F rowBg =
-              leftDown ? g->theme.subtlePressed
-                       : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover,
-                                   std::max(c.hoverAnim, leftHot ? 1.0f : 0.0f));
-          fillRound(leftZone, kRadiusCtrl, rowBg);
-        }
-        D2D1_COLOR_F lblCol = !c.enabled
-                                  ? g->theme.textDisabled
-                                  : (g->enhancePopupOpen ? g->theme.accent : g->theme.textPrimary);
-        drawText(c.label, g->fmtBody,
-                 D2D1::RectF(r.left + 4.0f, r.top, leftZone.right - 16.0f, r.bottom), lblCol);
-        D2D1_COLOR_F chevCol =
-            !c.enabled
-                ? g->theme.textDisabled
-                : (g->enhancePopupOpen
-                       ? g->theme.accent
-                       : (leftHot ? g->theme.textPrimary : g->theme.textTertiary));
-        drawChevronRight(leftZone.right - 8.0f, midY, 9.0f, chevCol);
-      } else {
-        if (c.enabled && (c.hoverAnim > 0.005f || c.down)) {
-          D2D1_COLOR_F rowBg =
-              c.down ? g->theme.subtlePressed
-                     : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover, c.hoverAnim);
-          fillRound(r, kRadiusCtrl, rowBg);
-        }
-        drawText(c.label, g->fmtBody,
-                 D2D1::RectF(r.left + 4.0f, r.top, swL - 8.0f, r.bottom),
-                 c.enabled ? g->theme.textPrimary : g->theme.textDisabled);
-      }
-
-      const bool swHot = isEnhance ? (c.enabled && g->enhanceHotPart == 2) : c.hot;
-      const bool swDown = isEnhance ? (swHot && g->enhanceDownPart == 2) : c.down;
-      const float swAnim = isEnhance ? (swHot ? 1.0f : 0.0f) : c.hoverAnim;
+      drawText(c.label, g->fmtBody,
+               D2D1::RectF(r.left + 4.0f, r.top, swL - 8.0f, r.bottom),
+               c.enabled ? g->theme.textPrimary : g->theme.textDisabled);
 
       if (c.checked) {
         D2D1_COLOR_F tf =
             !c.enabled
                 ? g->theme.ctrlDisabled
-                : (swDown ? g->theme.accentPressed
-                          : lerpColor(g->theme.accent, g->theme.accentHover, swAnim));
+                : (c.down ? g->theme.accentPressed
+                          : lerpColor(g->theme.accent, g->theme.accentHover, c.hoverAnim));
         fillRound(track, swH * 0.5f, tf);
         setBrush(c.enabled ? g->theme.textOnAccent : g->theme.textDisabled);
         g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swR - 9.0f, midY), 5.5f, 5.5f), g->brush);
@@ -4472,12 +4460,12 @@ void paintControls() {
         D2D1_COLOR_F tf =
             !c.enabled
                 ? g->theme.ctrlDisabled
-                : (swDown ? g->theme.ctrlPressed
-                          : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, swAnim));
+                : (c.down ? g->theme.ctrlPressed
+                          : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim));
         fillRound(track, swH * 0.5f, tf);
         strokeRound(track, swH * 0.5f, 1.0f, g->theme.ctrlStroke);
         setBrush(!c.enabled ? g->theme.textDisabled
-                            : (swHot ? g->theme.textPrimary : g->theme.textSecondary));
+                            : (c.hot ? g->theme.textPrimary : g->theme.textSecondary));
         g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 9.0f, midY), 5.5f, 5.5f), g->brush);
       }
       continue;
@@ -4643,7 +4631,8 @@ void paintControls() {
       drawText(c.label, lblFmt,
                D2D1::RectF(startX + iconSz + gap, r.top, r.right - 8.0f, r.bottom), fg);
     } else {
-      drawText(c.label, g->fmtBodyCenter, r, fg);
+      drawText(c.label, (r.bottom - r.top <= 22.0f) ? g->fmtCaptionWrapCenter : g->fmtBodyCenter, r,
+               fg);
     }
   }
 }
@@ -4687,131 +4676,6 @@ void paintComboPopup() {
     drawText(c.items[i].label, isSel ? g->fmtBodyStrong : g->fmtBody,
              D2D1::RectF(item.left + 12.0f, item.top, item.right - 8.0f, item.bottom),
              g->theme.textPrimary);
-  }
-}
-
-void layoutEnhancePopup() {
-  Ctrl* anchor = findCtrl(kCtrlToggleEnhance);
-  if (!anchor) return;
-  const float popW = 312.0f;
-  const float headerH = 34.0f;
-  const float itemH = 46.0f;
-  const float padY = 6.0f;
-  const float popH = padY + headerH + 6.0f + itemH * kEnhanceItemCount + padY;
-
-  float popL = g->layout.modelCard.right + 8.0f;
-  if (popL + popW > g->clientDip.width - 10.0f) {
-    popL = std::max(10.0f, g->clientDip.width - popW - 10.0f);
-  }
-  float popT = anchor->rect.top - 42.0f;
-  const float minT = g->layout.titleBar.bottom + 8.0f;
-  const float maxT = std::max(minT, g->clientDip.height - popH - 10.0f);
-  popT = std::clamp(popT, minT, maxT);
-
-  const D2D1_RECT_F pop = D2D1::RectF(popL, popT, popL + popW, popT + popH);
-  g->layout.enhancePopup = pop;
-
-  const float btnH = 24.0f;
-  const float btnW = 42.0f;
-  const float btnY = pop.top + padY + (headerH - btnH) * 0.5f;
-  g->layout.enhanceAllOffBtn =
-      D2D1::RectF(pop.right - 10.0f - btnW, btnY, pop.right - 10.0f, btnY + btnH);
-  g->layout.enhanceAllOnBtn = D2D1::RectF(g->layout.enhanceAllOffBtn.left - 4.0f - btnW, btnY,
-                                          g->layout.enhanceAllOffBtn.left - 4.0f, btnY + btnH);
-
-  const float listTop = pop.top + padY + headerH + 6.0f;
-  for (int i = 0; i < kEnhanceItemCount; ++i) {
-    g->layout.enhanceItemRects[i] = D2D1::RectF(
-        pop.left + 6.0f, listTop + i * itemH, pop.right - 6.0f, listTop + (i + 1) * itemH - 2.0f);
-  }
-}
-
-void paintEnhancePopup() {
-  if (!g->enhancePopupOpen) return;
-  layoutEnhancePopup();
-  const D2D1_RECT_F& pop = g->layout.enhancePopup;
-  if (pop.right <= pop.left || pop.bottom <= pop.top) return;
-
-  for (int k = 4; k >= 1; --k) {
-    float spread = (float)k * 1.5f;
-    fillRound(D2D1::RectF(pop.left - spread, pop.top - spread * 0.5f + 3.0f, pop.right + spread,
-                          pop.bottom + spread + 3.0f),
-              9.0f, rgba(0, 0, 0, g->dark ? 0.12f : 0.05f));
-  }
-
-  fillRound(pop, kRadiusCard, g->theme.flyoutFill);
-  strokeRound(pop, kRadiusCard, 1.0f, g->theme.flyoutStroke);
-
-  // Header: title + enabled count + quick "全开" / "全关" buttons.
-  const float hdrTop = pop.top + 6.0f;
-  const float hdrBot = hdrTop + 34.0f;
-  const int cnt = g->enhance.enabledCount();
-  const float titleW = textWidth(L"图像增强", g->fmtBodyStrong);
-  drawText(L"图像增强", g->fmtBodyStrong,
-           D2D1::RectF(pop.left + 12.0f, hdrTop, pop.left + 12.0f + titleW + 4.0f, hdrBot),
-           g->theme.textPrimary);
-  drawText(std::to_wstring(cnt) + L"/5", g->fmtCaption,
-           D2D1::RectF(pop.left + 12.0f + titleW + 8.0f, hdrTop + 1.0f,
-                       g->layout.enhanceAllOnBtn.left - 6.0f, hdrBot),
-           cnt > 0 ? g->theme.accent : g->theme.textTertiary);
-
-  auto paintQuickBtn = [&](const D2D1_RECT_F& br, int hitId, const wchar_t* text, bool enabled) {
-    const bool hot = enabled && (g->hotEnhanceItem == hitId);
-    const bool down = hot && (g->enhanceDown == hitId);
-    if (hot || down) {
-      fillRound(br, 4.0f, down ? g->theme.subtlePressed : g->theme.subtleHover);
-    }
-    D2D1_COLOR_F fg = !enabled ? g->theme.textDisabled
-                               : (hot ? g->theme.accent : g->theme.textSecondary);
-    drawText(text, g->fmtCaptionWrapCenter, br, fg);
-  };
-  paintQuickBtn(g->layout.enhanceAllOnBtn, kEnhHitEnableAll, L"全开", !g->enhance.all());
-  paintQuickBtn(g->layout.enhanceAllOffBtn, kEnhHitDisableAll, L"全关", g->enhance.any());
-
-  setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(pop.left + 10.0f, hdrBot + 2.5f),
-                  D2D1::Point2F(pop.right - 10.0f, hdrBot + 2.5f), g->brush, 1.0f);
-
-  // Five independent toggle rows.
-  for (int i = 0; i < kEnhanceItemCount; ++i) {
-    const D2D1_RECT_F& item = g->layout.enhanceItemRects[i];
-    const int hitId = kEnhHitItemBase + i;
-    const bool hot = (g->hotEnhanceItem == hitId);
-    const bool down = hot && (g->enhanceDown == hitId);
-    const bool on = g->enhance.*(kEnhanceItems[i].field);
-
-    if (hot || down) {
-      fillRound(item, kRadiusCtrl, down ? g->theme.subtlePressed : g->theme.subtleHover);
-    }
-
-    const float swW = kToggleSwitchW;
-    const float swH = kToggleSwitchH;
-    const float swR = item.right - 10.0f;
-    const float swL = swR - swW;
-    const float midY = (item.top + item.bottom) * 0.5f;
-    const D2D1_RECT_F track = D2D1::RectF(swL, midY - swH * 0.5f, swR, midY + swH * 0.5f);
-
-    drawText(kEnhanceItems[i].title, g->fmtBodyStrong,
-             D2D1::RectF(item.left + 10.0f, item.top + 4.0f, swL - 10.0f, item.top + 22.0f),
-             g->theme.textPrimary);
-    drawText(kEnhanceItems[i].subtitle, g->fmtCaption,
-             D2D1::RectF(item.left + 10.0f, item.top + 22.0f, swL - 10.0f, item.bottom - 3.0f),
-             g->theme.textTertiary);
-
-    if (on) {
-      D2D1_COLOR_F tf =
-          down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent);
-      fillRound(track, swH * 0.5f, tf);
-      setBrush(g->theme.textOnAccent);
-      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swR - 9.0f, midY), 5.5f, 5.5f), g->brush);
-    } else {
-      D2D1_COLOR_F tf =
-          down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill);
-      fillRound(track, swH * 0.5f, tf);
-      strokeRound(track, swH * 0.5f, 1.0f, g->theme.ctrlStroke);
-      setBrush(hot ? g->theme.textPrimary : g->theme.textSecondary);
-      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 9.0f, midY), 5.5f, 5.5f), g->brush);
-    }
   }
 }
 
@@ -5328,7 +5192,7 @@ void paintSettings() {
   if (g->settingsTab == kSettingsTabRecognition) {
     drawText(L"识别与导出", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
-    drawText(L"配置识别后行为与 XLSX 导出格式；图像增强可在主界面或「图像增强」分页按项开关。",
+    drawText(L"配置识别流程与 XLSX 导出格式；图像增强可在左侧栏一键按项开关。",
              g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
              g->theme.textTertiary);
 
@@ -5336,9 +5200,12 @@ void paintSettings() {
              D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
     paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"识别后自动复制表格 (TSV)",
                     L"识别完成自动写入剪贴板，后台快捷键识别时不弹出导出窗口", g->autoCopyTsv);
+    paintToggleCard(g->settingsAutoRecognizeRect, kSetHitAutoRecognize, L"导入图片后自动识别",
+                    L"粘贴截图、拖入或打开图片后立即开始识别，无需再点开始识别",
+                    g->autoRecognize);
 
     drawText(L"XLSX 导出", g->fmtSection,
-             D2D1::RectF(contentL, T + 170.0f, contentR, T + 190.0f), g->theme.textPrimary);
+             D2D1::RectF(contentL, T + 230.0f, contentR, T + 250.0f), g->theme.textPrimary);
     paintToggleCard(g->settingsXlsxSmartRect, kSetHitXlsxSmartTypes, L"智能识别数值类型",
                     L"数字、百分比和金额按数值写入，保留前导零编号与长数字为文本",
                     g->xlsxSmartTypes);
@@ -5536,7 +5403,7 @@ void paintSettings() {
 }
 
 void paintTooltip() {
-  if (g->closeDialogOpen || g->settingsOpen || g->openCombo >= 0 || g->enhancePopupOpen) return;
+  if (g->closeDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
   const Ctrl& c = g->controls[g->hotCtrl];
   if (!c.visible || c.tooltip.empty()) return;
@@ -5589,7 +5456,6 @@ void paint() {
   paintTableCard();
   paintControls();
   paintComboPopup();
-  paintEnhancePopup();
   paintTooltip();
   paintCloseDialog();
   paintSettings();
@@ -5633,16 +5499,6 @@ int hitPopupItem(float x, float y) {
   return (idx >= 0 && idx < c.itemCount) ? idx : -1;
 }
 
-int hitEnhancePopupItem(float x, float y) {
-  if (!g->enhancePopupOpen || !ptInRect(g->layout.enhancePopup, x, y)) return kEnhHitNone;
-  if (!g->enhance.all() && ptInRect(g->layout.enhanceAllOnBtn, x, y)) return kEnhHitEnableAll;
-  if (g->enhance.any() && ptInRect(g->layout.enhanceAllOffBtn, x, y)) return kEnhHitDisableAll;
-  for (int i = 0; i < kEnhanceItemCount; ++i) {
-    if (ptInRect(g->layout.enhanceItemRects[i], x, y)) return kEnhHitItemBase + i;
-  }
-  return kEnhHitNone;
-}
-
 int hitCaptionButton(float x, float y) {
   if (ptInRect(g->layout.capClose, x, y)) return 3;
   if (ptInRect(g->layout.capMax, x, y)) return 2;
@@ -5679,6 +5535,7 @@ int hitSettingsElement(float x, float y) {
   }
   if (g->settingsTab == kSettingsTabRecognition) {
     if (ptInRect(g->settingsAutoCopyRect, x, y)) return kSetHitAutoCopyTsv;
+    if (ptInRect(g->settingsAutoRecognizeRect, x, y)) return kSetHitAutoRecognize;
     if (ptInRect(g->settingsXlsxSmartRect, x, y)) return kSetHitXlsxSmartTypes;
     if (ptInRect(g->settingsXlsxStyleRect, x, y)) return kSetHitXlsxVisualStyle;
   } else if (g->settingsTab == kSettingsTabEnhance) {
@@ -5913,6 +5770,7 @@ bool isGlobalHotkeyActive() {
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
   g->autoCopyTsv = false;
+  g->autoRecognize = false;
   g->enhance = tr::EnhanceOptions{};
   g->xlsxSmartTypes = false;
   g->xlsxVisualStyle = false;
@@ -5952,6 +5810,7 @@ void loadHotkeySettings() {
   }
   DWORD v = 0;
   if (readDword(kAutoCopyTsvValue, v)) g->autoCopyTsv = (v != 0);
+  if (readDword(kAutoRecognizeValue, v)) g->autoRecognize = (v != 0);
   bool hasGranularEnhance = false;
   if (readDword(kEnhanceCropMarginsValue, v)) {
     g->enhance.cropMargins = (v != 0);
@@ -6004,6 +5863,7 @@ void saveHotkeySettings() {
     writeDword(kShortcutMeta[i].regVkName, g->shortcuts[i].vk);
   }
   writeDword(kAutoCopyTsvValue, g->autoCopyTsv ? 1 : 0);
+  writeDword(kAutoRecognizeValue, g->autoRecognize ? 1 : 0);
   writeDword(kEnhanceCropMarginsValue, g->enhance.cropMargins ? 1 : 0);
   writeDword(kEnhanceInvertDarkModeValue, g->enhance.invertDarkMode ? 1 : 0);
   writeDword(kEnhanceDeskewValue, g->enhance.deskew ? 1 : 0);
@@ -6040,15 +5900,18 @@ void toggleAutoCopyTsv() {
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-void setAllEnhanceOptions(bool enabled) {
-  g->enhance = enabled ? tr::EnhanceOptions::allEnabled() : tr::EnhanceOptions{};
+void toggleAutoRecognize() {
+  g->autoRecognize = !g->autoRecognize;
   saveHotkeySettings();
-  syncControlStates();
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-void toggleEnhance() {
-  setAllEnhanceOptions(!g->enhance.any());
+void clearEnhanceOptions() {
+  if (!g->enhance.any()) return;
+  g->enhance = tr::EnhanceOptions{};
+  saveHotkeySettings();
+  syncControlStates();
+  if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 void toggleEnhanceOption(bool& flag) {
@@ -6094,7 +5957,6 @@ void openSettings() {
   g->settingsHot = kSetHitNone;
   g->settingsDown = kSetHitNone;
   g->openCombo = -1;
-  closeEnhancePopup();
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
     g->focusEdit = -1;
@@ -6152,6 +6014,7 @@ void resetCurrentSettingsTab() {
   }
   if (g->settingsTab == kSettingsTabRecognition) {
     g->autoCopyTsv = false;
+    g->autoRecognize = false;
     g->xlsxSmartTypes = false;
     g->xlsxVisualStyle = false;
     saveHotkeySettings();
@@ -6794,7 +6657,6 @@ void openCloseDialog() {
   g->closeDialogHot = 0;
   g->closeDialogDown = 0;
   g->openCombo = -1;
-  closeEnhancePopup();
   layoutUI();
   SetForegroundWindow(g->hwnd);
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -6821,7 +6683,6 @@ void openResultPopup(bool returnToTray) {
   g->popupDown = kExpHitNone;
   g->popupSelected = 0;
   g->openCombo = -1;
-  closeEnhancePopup();
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
     g->focusEdit = -1;
@@ -7039,11 +6900,16 @@ void onCommand(int id) {
         g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
       }
       break;
-    case kCtrlToggleEnhance:
-      toggleEnhance();
+    case kCtrlEnhanceClear:
+      clearEnhanceOptions();
       break;
     case kCtrlToggleAutoCopy:
       toggleAutoCopyTsv();
+      break;
+    default:
+      if (id >= kCtrlEnhanceChipBase && id < kCtrlEnhanceChipBase + kEnhanceItemCount) {
+        toggleEnhanceOption(g->enhance.*(kEnhanceItems[id - kCtrlEnhanceChipBase].field));
+      }
       break;
     case kCtrlThemeToggle:
       applyThemeMode(g->dark ? kThemeLight : kThemeDark, true);
@@ -7259,16 +7125,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
       float scale = g ? (g->dpi / 96.0f) : 1.0f;
       mmi->ptMinTrackSize.x = (LONG)(960.0f * scale);
-      mmi->ptMinTrackSize.y = (LONG)(620.0f * scale);
+      mmi->ptMinTrackSize.y = (LONG)(664.0f * scale);
       return 0;
     }
 
     case WM_ACTIVATE:
       g->windowActive = (LOWORD(wParam) != WA_INACTIVE);
-      if (!g->windowActive) {
-        if (g->openCombo >= 0) g->openCombo = -1;
-        if (g->enhancePopupOpen) closeEnhancePopup();
-      }
+      if (!g->windowActive && g->openCombo >= 0) g->openCombo = -1;
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
 
@@ -7278,7 +7141,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       float scale = g->dpi / 96.0f;
       g->clientDip = D2D1::SizeF((rc.right - rc.left) / scale, (rc.bottom - rc.top) / scale);
       g->openCombo = -1;
-      if (g->enhancePopupOpen) closeEnhancePopup();
       layoutUI();
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
@@ -7496,22 +7358,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      if (g->enhancePopupOpen) {
-        int item = hitEnhancePopupItem(dp.x, dp.y);
-        int part = 0;
-        if (Ctrl* enh = findCtrl(kCtrlToggleEnhance)) {
-          if (enh->visible && enh->enabled && ptInRect(enh->rect, dp.x, dp.y)) {
-            part = isEnhanceSwitchHit(*enh, dp.x, dp.y) ? 2 : 1;
-          }
-        }
-        if (item != g->hotEnhanceItem || part != g->enhanceHotPart) {
-          g->hotEnhanceItem = item;
-          g->enhanceHotPart = part;
-          InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-      }
-
       int cap = hitCaptionButton(dp.x, dp.y);
       if (cap != g->hotCaptionBtn) {
         g->hotCaptionBtn = cap;
@@ -7532,15 +7378,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ensureAnimTimer();
         dirty = true;
       }
-      int nextEnhPart = 0;
-      if (ctrl >= 0 && g->controls[ctrl].id == kCtrlToggleEnhance && g->controls[ctrl].enabled) {
-        nextEnhPart = isEnhanceSwitchHit(g->controls[ctrl], dp.x, dp.y) ? 2 : 1;
-      }
-      if (nextEnhPart != g->enhanceHotPart) {
-        g->enhanceHotPart = nextEnhPart;
-        dirty = true;
-      }
-
       for (Ctrl& e : g->controls) {
         if (e.kind != CtrlKind::Edit) continue;
         bool eh = e.visible && e.enabled && e.revealable && !e.text.empty() &&
@@ -7593,11 +7430,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->controls[g->hotCtrl].hot = false;
         g->hotCtrl = -1;
         ensureAnimTimer();
-        dirty = true;
-      }
-      if (g->enhanceHotPart != 0 || g->hotEnhanceItem != kEnhHitNone) {
-        g->enhanceHotPart = 0;
-        g->hotEnhanceItem = kEnhHitNone;
         dirty = true;
       }
       for (Ctrl& e : g->controls) {
@@ -7686,32 +7518,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      if (g->enhancePopupOpen) {
-        if (ptInRect(g->layout.enhancePopup, dp.x, dp.y)) {
-          int item = hitEnhancePopupItem(dp.x, dp.y);
-          g->enhanceDown = item;
-          g->hotEnhanceItem = item;
-          InvalidateRect(hwnd, nullptr, FALSE);
-          return 0;
-        }
-        if (Ctrl* enh = findCtrl(kCtrlToggleEnhance)) {
-          if (enh->visible && enh->enabled && ptInRect(enh->rect, dp.x, dp.y)) {
-            if (isEnhanceSwitchHit(*enh, dp.x, dp.y)) {
-              toggleEnhance();
-            } else {
-              closeEnhancePopup();
-            }
-            ReleaseCapture();
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-          }
-        }
-        closeEnhancePopup();
-        ReleaseCapture();
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-      }
-
       int cap = hitCaptionButton(dp.x, dp.y);
       if (cap == 3) {
         ReleaseCapture();
@@ -7780,9 +7586,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (ctrl >= 0 && g->controls[ctrl].enabled) {
         g->activeCtrl = ctrl;
         g->controls[ctrl].down = true;
-        if (g->controls[ctrl].id == kCtrlToggleEnhance) {
-          g->enhanceDownPart = isEnhanceSwitchHit(g->controls[ctrl], dp.x, dp.y) ? 2 : 1;
-        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -7810,7 +7613,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONDBLCLK: {
-      if (g->closeDialogOpen || g->settingsOpen || g->enhancePopupOpen) return 0;
+      if (g->closeDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
@@ -7887,6 +7690,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             toggleEnhanceOption(g->enhance.colorRules);
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
+          } else if (b == kSetHitAutoRecognize) {
+            toggleAutoRecognize();
           } else if (b == kSetHitXlsxSmartTypes) {
             g->xlsxSmartTypes = !g->xlsxSmartTypes;
             saveHotkeySettings();
@@ -7915,28 +7720,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
-      if (g->enhancePopupOpen) {
-        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        D2D1_POINT_2F dp = clientPxToDip(pt);
-        int item = hitEnhancePopupItem(dp.x, dp.y);
-        int down = g->enhanceDown;
-        g->enhanceDown = kEnhHitNone;
-        ReleaseCapture();
-        if (item != kEnhHitNone && item == down) {
-          if (item == kEnhHitEnableAll) {
-            if (!g->enhance.all()) setAllEnhanceOptions(true);
-          } else if (item == kEnhHitDisableAll) {
-            if (g->enhance.any()) setAllEnhanceOptions(false);
-          } else if (item >= kEnhHitItemBase && item < kEnhHitItemBase + kEnhanceItemCount) {
-            toggleEnhanceOption(g->enhance.*(kEnhanceItems[item - kEnhHitItemBase].field));
-          }
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-      }
       int ctrl = g->activeCtrl;
-      int enhDownPart = g->enhanceDownPart;
-      g->enhanceDownPart = 0;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->vThumbDown || g->hThumbDown;
       g->activeCtrl = -1;
       g->splitterDragging = false;
@@ -7955,23 +7739,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         D2D1_POINT_2F dp = clientPxToDip(pt);
         if (hitControl(dp.x, dp.y) == ctrl) {
           if (g->controls[ctrl].kind == CtrlKind::Combo) {
-            closeEnhancePopup();
             g->openCombo = (g->openCombo == ctrl) ? -1 : ctrl;
             g->hotPopupItem = -1;
-          } else if (g->controls[ctrl].id == kCtrlToggleEnhance) {
-            int upPart = isEnhanceSwitchHit(g->controls[ctrl], dp.x, dp.y) ? 2 : 1;
-            if (upPart == enhDownPart) {
-              if (upPart == 2) {
-                toggleEnhance();
-              } else {
-                g->openCombo = -1;
-                g->hotPopupItem = -1;
-                g->enhancePopupOpen = true;
-                g->hotEnhanceItem = kEnhHitNone;
-                g->enhanceDown = kEnhHitNone;
-                layoutEnhancePopup();
-              }
-            }
           } else {
             onCommand(g->controls[ctrl].id);
           }
@@ -7986,8 +7755,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->closeDialogDown = 0;
       g->popupDown = kExpHitNone;
       g->settingsDown = kSetHitNone;
-      g->enhanceDown = kEnhHitNone;
-      g->enhanceDownPart = 0;
       g->splitterDragging = false;
       g->panningPreview = false;
       g->vThumbDown = false;
@@ -7996,7 +7763,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_MOUSEWHEEL: {
-      if (g->closeDialogOpen || g->settingsOpen || g->enhancePopupOpen) return 0;
+      if (g->closeDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -8192,10 +7959,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       UINT vk = resolveVirtualKey(wParam, lParam);
       UINT mods = currentModifiers();
       if (g->shortcuts[kScCancelOrClose].matches(mods, vk)) {
-        if (g->enhancePopupOpen) {
-          closeEnhancePopup();
-          InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (g->openCombo >= 0) {
+        if (g->openCombo >= 0) {
           g->openCombo = -1;
           InvalidateRect(hwnd, nullptr, FALSE);
         } else if (g->busy) {
@@ -8272,6 +8036,45 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           onCommand(kCtrlTableZoom100);
           return 0;
         }
+        if (mods == 0 && (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT)) {
+          const int rows = (int)g->grid.size();
+          const int cols = (int)g->colWidths.size();
+          if (rows > 0 && cols > 0) {
+            int nr = g->selRow < 0 ? 0 : g->selRow;
+            int nc = g->selCol < 0 ? 0 : g->selCol;
+            if (g->selRow >= 0 && g->selCol >= 0) {
+              tr::CellSpan cur = gridSpanAt(nr, nc);
+              const int dr = (vk == VK_DOWN) ? 1 : (vk == VK_UP ? -1 : 0);
+              const int dc = (vk == VK_RIGHT) ? 1 : (vk == VK_LEFT ? -1 : 0);
+              if (dr > 0) nr = std::min(rows - 1, nr + std::max(1, cur.rowspan));
+              else if (dr < 0) nr = std::max(0, nr - 1);
+              if (dc > 0) nc = std::min(cols - 1, nc + std::max(1, cur.colspan));
+              else if (dc < 0) nc = std::max(0, nc - 1);
+              tr::CellSpan dst = gridSpanAt(nr, nc);
+              if (dst.anchorRow >= 0) {
+                nr = dst.anchorRow;
+                nc = dst.anchorCol;
+              }
+            }
+            g->selRow = nr;
+            g->selCol = nc;
+            TableMetrics tm = computeTableMetrics(g->layout.tableBody);
+            if (nr + 1 < (int)tm.rowY.size() && nc + 1 < (int)tm.colX.size()) {
+              const float cellTop = tm.rowY[nr];
+              const float cellBot = tm.rowY[nr + 1];
+              const float cellLeft = tm.colX[nc];
+              const float cellRight = tm.colX[nc + 1];
+              if (cellTop < g->scrollY) g->scrollY = cellTop;
+              else if (cellBot > g->scrollY + tm.viewH) g->scrollY = cellBot - tm.viewH;
+              if (cellLeft < g->scrollX) g->scrollX = cellLeft;
+              else if (cellRight > g->scrollX + tm.viewW) g->scrollX = cellRight - tm.viewW;
+              g->scrollX = std::clamp(g->scrollX, 0.0f, tm.maxScrollX);
+              g->scrollY = std::clamp(g->scrollY, 0.0f, tm.maxScrollY);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
       }
       if (msg == WM_SYSKEYDOWN) break;  // let DefWindowProcW handle Alt+F4 / Alt+Space
       return 0;
@@ -8294,20 +8097,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         D2D1_POINT_2F dp = clientPxToDip(pt);
         SetCursor(hitSettingsElement(dp.x, dp.y) ? LoadCursorW(nullptr, IDC_HAND)
                                                  : LoadCursorW(nullptr, IDC_ARROW));
-        return TRUE;
-      }
-      if (g->enhancePopupOpen) {
-        POINT pt{};
-        GetCursorPos(&pt);
-        ScreenToClient(hwnd, &pt);
-        D2D1_POINT_2F dp = clientPxToDip(pt);
-        bool hand = (hitEnhancePopupItem(dp.x, dp.y) != kEnhHitNone);
-        if (!hand) {
-          if (Ctrl* enh = findCtrl(kCtrlToggleEnhance)) {
-            hand = enh->visible && enh->enabled && ptInRect(enh->rect, dp.x, dp.y);
-          }
-        }
-        SetCursor(hand ? LoadCursorW(nullptr, IDC_HAND) : LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
       }
       if (LOWORD(lParam) == HTCLIENT) {

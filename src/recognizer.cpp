@@ -129,6 +129,11 @@ void Recognizer::setProvision(ProvisionFn provision) {
   impl_->provision = std::move(provision);
 }
 
+void Recognizer::setEnhance(const EnhanceOptions& enhance) {
+  impl_->dirs.enhance = enhance;
+  if (impl_->ocr) impl_->ocr->setRefine(enhance.refineLowConf);
+}
+
 namespace {
 void checkCancel(const std::atomic<bool>* cancel) {
   if (cancel && cancel->load()) throw Cancelled();

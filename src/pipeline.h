@@ -215,6 +215,8 @@ class OcrPipeline {
         highResDetLimit_(highResDetLimit),
         refine_(refine) {}
 
+  void setRefine(bool refine) { refine_ = refine; }
+
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
   // to split a line of text that crossed a drawn column rule in a downscaled scan.
   using PolyRefiner = std::function<std::vector<std::vector<cv::Point>>(
