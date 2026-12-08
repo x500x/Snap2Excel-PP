@@ -192,9 +192,14 @@ class OcrPipeline {
         detOpt_(detOpt),
         recOpt_(recOpt) {}
 
+  // `refinePolys` runs on the detected polygons before cropping; the caller uses it
+  // to split a line of text that crossed a drawn column rule in a downscaled scan.
+  using PolyRefiner = std::function<std::vector<std::vector<cv::Point>>(
+      const cv::Mat&, const std::vector<std::vector<cv::Point>>&)>;
   std::vector<OcrBox> run(const cv::Mat& bgr,
                           const std::function<void(int done, int total)>& onRecProgress = nullptr,
-                          const std::atomic<bool>* cancel = nullptr) {
+                          const std::atomic<bool>* cancel = nullptr,
+                          const PolyRefiner& refinePolys = nullptr) {
     std::vector<std::vector<cv::Point>> polys;
     {
       if (!det_) {
@@ -222,6 +227,7 @@ class OcrPipeline {
       if (!reuseModels_) det_.reset();
     }
     if (cancel && cancel->load()) return {};
+    if (refinePolys) polys = refinePolys(bgr, polys);
     polys = sortQuadBoxes(polys);
 
     // Crop every poly, sort crops by aspect ratio, recognize, then map back.

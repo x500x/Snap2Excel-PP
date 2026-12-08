@@ -561,7 +561,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
           }
         }
       };
-      ocrBoxes = ocr->run(bgr, onRecProgress, cancel);
+      ocrBoxes = ocr->run(bgr, onRecProgress, cancel, wired_detail::splitPolygonsAtGridRules);
       if (!reuseModels) ocr.reset();
     }
   };

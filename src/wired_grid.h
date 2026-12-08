@@ -259,6 +259,81 @@ inline bool borderDrawn(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
   return total > 0 && (double)drawn / (double)total >= minCoverage;
 }
 
+// Text detection runs on a downscaled image, where glyphs of two adjacent cells can
+// bridge the pixel gap across a drawn column rule and return as one polygon. Split
+// such a polygon at the rule so each cell is recognised (and matched) on its own.
+// A rule only splits when it is actually drawn across the box's own rows: a merged
+// cell has no rule there and stays one box. The split must leave text ink on both
+// sides, which rejects the sliver that unclip adds across a rule to a one-cell box.
+inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
+    const cv::Mat& bgr, const std::vector<std::vector<cv::Point>>& polys) {
+  if (bgr.empty() || bgr.type() != CV_8UC3 || polys.empty()) return polys;
+  // Only high-resolution pages reach the detection scale where a line of text
+  // bridges a rule; ordinary screenshots keep the unmodified DB polygons.
+  if (std::max(bgr.rows, bgr.cols) <= 1600) return polys;
+
+  const int h = bgr.rows, w = bgr.cols;
+  cv::Mat hMask, vMask;
+  extractGridLineMasks(bgr, &hMask, &vMask);
+  std::vector<int> colProj((size_t)w, 0);
+  for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
+  std::vector<char> keep((size_t)w, 0);
+  const int thresh = std::max(3, h / 10);
+  for (int x = 0; x < w; ++x) keep[(size_t)x] = colProj[(size_t)x] >= thresh;
+  const std::vector<int> rules = clusterProjectionPeaks(colProj, keep, 8);
+  if (rules.empty()) return polys;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  const WiredGridConfig cfg;
+
+  std::vector<std::vector<cv::Point>> out;
+  out.reserve(polys.size());
+  for (const auto& poly : polys) {
+    if (poly.size() < 4) {
+      out.push_back(poly);
+      continue;
+    }
+    int x1 = poly[0].x, x2 = poly[0].x, y1 = poly[0].y, y2 = poly[0].y;
+    for (const auto& p : poly) {
+      x1 = std::min(x1, p.x);
+      x2 = std::max(x2, p.x);
+      y1 = std::min(y1, p.y);
+      y2 = std::max(y2, p.y);
+    }
+    y1 = std::clamp(y1, 0, h - 1);
+    y2 = std::clamp(y2, 0, h - 1);
+    const int minPart = std::max(8, (y2 - y1) * 2 / 5);
+    std::vector<int> cuts;
+    for (int x : rules) {
+      if (x <= x1 + minPart || x >= x2 - minPart) continue;
+      // A split needs the rule to separate the whole box, not just the bottom of a
+      // merged header cell where the sub-columns below start. Merging tolerates a
+      // partly drawn edge; cutting text does not.
+      if (borderDrawn(vMask, gray, true, x, y1, y2 - y1, cfg.edgeGradient, 0.8))
+        cuts.push_back(x);
+    }
+    if (cuts.empty()) {
+      out.push_back(poly);
+      continue;
+    }
+    std::vector<int> bounds;
+    bounds.push_back(x1);
+    for (int x : cuts) bounds.push_back(x);
+    bounds.push_back(x2);
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+      const int a = bounds[i], b = bounds[i + 1];
+      if (b - a < minPart) continue;
+      const cv::Rect r(a, y1, b - a, std::max(1, y2 - y1));
+      cv::Mat dark;
+      cv::compare(gray(r), 128, dark, cv::CMP_LT);
+      if (cv::countNonZero(dark) == 0) continue;  // blank side, no text
+      out.push_back({cv::Point(a, y1), cv::Point(b, y1), cv::Point(b, y2), cv::Point(a, y2)});
+    }
+  }
+  return out;
+}
+
 // Connected components of atoms whose shared border is absent. A component must be
 // an exact rectangle; an L-shaped component means a noisy edge and the whole grid
 // is rejected rather than exporting a malformed rowspan/colspan.
