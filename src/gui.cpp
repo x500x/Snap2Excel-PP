@@ -295,6 +295,7 @@ constexpr int kCtrlTableZoomIn = 134;
 constexpr int kCtrlToggleAutoCopy = 136;
 constexpr int kCtrlEnhanceChipBase = 137;  // 137..142: direct 1-click enhance toggle chips
 constexpr int kCtrlEnhanceClear = 143;     // reset all enhance chips to off
+constexpr int kCtrlClearImage = 144;       // clear current image and recognition result
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -739,6 +740,8 @@ struct Layout {
   D2D1_RECT_F previewHeader{};
   D2D1_RECT_F previewCanvas{};
   D2D1_RECT_F previewClickZone{};
+  D2D1_RECT_F previewZoomDock{};
+  float previewActionDividerX = 0.0f;
   D2D1_RECT_F splitter{};
   D2D1_RECT_F tableCard{};
   D2D1_RECT_F tableHeader{};
@@ -1917,8 +1920,10 @@ void initControls() {
   setTip(kCtrlThemeToggle, L"切换深色/浅色主题");
   setTip(kCtrlInfoClose, L"关闭提示");
   setTip(kCtrlInfoCopy, L"复制错误信息");
-  addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Standard, IconKind::OpenFolder);
-  addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Standard, IconKind::Clipboard);
+  addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Subtle, IconKind::OpenFolder);
+  addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Subtle, IconKind::Clipboard);
+  addBtn(kCtrlClearImage, L"", BtnVariant::Subtle, IconKind::Close);
+  setTip(kCtrlClearImage, L"清空当前图片与识别结果");
   addCombo(kCtrlComboSource, L"文本来源", g_config.ocrSources);
   addCombo(kCtrlComboStruct, L"表格结构识别", g_config.structure);
   addCombo(kCtrlComboDet, L"文本检测", g_config.det);
@@ -1989,6 +1994,17 @@ void syncControlStates() {
 
   setState(kCtrlOpenImage, !g->busy);
   setState(kCtrlPasteImage, !g->busy);
+  setState(kCtrlClearImage, !g->busy && hasImg, hasImg);
+  auto shortcutSuffix = [&](ShortcutId sid) -> std::wstring {
+    if (g->shortcuts[sid].empty()) return L"";
+    return L" (" + hotkeyToString(g->shortcuts[sid].mods, g->shortcuts[sid].vk) + L")";
+  };
+  if (Ctrl* openBtn = findCtrl(kCtrlOpenImage)) {
+    openBtn->tooltip = L"打开图片文件" + shortcutSuffix(kScOpenImage);
+  }
+  if (Ctrl* pasteBtn = findCtrl(kCtrlPasteImage)) {
+    pasteBtn->tooltip = L"粘贴剪贴板截图" + shortcutSuffix(kScPasteImage);
+  }
   setState(kCtrlComboSource, !g->busy);
   setState(kCtrlComboStruct, !g->busy, !tencent);
   setState(kCtrlComboDet, !g->busy && !cloud, !cloud);
@@ -2105,20 +2121,12 @@ void layoutUI() {
     }
   }
 
-  // Column 1 (Left): Controls & Model Configuration (unchanged)
+  // Column 1 (Left): Model Configuration & Recognition/Export Actions
   g->layout.sidebar = D2D1::RectF(0, titleH, sidebarW, H);
   const float sx = pad;
   const float sw = sidebarW - 2 * pad;
-  float y = titleH + 10.0f;
-
   const float halfW = (sw - 8.0f) * 0.5f;
-  if (Ctrl* c = findCtrl(kCtrlOpenImage)) c->rect = D2D1::RectF(sx, y, sx + halfW, y + 36.0f);
-  if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
-    c->rect = D2D1::RectF(sx + halfW + 8.0f, y, sx + sw, y + 36.0f);
-  }
-  y += 36.0f + 14.0f;
-
-  const float cardTop = y;
+  const float cardTop = titleH + 10.0f;
   const float innerX = sx + 12.0f;
   const float innerW = sw - 24.0f;
   float cy = cardTop + 32.0f;
@@ -2233,38 +2241,98 @@ void layoutUI() {
   // Column 2 (Middle): Image Preview Card
   const float midL = rx;
   const float midR = rx + previewW;
+  const bool hasImg = !g->imagePath.empty();
   g->layout.previewCard = D2D1::RectF(midL, ry, midR, botY);
   g->layout.previewHeader = D2D1::RectF(midL, ry, midR, ry + cardHdrH);
   g->layout.previewCanvas = D2D1::RectF(midL + 1.0f, ry + cardHdrH, midR - 1.0f, botY - 1.0f);
+  g->layout.previewActionDividerX = 0.0f;
   {
-    // Compact centered clickable zone on the empty preview canvas (avoids accidental opens).
+    // Centered empty-state drop card housing primary image-input actions.
     const float cW = std::max(0.0f, g->layout.previewCanvas.right - g->layout.previewCanvas.left);
     const float cH = std::max(0.0f, g->layout.previewCanvas.bottom - g->layout.previewCanvas.top);
-    const float czW = std::min(std::clamp(cW * 0.56f, 180.0f, 248.0f), std::max(0.0f, cW - 28.0f));
-    const float czH = std::min(std::clamp(cH * 0.36f, 152.0f, 188.0f), std::max(0.0f, cH - 28.0f));
+    const float czW = std::min(std::clamp(cW * 0.66f, 224.0f, 304.0f), std::max(0.0f, cW - 24.0f));
+    const float czH = std::min(std::clamp(cH * 0.44f, 196.0f, 224.0f), std::max(0.0f, cH - 24.0f));
     const float ccx = (g->layout.previewCanvas.left + g->layout.previewCanvas.right) * 0.5f;
     const float ccy = (g->layout.previewCanvas.top + g->layout.previewCanvas.bottom) * 0.5f;
     g->layout.previewClickZone =
         D2D1::RectF(ccx - czW * 0.5f, ccy - czH * 0.5f, ccx + czW * 0.5f, ccy + czH * 0.5f);
   }
 
-  // Preview toolbar buttons (right-aligned inside previewHeader)
-  float zx = midR - 10.0f;
-  const float zy1 = ry + 8.0f, zy2 = ry + cardHdrH - 8.0f;
-  if (Ctrl* c = findCtrl(kCtrlZoomIn)) {
-    c->rect = D2D1::RectF(zx - 28.0f, zy1, zx, zy2);
-    zx -= 32.0f;
-  }
-  if (Ctrl* c = findCtrl(kCtrlZoom100)) {
-    c->rect = D2D1::RectF(zx - 36.0f, zy1, zx, zy2);
-    zx -= 40.0f;
-  }
-  if (Ctrl* c = findCtrl(kCtrlZoomFit)) {
-    c->rect = D2D1::RectF(zx - 44.0f, zy1, zx, zy2);
-    zx -= 48.0f;
-  }
-  if (Ctrl* c = findCtrl(kCtrlZoomOut)) {
-    c->rect = D2D1::RectF(zx - 28.0f, zy1, zx, zy2);
+  if (!hasImg) {
+    // Empty state: integrate Open & Paste directly inside the centered drop card.
+    g->layout.previewZoomDock = D2D1::RectF(0, 0, 0, 0);
+    const D2D1_RECT_F& dz = g->layout.previewClickZone;
+    const float dcx = (dz.left + dz.right) * 0.5f;
+    const float dcy = (dz.top + dz.bottom) * 0.5f;
+    const float btnGap = 8.0f;
+    const float btnRowW = std::max(120.0f, (dz.right - dz.left) - 36.0f);
+    const float btnW = (btnRowW - btnGap) * 0.5f;
+    const float btnL = dcx - btnRowW * 0.5f;
+    const float by1 = dcy + 22.0f;
+    const float by2 = by1 + 34.0f;
+    if (Ctrl* c = findCtrl(kCtrlOpenImage)) {
+      c->variant = BtnVariant::Accent;
+      c->label = (btnW >= 88.0f) ? L"打开图片" : L"打开";
+      c->rect = D2D1::RectF(btnL, by1, btnL + btnW, by2);
+    }
+    if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
+      c->variant = BtnVariant::Standard;
+      c->label = (btnW >= 88.0f) ? L"粘贴截图" : L"粘贴";
+      c->rect = D2D1::RectF(btnL + btnW + btnGap, by1, btnL + btnRowW, by2);
+    }
+  } else {
+    // Loaded state: blend Open / Paste / Clear into previewHeader as subtle Fluent actions.
+    const float hy1 = ry + 8.0f;
+    const float hy2 = ry + cardHdrH - 8.0f;
+    float hx = midR - 10.0f;
+    if (Ctrl* c = findCtrl(kCtrlClearImage)) {
+      c->rect = D2D1::RectF(hx - 26.0f, hy1, hx, hy2);
+      hx -= 26.0f;
+    }
+    g->layout.previewActionDividerX = hx - 6.0f;
+    hx -= 12.0f;
+    const bool fullLbl = (previewW >= 360.0f);
+    const bool shortLbl = (!fullLbl && previewW >= 290.0f);
+    const float actW = fullLbl ? 82.0f : (shortLbl ? 56.0f : 28.0f);
+    if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
+      c->variant = BtnVariant::Subtle;
+      c->label = fullLbl ? L"粘贴截图" : (shortLbl ? L"粘贴" : L"");
+      c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
+      hx -= (actW + 4.0f);
+    }
+    if (Ctrl* c = findCtrl(kCtrlOpenImage)) {
+      c->variant = BtnVariant::Subtle;
+      c->label = fullLbl ? L"打开图片" : (shortLbl ? L"打开" : L"");
+      c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
+    }
+
+    // Floating bottom-center zoom capsule inside previewCanvas.
+    const D2D1_RECT_F& cv = g->layout.previewCanvas;
+    const float dockW = 164.0f;
+    const float dockH = 34.0f;
+    const float dockCx = (cv.left + cv.right) * 0.5f;
+    const float dockB = cv.bottom - 12.0f;
+    const float dockT = dockB - dockH;
+    const float dockL = dockCx - dockW * 0.5f;
+    const float dockR = dockCx + dockW * 0.5f;
+    g->layout.previewZoomDock = D2D1::RectF(dockL, dockT, dockR, dockB);
+    float zx = dockL + 8.0f;
+    const float zy1 = dockT + 4.0f, zy2 = dockB - 4.0f;
+    if (Ctrl* c = findCtrl(kCtrlZoomOut)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
+      zx += 32.0f;
+    }
+    if (Ctrl* c = findCtrl(kCtrlZoomFit)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
+      zx += 48.0f;
+    }
+    if (Ctrl* c = findCtrl(kCtrlZoom100)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 36.0f, zy2);
+      zx += 40.0f;
+    }
+    if (Ctrl* c = findCtrl(kCtrlZoomIn)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
+    }
   }
 
   // Vertical Splitter
@@ -3015,7 +3083,42 @@ void loadImageFromPath(const std::wstring& path) {
   g->animProgressPct = 0.0f;
   g->progressStage.clear();
   clearInfoBar();
-  syncControlStates();
+  layoutUI();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void clearImage() {
+  if (g->busy) return;
+  release(g->previewBmp);
+  if (!g->tempClipboardFile.empty()) {
+    DeleteFileW(g->tempClipboardFile.c_str());
+    g->tempClipboardFile.clear();
+  }
+  g->imagePath.clear();
+  g->imgPixelW = g->imgPixelH = 0;
+  g->previewFitMode = true;
+  g->previewZoom = 1.0f;
+  g->previewPanX = g->previewPanY = 0.0f;
+  g->tables.clear();
+  g->activeTable = 0;
+  g->grid.clear();
+  g->spans.clear();
+  g->sheetLayout = tr::SheetLayout{};
+  g->rawColPx.clear();
+  g->rawRowPx.clear();
+  g->colWidths.clear();
+  g->rowHeights.clear();
+  g->tableZoom = 1.0f;
+  g->tableFitMode = false;
+  g->scrollX = g->scrollY = 0.0f;
+  g->hoverRow = g->hoverCol = -1;
+  g->selRow = g->selCol = -1;
+  g->progressPhase = ProgressPhase::None;
+  g->progressPct = 0;
+  g->animProgressPct = 0.0f;
+  g->progressStage.clear();
+  clearInfoBar();
+  layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -3632,13 +3735,20 @@ void paintInfoBar() {
            D2D1::RectF(r.left + 38.0f, r.top, textRight, r.bottom), g->theme.textPrimary);
 }
 
+D2D1_RECT_F previewStageRect(const D2D1_RECT_F& canvas) {
+  const float cH = canvas.bottom - canvas.top;
+  const float dockReserve = (cH > 140.0f) ? 46.0f : 0.0f;
+  return D2D1::RectF(canvas.left, canvas.top, canvas.right, canvas.bottom - dockReserve);
+}
+
 float computePreviewFitScale(const D2D1_RECT_F& canvas) {
   if (!g->previewBmp) return 1.0f;
   D2D1_SIZE_F bmp = g->previewBmp->GetSize();
   if (bmp.width <= 0.0f || bmp.height <= 0.0f) return 1.0f;
-  const float pad = 10.0f;
-  float availW = std::max(1.0f, (canvas.right - canvas.left) - 2.0f * pad);
-  float availH = std::max(1.0f, (canvas.bottom - canvas.top) - 2.0f * pad);
+  const D2D1_RECT_F stage = previewStageRect(canvas);
+  const float pad = 12.0f;
+  float availW = std::max(1.0f, (stage.right - stage.left) - 2.0f * pad);
+  float availH = std::max(1.0f, (stage.bottom - stage.top) - 2.0f * pad);
   return std::min(availW / bmp.width, availH / bmp.height);
 }
 
@@ -3652,22 +3762,23 @@ void clampPreviewPan() {
     return;
   }
   const D2D1_RECT_F& canvas = g->layout.previewCanvas;
-  float canvasW = std::max(1.0f, canvas.right - canvas.left);
-  float canvasH = std::max(1.0f, canvas.bottom - canvas.top);
+  const D2D1_RECT_F stage = previewStageRect(canvas);
+  float stageW = std::max(1.0f, stage.right - stage.left);
+  float stageH = std::max(1.0f, stage.bottom - stage.top);
   D2D1_SIZE_F bmp = g->previewBmp->GetSize();
   float scale = currentPreviewScale(canvas);
   float dw = bmp.width * scale;
   float dh = bmp.height * scale;
-  if (dw <= canvasW) {
+  if (dw <= stageW) {
     g->previewPanX = 0.0f;
   } else {
-    float maxPanX = (dw - canvasW) * 0.5f + 24.0f;
+    float maxPanX = (dw - stageW) * 0.5f + 24.0f;
     g->previewPanX = std::clamp(g->previewPanX, -maxPanX, maxPanX);
   }
-  if (dh <= canvasH) {
+  if (dh <= stageH) {
     g->previewPanY = 0.0f;
   } else {
-    float maxPanY = (dh - canvasH) * 0.5f + 24.0f;
+    float maxPanY = (dh - stageH) * 0.5f + 36.0f;
     g->previewPanY = std::clamp(g->previewPanY, -maxPanY, maxPanY);
   }
 }
@@ -3675,13 +3786,14 @@ void clampPreviewPan() {
 void zoomPreviewAt(float targetScale, float anchorX, float anchorY) {
   if (!g->previewBmp) return;
   const D2D1_RECT_F& canvas = g->layout.previewCanvas;
+  const D2D1_RECT_F stage = previewStageRect(canvas);
   float fitScale = computePreviewFitScale(canvas);
   float oldScale = currentPreviewScale(canvas);
   float minScale = std::min(0.15f, fitScale * 0.5f);
   float newScale = std::clamp(targetScale, minScale, 12.0f);
   float ratio = (oldScale > 1e-4f) ? (newScale / oldScale) : 1.0f;
-  float cx = (canvas.left + canvas.right) * 0.5f;
-  float cy = (canvas.top + canvas.bottom) * 0.5f;
+  float cx = (stage.left + stage.right) * 0.5f;
+  float cy = (stage.top + stage.bottom) * 0.5f;
   float relX = anchorX - (cx + g->previewPanX);
   float relY = anchorY - (cy + g->previewPanY);
   g->previewPanX = (anchorX - cx) - relX * ratio;
@@ -3706,11 +3818,30 @@ void paintPreviewCard() {
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
   if (g->imgPixelW > 0 && g->imgPixelH > 0) {
-    std::wstring meta = std::to_wstring(g->imgPixelW) + L" × " + std::to_wstring(g->imgPixelH) +
-                        L" · " + std::to_wstring(zoomPct) + L"%";
-    drawText(meta, g->fmtCaption,
-             D2D1::RectF(hdr.left + 84.0f, hdr.top, hdr.right - 166.0f, hdr.bottom),
-             g->theme.textTertiary);
+    float metaRight = hdr.right - 14.0f;
+    if (Ctrl* openBtn = findCtrl(kCtrlOpenImage); openBtn && openBtn->visible) {
+      metaRight = std::min(metaRight, openBtn->rect.left - 8.0f);
+    }
+    const float metaLeft = hdr.left + 84.0f;
+    const float availMetaW = metaRight - metaLeft;
+    if (availMetaW >= 34.0f) {
+      std::wstring fullMeta = std::to_wstring(g->imgPixelW) + L" × " +
+                              std::to_wstring(g->imgPixelH) + L" · " +
+                              std::to_wstring(zoomPct) + L"%";
+      std::wstring shortMeta = std::to_wstring(zoomPct) + L"%";
+      const std::wstring& shown =
+          (textWidth(fullMeta, g->fmtCaption) <= availMetaW) ? fullMeta : shortMeta;
+      if (textWidth(shown, g->fmtCaption) <= availMetaW) {
+        drawText(shown, g->fmtCaption, D2D1::RectF(metaLeft, hdr.top, metaRight, hdr.bottom),
+                 g->theme.textTertiary);
+      }
+    }
+  }
+  if (g->layout.previewActionDividerX > hdr.left + 80.0f) {
+    const float midY = (hdr.top + hdr.bottom) * 0.5f;
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(g->layout.previewActionDividerX, midY - 7.0f),
+                    D2D1::Point2F(g->layout.previewActionDividerX, midY + 7.0f), g->brush, 1.0f);
   }
   setBrush(g->theme.divider);
   g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
@@ -3731,11 +3862,12 @@ void paintPreviewCard() {
     g->dc->FillRectangle(canvas, g->brush);
 
     clampPreviewPan();
+    const D2D1_RECT_F stage = previewStageRect(canvas);
     D2D1_SIZE_F bmp = g->previewBmp->GetSize();
     float dw = bmp.width * effectiveScale;
     float dh = bmp.height * effectiveScale;
-    float cx = (canvas.left + canvas.right) * 0.5f + g->previewPanX;
-    float cy = (canvas.top + canvas.bottom) * 0.5f + g->previewPanY;
+    float cx = (stage.left + stage.right) * 0.5f + g->previewPanX;
+    float cy = (stage.top + stage.bottom) * 0.5f + g->previewPanY;
     D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
 
     // Soft elevation shadow + hairline frame around the image.
@@ -3753,14 +3885,15 @@ void paintPreviewCard() {
     g->dc->DrawRectangle(D2D1::RectF(dst.left - 0.5f, dst.top - 0.5f, dst.right + 0.5f, dst.bottom + 0.5f),
                          g->brush, 1.0f);
 
-    if (!g->previewFitMode) {
-      std::wstring pillText = std::to_wstring(zoomPct) + L"% · 双击适应窗口";
-      float pw = textWidth(pillText, g->fmtMicro) + 18.0f;
-      D2D1_RECT_F pill = D2D1::RectF(canvas.right - pw - 10.0f, canvas.bottom - 30.0f,
-                                     canvas.right - 10.0f, canvas.bottom - 10.0f);
-      fillRound(pill, 10.0f, g->dark ? rgba(24, 24, 28, 0.82f) : rgba(255, 255, 255, 0.88f));
-      strokeRound(pill, 10.0f, 1.0f, g->theme.cardStroke);
-      drawText(pillText, g->fmtMicro, pill, g->theme.textSecondary);
+    // Floating translucent zoom capsule anchored at the bottom-center of the preview stage.
+    const D2D1_RECT_F& dock = g->layout.previewZoomDock;
+    if (dock.right > dock.left && dock.bottom > dock.top) {
+      const float dockR = (dock.bottom - dock.top) * 0.5f;
+      fillRound(D2D1::RectF(dock.left - 1.0f, dock.top + 2.0f, dock.right + 1.0f, dock.bottom + 5.0f),
+                dockR, rgba(0, 0, 0, g->dark ? 0.34f : 0.10f));
+      fillRound(dock, dockR,
+                g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
+      strokeRound(dock, dockR, 1.0f, g->theme.cardStroke);
     }
   } else {
     const D2D1_RECT_F& dz = g->layout.previewClickZone;
@@ -3772,27 +3905,32 @@ void paintPreviewCard() {
 
     float cx = (dz.left + dz.right) * 0.5f;
     float cy = (dz.top + dz.bottom) * 0.5f;
-    fillRound(D2D1::RectF(cx - 22.0f, cy - 54.0f, cx + 22.0f, cy - 10.0f), 22.0f,
+    fillRound(D2D1::RectF(cx - 21.0f, cy - 82.0f, cx + 21.0f, cy - 40.0f), 21.0f,
               g->theme.accentSubtle);
-    drawIcon(IconKind::OpenFolder, cx, cy - 32.0f, 20.0f, g->theme.accent);
+    drawIcon(IconKind::OpenFolder, cx, cy - 61.0f, 19.0f, g->theme.accent);
 
-    drawText(L"点击选择或拖入表格图片", g->fmtBodyCenter,
-             D2D1::RectF(dz.left + 10.0f, cy - 2.0f, dz.right - 10.0f, cy + 20.0f),
+    drawText(L"拖入表格图片，或选择来源", g->fmtBodyCenter,
+             D2D1::RectF(dz.left + 12.0f, cy - 30.0f, dz.right - 12.0f, cy - 8.0f),
              g->theme.textPrimary);
     drawText(L"支持 PNG · JPG · BMP · WebP 等", g->fmtCaptionWrapCenter,
-             D2D1::RectF(dz.left + 10.0f, cy + 22.0f, dz.right - 10.0f, cy + 40.0f),
+             D2D1::RectF(dz.left + 12.0f, cy - 6.0f, dz.right - 12.0f, cy + 12.0f),
              g->theme.textTertiary);
 
-    // Subtle shortcut hint pill below the caption (reflects current paste shortcut; hidden if cleared)
+    // Dynamic shortcut hint below the embedded Open/Paste action row.
+    std::wstring hint;
+    if (!g->shortcuts[kScOpenImage].empty()) {
+      hint += hotkeyToString(g->shortcuts[kScOpenImage].mods, g->shortcuts[kScOpenImage].vk) +
+              L" 打开";
+    }
     if (!g->shortcuts[kScPasteImage].empty()) {
-      const std::wstring hint =
-          hotkeyToString(g->shortcuts[kScPasteImage].mods, g->shortcuts[kScPasteImage].vk) +
-          L" 粘贴截图";
-      float hw = std::min(dz.right - dz.left - 24.0f, textWidth(hint, g->fmtMicro) + 18.0f);
-      D2D1_RECT_F hp = D2D1::RectF(cx - hw * 0.5f, cy + 46.0f, cx + hw * 0.5f, cy + 66.0f);
-      fillRound(hp, 10.0f, g->theme.ctrlFill);
-      strokeRound(hp, 10.0f, 0.9f, g->theme.ctrlStroke);
-      drawText(hint, g->fmtMicro, hp, g->theme.textSecondary);
+      if (!hint.empty()) hint += L"  ·  ";
+      hint += hotkeyToString(g->shortcuts[kScPasteImage].mods, g->shortcuts[kScPasteImage].vk) +
+              L" 粘贴";
+    }
+    if (!hint.empty()) {
+      drawText(hint, g->fmtCaptionWrapCenter,
+               D2D1::RectF(dz.left + 12.0f, cy + 66.0f, dz.right - 12.0f, cy + 84.0f),
+               g->theme.textTertiary);
     }
   }
   g->dc->PopAxisAlignedClip();
@@ -4624,17 +4762,20 @@ void paintControls() {
                            g->brush);
       }
     } else if (c.icon != IconKind::None) {
+      const bool compact = (r.bottom - r.top <= 28.0f);
       IDWriteTextFormat* lblFmt =
-          (c.variant == BtnVariant::Accent) ? g->fmtBodyStrong : g->fmtBody;
-      const float iconSz = 13.5f;
-      const float gap = 6.5f;
+          compact ? g->fmtCaption
+                  : ((c.variant == BtnVariant::Accent) ? g->fmtBodyStrong : g->fmtBody);
+      const float iconSz = compact ? 12.0f : 13.5f;
+      const float gap = compact ? 5.0f : 6.5f;
+      const float padX = compact ? 6.0f : 8.0f;
       float tw = textWidth(c.label, lblFmt);
-      float maxGroupW = std::max(0.0f, (r.right - r.left) - 16.0f);
+      float maxGroupW = std::max(0.0f, (r.right - r.left) - 2.0f * padX);
       float groupW = std::min(maxGroupW, iconSz + gap + tw);
       float startX = cx - groupW * 0.5f;
       drawIcon(c.icon, startX + iconSz * 0.5f, cy, iconSz, fg);
       drawText(c.label, lblFmt,
-               D2D1::RectF(startX + iconSz + gap, r.top, r.right - 8.0f, r.bottom), fg);
+               D2D1::RectF(startX + iconSz + gap, r.top, r.right - padX, r.bottom), fg);
     } else {
       drawText(c.label, (r.bottom - r.top <= 22.0f) ? g->fmtCaptionWrapCenter : g->fmtBodyCenter, r,
                fg);
@@ -6816,6 +6957,9 @@ void onCommand(int id) {
     case kCtrlPasteImage:
       pasteImageFromClipboard();
       break;
+    case kCtrlClearImage:
+      clearImage();
+      break;
     case kCtrlCloudTokenSave: {
       Ctrl* edit = findCtrl(kCtrlCloudTokenEdit);
       if (!edit) break;
@@ -6881,19 +7025,22 @@ void onCommand(int id) {
     }
     case kCtrlZoomIn: {
       const D2D1_RECT_F& cv = g->layout.previewCanvas;
-      zoomPreviewAt(currentPreviewScale(cv) * 1.25f, (cv.left + cv.right) * 0.5f,
-                    (cv.top + cv.bottom) * 0.5f);
+      const D2D1_RECT_F st = previewStageRect(cv);
+      zoomPreviewAt(currentPreviewScale(cv) * 1.25f, (st.left + st.right) * 0.5f,
+                    (st.top + st.bottom) * 0.5f);
       break;
     }
     case kCtrlZoomOut: {
       const D2D1_RECT_F& cv = g->layout.previewCanvas;
-      zoomPreviewAt(currentPreviewScale(cv) / 1.25f, (cv.left + cv.right) * 0.5f,
-                    (cv.top + cv.bottom) * 0.5f);
+      const D2D1_RECT_F st = previewStageRect(cv);
+      zoomPreviewAt(currentPreviewScale(cv) / 1.25f, (st.left + st.right) * 0.5f,
+                    (st.top + st.bottom) * 0.5f);
       break;
     }
     case kCtrlZoom100: {
       const D2D1_RECT_F& cv = g->layout.previewCanvas;
-      zoomPreviewAt(1.0f, (cv.left + cv.right) * 0.5f, (cv.top + cv.bottom) * 0.5f);
+      const D2D1_RECT_F st = previewStageRect(cv);
+      zoomPreviewAt(1.0f, (st.left + st.right) * 0.5f, (st.top + st.bottom) * 0.5f);
       break;
     }
     case kCtrlZoomFit:
@@ -7434,8 +7581,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         dirty = true;
       }
 
-      bool dzHot =
-          !g->previewBmp && !g->busy && ptInRect(g->layout.previewClickZone, dp.x, dp.y);
+      bool dzHot = (ctrl < 0) && !g->previewBmp && !g->busy &&
+                   ptInRect(g->layout.previewClickZone, dp.x, dp.y);
       if (dzHot != g->previewClickHot) {
         g->previewClickHot = dzHot;
         ensureAnimTimer();
@@ -7625,6 +7772,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         if (g->previewBmp) {
+          if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y)) {
+            ReleaseCapture();
+            return 0;
+          }
           g->panningPreview = true;
           g->panStartPt = pt;
           g->panStartX = g->previewPanX;
@@ -7650,6 +7801,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
+        if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y)) return 0;
         if (g->previewFitMode) {
           float fitScale = computePreviewFitScale(g->layout.previewCanvas);
           float target = (fitScale < 0.95f) ? 1.0f : 2.0f;
@@ -8152,7 +8304,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int ctrl = hitControl(dp.x, dp.y);
         if ((ctrl >= 0 && g->controls[ctrl].enabled) ||
             (!g->previewBmp && !g->busy && ptInRect(g->layout.previewClickZone, dp.x, dp.y)) ||
-            (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y))) {
+            (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
+             !ptInRect(g->layout.previewZoomDock, dp.x, dp.y))) {
           SetCursor(LoadCursorW(nullptr, IDC_HAND));
           return TRUE;
         }
