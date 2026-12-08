@@ -112,10 +112,10 @@ python tools\fetch_models.py
 
 **模型配置与自动更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。
 
-**软件本体自动更新**：当前应用版本 **1.1.4**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
+**软件本体自动更新**：当前应用版本 **1.1.5**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
 
 ```json
-{ "version": "1.1.4", "zip": "Snap2Excel-PP-win64.zip", "sha256": "<zip 的 sha256>" }
+{ "version": "1.1.5", "zip": "Snap2Excel-PP-win64.zip", "sha256": "<zip 的 sha256>" }
 ```
 
 若 `version` 高于当前版本，则下载该 zip、校验 SHA-256、解包到 `update\staging\`；**正常退出时**由自动生成的小脚本把 exe / dll 覆盖到程序目录，下次启动即为新版本（不中断当前使用，也无需手动替换运行中的 exe）。
