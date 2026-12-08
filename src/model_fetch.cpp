@@ -120,6 +120,8 @@ void removeTree(const std::wstring& dir) {
 // Move every regular file under srcDir (recursively) into dstDir, flattened by
 // basename. Mirrors tools/fetch_models.py and tolerates any leading ./<name>_infer/.
 bool flattenMove(const std::wstring& srcDir, const std::wstring& dstDir) {
+  if (!CreateDirectoryW(dstDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+    return false;
   WIN32_FIND_DATAW fd;
   HANDLE h = FindFirstFileW((srcDir + L"\\*").c_str(), &fd);
   if (h == INVALID_HANDLE_VALUE) return true;
@@ -694,6 +696,7 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   removeTree(extractDir);
   removeTree(staging);
   CreateDirectoryW(extractDir.c_str(), nullptr);
+  CreateDirectoryW(staging.c_str(), nullptr);
   const bool extracted = extractZipArchive(zipTmp, extractDir, error);
   bool staged = false;
   if (extracted) {
