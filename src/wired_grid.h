@@ -221,9 +221,10 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   }
 
   // A grid with far fewer columns than the structure model cannot be trusted
-  // (a three-line table has no internal vertical rules at all).
+  // (a three-line table has no internal vertical rules at all). More columns are
+  // the column merge this path recovers, but a wildly larger count is noise.
   const int C = (int)xs->size() - 1;
-  if (C < 3 || C < outerCols / 2 || C > outerCols + 4) return false;
+  if (C < 3 || C < outerCols / 2 || C > outerCols * 2 + 6) return false;
   return true;
 }
 
@@ -481,9 +482,9 @@ inline void populateAndBuildHtml(const std::vector<CellRegion>& regions,
 }  // namespace wired_detail
 
 // Rebuilds a wired table from its own rules, reusing the pipeline's OCR boxes.
-// Returns false unless the grid is a strict rectangle that recovers rows lost to
-// the structure model and keeps essentially all recognised text; the caller then
-// keeps its previous result.
+// Returns false unless the grid is a strict rectangle that recovers rows or columns
+// the structure model merged away and keeps essentially all recognised text; the
+// caller then keeps its previous result.
 inline bool reconstructWiredTableFromGridLines(const cv::Mat& bgr,
                                                const std::vector<OcrBox>& ocrBoxes,
                                                int outerRows, int outerCols, int ocrRows,
@@ -499,8 +500,20 @@ inline bool reconstructWiredTableFromGridLines(const cv::Mat& bgr,
     return false;
 
   const int R = (int)ys.size() - 1;
-  if (R < outerRows + 2) return false;
-  if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
+  const int C = (int)xs.size() - 1;
+  const int gainedRows = R - outerRows;
+  const int gainedCols = C - outerCols;
+  // The structure model can merge rows (the dense-sheet case this path was built for)
+  // or columns (a tall page shrunk to SLANet's 488-px budget). Either recovery makes
+  // the grid worth keeping; a grid that recovers neither keeps the previous result.
+  if (gainedRows < 2 && gainedCols < 2) return false;
+  if (gainedRows >= 2) {
+    // Row-recovery keeps the original sanity bound; it compares against OCR text rows.
+    if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
+  } else if (R < outerRows - 1) {
+    // Column-recovery may merge one header split, but must not lose the body.
+    return false;
+  }
 
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);

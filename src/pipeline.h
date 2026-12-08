@@ -205,6 +205,12 @@ class OcrPipeline {
       det_->config().limitSideLen = 960;
       det_->config().limitType = "max";
       det_->config().maxSideLimit = 4000;
+      // A 960-px long side shrinks a high-resolution A4 scan ~4x: single small glyphs
+      // (e.g. a one-digit weight) fall out of the DB score map, and text lines that
+      // nearly touch a column rule merge across it. Later stages address original
+      // pixels, so only detection needs the extra detail. Ordinary screenshots stay
+      // on the PaddleX default; the cap keeps the det activation memory bounded.
+      if (std::max(bgr.rows, bgr.cols) > 1600) det_->config().limitSideLen = 1440;
       det_->config().thresh = 0.3;
       det_->config().boxThresh = 0.4;
       det_->config().unclipRatio = 1.5;

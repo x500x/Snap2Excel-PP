@@ -691,15 +691,19 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgr,
   const int outerRows = (int)result.grid.size();
   const int outerCols = result.grid.empty() ? 0 : (int)result.grid[0].size();
   const int ocrRows = estimateOcrRows(ocrBoxes);
-  if (result.tableCls == "wired_table" && !result.grid.empty() && !result.grid[0].empty() &&
-      ocrRows >= 6 && outerRows < (int)(ocrRows * 0.85)) {
-    report(94, L"正在重建密集表格网格…");
+  // The rebuild is attempted even when the classifier says wireless: a scan whose
+  // rules are visible is judged by the rules themselves. It is a few ms of CV and
+  // reuses the OCR boxes, so the strict checks inside (strictly rectangular merges,
+  // rows or columns recovered, >=95% of the text kept) are what decide.
+  if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 6) {
     TableResult rebuilt;
     if (reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, wired_detail::textCharCount(result.grid),
                                            &rebuilt)) {
       result = std::move(rebuilt);
-    } else if (outerCols >= 9) {
+    } else if (result.tableCls == "wired_table" &&
+               outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
+      report(94, L"正在重建密集表格网格…");
       const std::vector<int> lines = detectVerticalGridLines(bgr);
       const int ncols = (int)lines.size() - 1;
       if (ncols >= 9) {
