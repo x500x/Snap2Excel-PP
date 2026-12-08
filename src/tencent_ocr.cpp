@@ -225,11 +225,68 @@ std::string stringField(const json& j, const char* key) {
   return j[key].get<std::string>();
 }
 
-std::string normalizeText(std::string s) {
-  for (char& c : s) {
-    if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-  }
+std::string toLower(std::string s) {
+  for (char& c : s) c = (char)std::tolower((unsigned char)c);
   return s;
+}
+
+// The API returns cell text with inline HTML: a line break inside a cell arrives
+// as <br> (and occasionally <br/> or <BR />). The break is part of the source
+// cell's layout, so it becomes a real '\n' rather than being flattened -- the
+// writer turns it into a wrapped, multi-line cell. Anything that is not a <br>
+// tag is left untouched, so text that merely contains angle brackets (e.g.
+// "完成率<100%") survives.
+std::string replaceBrWithNewline(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '<') {
+      const size_t end = in.find('>', i + 1);
+      if (end != std::string::npos) {
+        size_t nameBegin = i + 1;
+        if (nameBegin < end && in[nameBegin] == '/') ++nameBegin;
+        size_t nameEnd = nameBegin;
+        while (nameEnd < end && std::isalnum((unsigned char)in[nameEnd])) ++nameEnd;
+        bool attrsOnly = true;
+        for (size_t k = nameEnd; k < end; ++k) {
+          const char c = in[k];
+          attrsOnly = std::isalnum((unsigned char)c) || c == ' ' || c == '=' || c == '"' ||
+                      c == '\'' || c == '/';
+          if (!attrsOnly) break;
+        }
+        if (attrsOnly && toLower(in.substr(nameBegin, nameEnd - nameBegin)) == "br") {
+          // Drop the padding around the tag so "a <br> b" -> "a\nb", and never
+          // emit a break at the start or end of the text.
+          while (!out.empty() && out.back() == ' ') out.pop_back();
+          if (!out.empty() && out.back() != '\n') out += '\n';
+          i = end;
+          while (i + 1 < in.size() && in[i + 1] == ' ') ++i;
+          continue;
+        }
+      }
+    }
+    out += in[i];
+  }
+  while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
+  return out;
+}
+
+std::string normalizeText(std::string s) {
+  s = replaceBrWithNewline(s);
+  // Line breaks are cell content; every other control whitespace is flattened.
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '\r') {
+      if (i + 1 < s.size() && s[i + 1] == '\n') continue;  // CRLF -> LF
+      c = '\n';
+    } else if (c == '\t') {
+      c = ' ';
+    }
+    out += c;
+  }
+  return out;
 }
 
 std::string cellText(const json& c) {
@@ -404,11 +461,6 @@ std::string apiError(const std::string& code, const std::string& message, DWORD 
 bool isRetryableCode(const std::string& code) {
   return code.rfind("RequestLimitExceeded", 0) == 0 || code == "LimitExceeded" ||
          code == "InternalError" || code == "ServiceUnavailable";
-}
-
-std::string toLower(std::string s) {
-  for (char& c : s) c = (char)std::tolower((unsigned char)c);
-  return s;
 }
 
 }  // namespace

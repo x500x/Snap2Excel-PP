@@ -2276,16 +2276,6 @@ bool copyTableAsTsv() {
   if (g->grid.empty()) return false;
   std::wstring out;
   std::string body = "<table>";
-  auto escapeHtml = [](const std::string& s) {
-    std::string e;
-    for (char ch : s) {
-      if (ch == '&') e += "&amp;";
-      else if (ch == '<') e += "&lt;";
-      else if (ch == '>') e += "&gt;";
-      else e += ch;
-    }
-    return e;
-  };
   auto spanAt = [&](size_t r, size_t c) {
     if (r >= g->spans.size() || c >= g->spans[r].size()) return tr::CellSpan{};
     return g->spans[r][c];
@@ -2293,22 +2283,47 @@ bool copyTableAsTsv() {
   for (size_t r = 0; r < g->grid.size(); ++r) {
     body += "<tr>";
     for (size_t c = 0; c < g->grid[r].size(); ++c) {
-      std::string cell = g->grid[r][c];
-      for (char& ch : cell) {
-        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+      // TSV cannot carry a line break inside a field, so it becomes a space; the
+      // HTML fragment keeps the break as <br> for Excel / WPS to render.
+      std::string tsvCell;
+      std::string htmlCell;
+      for (char ch : g->grid[r][c]) {
+        if (ch == '\n') {
+          htmlCell += "<br>";
+          tsvCell += ' ';
+        } else if (ch == '\r' || ch == '\t') {
+          htmlCell += ' ';
+          tsvCell += ' ';
+        } else if (ch == '&') {
+          htmlCell += "&amp;";
+          tsvCell += ch;
+        } else if (ch == '<') {
+          htmlCell += "&lt;";
+          tsvCell += ch;
+        } else if (ch == '>') {
+          htmlCell += "&gt;";
+          tsvCell += ch;
+        } else {
+          htmlCell += ch;
+          tsvCell += ch;
+        }
       }
       // TSV has no merge concept, so every grid cell keeps its tab to preserve columns.
       if (c > 0) out += L'\t';
-      out += utf8ToWide(cell);
+      out += utf8ToWide(tsvCell);
       tr::CellSpan span = spanAt(r, c);
       if (span.anchorRow >= 0) continue;  // covered by a merge; the anchor emits it
       std::string attrs;
       if (span.colspan > 1) attrs += " colspan=\"" + std::to_string(span.colspan) + "\"";
       if (span.rowspan > 1) attrs += " rowspan=\"" + std::to_string(span.rowspan) + "\"";
+      // Without this Excel treats the <br> as a row separator instead of an
+      // in-cell line break.
+      if (g->grid[r][c].find('\n') != std::string::npos)
+        attrs += " style=\"mso-data-placement:same-cell\"";
       // x:str makes WPS/Excel keep the exact OCR text. Otherwise WPS re-parses
       // numbers ("40.000" -> "40") and shows ###### for values with thousands
       // separators that do not fit its default column width.
-      body += "<td" + attrs + " x:str>" + escapeHtml(cell) + "</td>";
+      body += "<td" + attrs + " x:str>" + htmlCell + "</td>";
     }
     body += "</tr>";
     if (r + 1 < g->grid.size()) out += L"\r\n";
@@ -2487,6 +2502,8 @@ bool sendTableToWps(std::wstring& error) {
   bool ok = range.pdispVal != nullptr;
   if (ok) {
     ok = wpsPut(range.pdispVal, L"NumberFormat", _variant_t(L"@"));
+    // Wrap is turned on per cell below only where the text has a line break, so
+    // single-line cells keep their row height.
     ok = wpsPut(range.pdispVal, L"WrapText", _variant_t(false)) && ok;
   }
 
@@ -2506,6 +2523,8 @@ bool sendTableToWps(std::wstring& error) {
       }
       std::wstring text = utf8ToWide(g->grid[r][c]);
       ok = wpsPut(cell.pdispVal, L"Value2", _variant_t(text.c_str())) && ok;
+      if (g->grid[r][c].find('\n') != std::string::npos)
+        ok = wpsPut(cell.pdispVal, L"WrapText", _variant_t(true)) && ok;
     }
   }
 

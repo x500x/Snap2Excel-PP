@@ -72,6 +72,9 @@ inline std::string xmlEscape(const std::string& in) {
     else if (c == '>') { out += "&gt;"; i++; }
     else if (c == '"') { out += "&quot;"; i++; }
     else if (c == '\'') { out += "&apos;"; i++; }
+    // A line break inside a cell (OCR text spanning two lines) must survive as a
+    // character reference: a raw newline in element content is normalised away.
+    else if (c == '\n') { out += "&#10;"; i++; }
     else if (c < 0x20) { i++; }  // strip control chars
     else if (c < 0x80) { out.push_back((char)c); i++; }
     else {
@@ -96,21 +99,26 @@ inline std::string colName(int col0) {  // 0-based -> A, B, ... AA
   return s;
 }
 
-// Approximate display width in Excel character units (CJK counts as 2).
+// Approximate display width in Excel character units (CJK counts as 2). A cell
+// with line breaks is only as wide as its longest line.
 inline int displayWidth(const std::string& s) {
-  int w = 0;
+  int w = 0, line = 0;
   for (size_t i = 0; i < s.size();) {
     unsigned char c = s[i];
-    if (c < 0x80) {
-      ++w;
+    if (c == '\n') {
+      w = std::max(w, line);
+      line = 0;
+      ++i;
+    } else if (c < 0x80) {
+      ++line;
       ++i;
     } else {
       int len = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
-      w += 2;
+      line += 2;
       i += len;
     }
   }
-  return w;
+  return std::max(w, line);
 }
 
 }  // namespace xlsx_detail
@@ -191,7 +199,11 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
     for (size_t c = 0; c < rows[r].size(); ++c) {
       if (isCovered(r, c)) continue;
       if (rows[r][c].empty()) continue;
-      sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
+      // Multi-line text (an OCR cell that had a <br>) needs wrapText or Excel
+      // renders it on one line and clips the rest.
+      const bool multiline = rows[r][c].find('\n') != std::string::npos;
+      sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\"" +
+               (multiline ? " s=\"1\"" : "") + " t=\"inlineStr\"><is><t xml:space=\"preserve\">";
       sheet += xmlEscape(rows[r][c]);
       sheet += "</t></is></c>";
     }
@@ -326,7 +338,9 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
       "<fill><patternFill patternType=\"gray125\"/></fill></fills>"
       "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
       "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
-      "<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>"
+      "<cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
+      "<alignment wrapText=\"1\" vertical=\"center\"/></xf></cellXfs>"
       "</styleSheet>";
 
   std::vector<ZipEntry> entries = {
@@ -433,7 +447,9 @@ inline void writeXlsxMultiSheet(const std::string& path,
       "<fill><patternFill patternType=\"gray125\"/></fill></fills>"
       "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
       "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
-      "<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>"
+      "<cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
+      "<alignment wrapText=\"1\" vertical=\"center\"/></xf></cellXfs>"
       "</styleSheet>";
 
   std::vector<ZipEntry> entries = {
