@@ -90,6 +90,7 @@ constexpr int kTrayMenuHotkey = 9002;
 constexpr int kTrayMenuExit = 9003;
 constexpr int kTrayMenuSettings = 9004;
 constexpr int kTrayMenuUpdate = 9005;
+constexpr int kTrayMenuAutoCopyTsv = 9006;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -138,12 +139,14 @@ constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
 
 // Legacy registry value from earlier versions; read once for migration and removed on save.
 constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
+constexpr const wchar_t* kAutoCopyTsvValue = L"AutoCopyTsv";
 
 // Hit-test target IDs inside the Settings (快捷键设置) modal.
 constexpr int kSetHitNone = 0;
 constexpr int kSetHitClose = 1;
 constexpr int kSetHitDone = 2;
 constexpr int kSetHitResetAll = 3;
+constexpr int kSetHitAutoCopyTsv = 4;
 constexpr int kSetHitFieldBase = 100;
 constexpr int kSetHitClearBase = 200;
 
@@ -777,6 +780,7 @@ struct AppState {
   bool trayAdded = false;
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
+  bool autoCopyTsv = false;               // copy table as TSV automatically after recognition
   bool showExportDialogAfterRun = false;  // hotkey flow: open export chooser modal on done
   bool hotkeyTriggeredFromTray = false;   // true if main window was hidden/minimized on hotkey
   bool firstTrayTipShown = false;
@@ -815,6 +819,7 @@ struct AppState {
   int settingsHot = kSetHitNone;
   int settingsDown = kSetHitNone;
   D2D1_RECT_F settingsRect{};
+  D2D1_RECT_F settingsAutoCopyRect{};
   D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
   D2D1_RECT_F settingsClearRects[kShortcutCount]{};
   D2D1_RECT_F settingsResetBtn{};
@@ -2111,7 +2116,7 @@ void layoutModals() {
   // Settings dialog: clamp to leave a margin so it always fits the window.
   {
     const float setW = std::min(620.0f, W - 40.0f);
-    const float setH = std::min(536.0f, H - 40.0f);
+    const float setH = std::min(576.0f, H - 40.0f);
     const float scx = W * 0.5f, scy = H * 0.5f;
     D2D1_RECT_F& sr = g->settingsRect;
     sr = D2D1::RectF(scx - setW * 0.5f, scy - setH * 0.5f, scx + setW * 0.5f, scy + setH * 0.5f);
@@ -2132,8 +2137,13 @@ void layoutModals() {
     g->settingsClearRects[kScGlobalClipboard] =
         D2D1::RectF(fieldR - 28.0f, gTop + 5.0f, fieldR - 4.0f, gTop + 29.0f);
 
+    // Auto-copy TSV toggle row below global hotkey status line
+    const float autoTop = T + 160.0f;
+    const float autoH = 36.0f;
+    g->settingsAutoCopyRect = D2D1::RectF(L + 24.0f, autoTop, R - 24.0f, autoTop + autoH);
+
     // Rows 1..kShortcutCount-1: In-app shortcuts
-    const float listTop = T + 200.0f;
+    const float listTop = T + 238.0f;
     const float listBot = sr.bottom - 66.0f;
     const int inAppCount = kShortcutCount - 1;
     const float availH = std::max(140.0f, listBot - listTop);
@@ -4805,20 +4815,55 @@ void paintSettings() {
       dotCol = txtCol = g->theme.warnAccent;
       statusMsg = L"全局快捷键冲突（已被其他程序占用），未生效 — 请更换或清空";
     }
-    const float sy = T + 148.0f;
+    const float sy = T + 146.0f;
     setBrush(dotCol);
     g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(L + 29.0f, sy), 3.5f, 3.5f), g->brush);
     drawText(statusMsg, g->fmtCaption, D2D1::RectF(L + 40.0f, sy - 10.0f, R - 24.0f, sy + 10.0f),
              txtCol);
   }
 
+  // Auto-copy TSV option row
+  {
+    const D2D1_RECT_F& ar = g->settingsAutoCopyRect;
+    const bool hot = (g->settingsHot == kSetHitAutoCopyTsv);
+    const bool down = hot && (g->settingsDown == kSetHitAutoCopyTsv);
+    if (hot) {
+      fillRound(ar, kRadiusCtrl, down ? g->theme.subtlePressed : g->theme.subtleHover);
+    }
+    const float swR = ar.right - 6.0f;
+    const float swL = swR - 40.0f;
+    const float swMidY = (ar.top + ar.bottom) * 0.5f;
+    const D2D1_RECT_F swTrack = D2D1::RectF(swL, swMidY - 10.0f, swR, swMidY + 10.0f);
+    drawText(L"识别后自动复制表格 (TSV)", g->fmtBody,
+             D2D1::RectF(ar.left + 4.0f, ar.top + 1.0f, swL - 52.0f, ar.top + 19.0f),
+             g->theme.textPrimary);
+    drawText(L"识别完成自动写入剪贴板，后台快捷键识别时不弹出导出窗口", g->fmtCaption,
+             D2D1::RectF(ar.left + 4.0f, ar.top + 19.0f, swL - 52.0f, ar.bottom),
+             g->theme.textTertiary);
+    drawText(g->autoCopyTsv ? L"已开启" : L"已关闭", g->fmtCaption,
+             D2D1::RectF(swL - 48.0f, ar.top, swL - 8.0f, ar.bottom),
+             g->autoCopyTsv ? g->theme.accent : g->theme.textTertiary);
+    if (g->autoCopyTsv) {
+      fillRound(swTrack, 10.0f,
+                down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent));
+      setBrush(g->theme.textOnAccent);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swR - 10.0f, swMidY), 6.0f, 6.0f), g->brush);
+    } else {
+      fillRound(swTrack, 10.0f,
+                down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill));
+      strokeRound(swTrack, 10.0f, 1.0f, g->theme.ctrlStroke);
+      setBrush(hot ? g->theme.textPrimary : g->theme.textSecondary);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 10.0f, swMidY), 6.0f, 6.0f), g->brush);
+    }
+  }
+
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 166.0f), D2D1::Point2F(R - 24.0f, T + 166.0f),
+  g->dc->DrawLine(D2D1::Point2F(L + 24.0f, T + 204.0f), D2D1::Point2F(R - 24.0f, T + 204.0f),
                   g->brush, 1.0f);
 
   // --- In-app shortcuts section (all customizable) ---
   drawText(L"应用内快捷键", g->fmtSection,
-           D2D1::RectF(L + 24.0f, T + 174.0f, R - 24.0f, T + 194.0f), g->theme.textPrimary);
+           D2D1::RectF(L + 24.0f, T + 212.0f, R - 24.0f, T + 232.0f), g->theme.textPrimary);
   for (int i = 1; i < kShortcutCount; ++i) {
     if (g->settingsFieldRects[i].bottom > d.bottom - 64.0f) break;
     paintShortcutRow(i);
@@ -4959,6 +5004,7 @@ int hitSettingsElement(float x, float y) {
   if (ptInRect(g->settingsCloseBtn, x, y)) return kSetHitClose;
   if (ptInRect(g->settingsResetBtn, x, y)) return kSetHitResetAll;
   if (ptInRect(g->settingsDoneBtn, x, y)) return kSetHitDone;
+  if (ptInRect(g->settingsAutoCopyRect, x, y)) return kSetHitAutoCopyTsv;
   for (int i = 0; i < kShortcutCount; ++i) {
     if (!g->shortcuts[i].empty() && g->capturingSlot != i &&
         ptInRect(g->settingsClearRects[i], x, y)) {
@@ -5162,6 +5208,7 @@ bool isGlobalHotkeyActive() {
 // All shortcuts are stored per user under kSettingsKey (same key as the cloud token).
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
+  g->autoCopyTsv = false;
   for (int i = 0; i < kShortcutCount; ++i) {
     g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
   }
@@ -5192,6 +5239,10 @@ void loadHotkeySettings() {
   if (readDword(kLegacyHotkeyEnabledValue, legacyEn) && legacyEn == 0) {
     g->shortcuts[kScGlobalClipboard] = {0, 0};
   }
+  DWORD autoCopy = 0;
+  if (readDword(kAutoCopyTsvValue, autoCopy)) {
+    g->autoCopyTsv = (autoCopy != 0);
+  }
   RegCloseKey(key);
 }
 
@@ -5207,9 +5258,17 @@ void saveHotkeySettings() {
                    sizeof(mods));
     RegSetValueExW(key, kShortcutMeta[i].regVkName, 0, REG_DWORD, (const BYTE*)&vk, sizeof(vk));
   }
+  DWORD autoCopy = g->autoCopyTsv ? 1 : 0;
+  RegSetValueExW(key, kAutoCopyTsvValue, 0, REG_DWORD, (const BYTE*)&autoCopy, sizeof(autoCopy));
   // Remove legacy toggle value so empty/non-empty is the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegCloseKey(key);
+}
+
+void toggleAutoCopyTsv() {
+  g->autoCopyTsv = !g->autoCopyTsv;
+  saveHotkeySettings();
+  if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 // (Re)registers the configured global hotkey. Returns false only when non-empty and rejected by
@@ -5474,6 +5533,8 @@ void showTrayMenu() {
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
   AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"快捷键设置…");
   AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片");
+  AppendMenuW(menu, MF_STRING | (g->autoCopyTsv ? MF_CHECKED : MF_UNCHECKED),
+              kTrayMenuAutoCopyTsv, L"识别后自动复制表格 (TSV)");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   // Update entry doubles as the reminder: once a version is staged the label says so.
   const std::wstring updateLabel =
@@ -6029,7 +6090,9 @@ void triggerClipboardToTable() {
     g->showExportDialogAfterRun = false;
     g->hotkeyTriggeredFromTray = false;
   } else {
-    setInfoBar(InfoSeverity::Info, L"正在识别剪贴板图片，完成后将弹出导出选项…");
+    setInfoBar(InfoSeverity::Info,
+               g->autoCopyTsv ? L"正在识别剪贴板图片，完成后将自动复制表格 (TSV)…"
+                              : L"正在识别剪贴板图片，完成后将弹出导出选项…");
   }
 }
 
@@ -6351,6 +6414,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         case kTrayMenuHotkey:
           triggerClipboardToTable();
+          return 0;
+        case kTrayMenuAutoCopyTsv:
+          toggleAutoCopyTsv();
           return 0;
         case kTrayMenuUpdate:
           startUpdateCheck(true);
@@ -6913,6 +6979,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (b != kSetHitNone && b == down) {
           if (b == kSetHitResetAll) {
             resetAllShortcutsToDefault();
+          } else if (b == kSetHitAutoCopyTsv) {
+            toggleAutoCopyTsv();
           } else if (b >= kSetHitClearBase && b < kSetHitClearBase + kShortcutCount) {
             clearShortcut(b - kSetHitClearBase);
           } else if (b == kSetHitDone || b == kSetHitClose) {
@@ -7336,8 +7404,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       SetTimer(hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
       syncControlStates();
       layoutUI();
+      bool autoCopied = false;
       if (g->grid.empty()) {
         setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
+      } else if (g->autoCopyTsv && g->autoExportPath.empty()) {
+        autoCopied = copyTableAsTsv();
+        if (autoCopied) {
+          std::wstring doneMsg = L"识别完成，共 " + std::to_wstring(g->tables.size()) +
+                                 L" 张表；当前 " + std::to_wstring(g->grid.size()) + L" 行 × " +
+                                 std::to_wstring(g->colWidths.size()) +
+                                 L" 列，已自动复制表格 (TSV)。";
+          setInfoBar(InfoSeverity::Success, doneMsg);
+        }
       } else {
         std::wstring doneMsg = L"识别完成，共 " + std::to_wstring(g->tables.size()) +
                                L" 张表；当前 " + std::to_wstring(g->grid.size()) + L" 行 × " +
@@ -7353,13 +7431,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       }
       // Global-hotkey flow: surface the export chooser as its own standalone window so it
-      // never brings the main window along with it.
+      // never brings the main window along with it; when auto-copy TSV is enabled, stay
+      // in the background and report via tray notification.
       if (g->showExportDialogAfterRun) {
         const bool fromTray = g->hotkeyTriggeredFromTray;
         g->showExportDialogAfterRun = false;
         g->hotkeyTriggeredFromTray = false;
         if (g->grid.empty()) {
           showTrayBalloon(L"表格识别工具", L"未识别出有效表格内容。");
+        } else if (g->autoCopyTsv) {
+          if (autoCopied) {
+            showTrayBalloon(L"表格已自动复制",
+                            L"识别完成（" + std::to_wstring(g->grid.size()) + L" 行 × " +
+                                std::to_wstring(g->colWidths.size()) +
+                                L" 列），可直接 Ctrl+V 粘贴到 Excel / WPS。");
+          } else {
+            showTrayBalloon(L"自动复制失败", L"识别完成，但无法访问剪贴板。");
+          }
         } else {
           openResultPopup(fromTray);
         }
@@ -7430,6 +7518,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
       delete msgText;
       if (g->worker.joinable()) g->worker.join();
+      const bool wasHotkey = g->showExportDialogAfterRun;
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
@@ -7441,6 +7530,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressStage = L"识别失败";
       syncControlStates();
       setInfoBar(InfoSeverity::Error, L"识别失败：" + w);
+      if (wasHotkey) showTrayBalloon(L"识别失败", w);
       return 0;
     }
 
