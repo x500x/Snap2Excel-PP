@@ -387,18 +387,17 @@ int compareVersions(const std::string& a, const std::string& b) {
   return 0;
 }
 
-struct SoftwareManifest {
-  std::string version, zip, sha256;
-};
-
-bool parseSoftwareManifest(const std::string& text, SoftwareManifest& out) {
+bool parseSoftwareManifest(const std::string& text, SoftwareUpdateInfo& out) {
   try {
     auto j = nlohmann::json::parse(withoutBom(text));
     if (!j.is_object()) return false;
-    SoftwareManifest m;
+    SoftwareUpdateInfo m;
     m.version = j.value("version", std::string());
     m.zip = j.value("zip", std::string());
     m.sha256 = j.value("sha256", std::string());
+    if (j.contains("notes") && j["notes"].is_string()) {
+      m.notes = j["notes"].get<std::string>();
+    }
     // The zip name becomes a URL segment and a local file name: keep it a plain basename.
     if (m.version.empty() || m.zip.empty() || m.sha256.size() < 64 ||
         m.zip.find_first_of("\\/:") != std::string::npos ||
@@ -616,10 +615,11 @@ std::wstring stagedSoftwareVersion(const std::wstring& dir) {
   return widen(text);
 }
 
-bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
+bool checkSoftwareUpdate(const std::string& owner, const std::string& repo,
                          const std::string& manifestAsset, const std::string& currentVersion,
                          const std::wstring& dir, const std::atomic<bool>* cancel,
-                         std::wstring& stagedVersion, std::wstring& error) {
+                         SoftwareUpdateInfo& outInfo, std::wstring& error) {
+  outInfo = SoftwareUpdateInfo{};
   error.clear();
   if (owner.empty() || repo.empty() || manifestAsset.empty()) {
     error = L"未配置更新源";
@@ -631,7 +631,6 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   const std::wstring updateDir = dir + L"\\update";
   CreateDirectoryW(updateDir.c_str(), nullptr);
 
-  // 1) Fetch and parse the software manifest (version + zip asset + sha256).
   const std::wstring manifestTmp = updateDir + L"\\" + widen(manifestAsset) + L".tmp";
   std::wstring dlError;
   if (!httpDownloadAccelerated(base + widen(manifestAsset), manifestTmp, cancel, nullptr,
@@ -644,7 +643,7 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   std::string text;
   const bool haveText = readFileText(manifestTmp, text);
   DeleteFileW(manifestTmp.c_str());
-  SoftwareManifest m;
+  SoftwareUpdateInfo m;
   if (!haveText) {
     error = L"无法读取更新清单";
     return false;
@@ -655,13 +654,33 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
   }
   if (compareVersions(m.version, currentVersion) <= 0) return false;  // already latest
   if (cancel && cancel->load()) return false;
+  outInfo = std::move(m);
+  return true;
+}
 
-  // 2) Download the package and verify its SHA-256. The transfer is resumable so an
+bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string& repo,
+                                    const SoftwareUpdateInfo& info, const std::wstring& dir,
+                                    const FetchProgress& progress,
+                                    const std::atomic<bool>* cancel,
+                                    std::wstring& stagedVersion, std::wstring& error) {
+  error.clear();
+  stagedVersion.clear();
+  if (owner.empty() || repo.empty() || info.version.empty() || info.zip.empty()) {
+    error = L"更新信息不完整";
+    return false;
+  }
+
+  const std::wstring base = L"https://github.com/" + widen(owner) + L"/" + widen(repo) +
+                            L"/releases/latest/download/";
+  const std::wstring updateDir = dir + L"\\update";
+  CreateDirectoryW(updateDir.c_str(), nullptr);
+
+  // Download the package and verify its SHA-256. The transfer is resumable so an
   // interrupted download continues from the bytes already on disk next time. The partial
   // file is keyed by the expected hash, so a partial of an older release can never be
   // resumed against a newer one (its prefix would not match).
   std::string expected;
-  for (char ch : m.sha256) {
+  for (char ch : info.sha256) {
     if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
       expected.push_back(ch);
     if (expected.size() == 64) break;
@@ -670,13 +689,24 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     error = L"更新清单缺少有效的 SHA-256";
     return false;
   }
+  const std::wstring verW = widen(info.version);
+  const std::wstring verLabel =
+      (!verW.empty() && verW[0] >= L'0' && verW[0] <= L'9') ? (L"v" + verW) : verW;
+  if (progress) progress(-1, L"正在连接加速节点下载 " + verLabel + L"…");
   const std::wstring zipTmp = updateDir + L"\\package-" + widen(expected.substr(0, 16)) + L".zip";
-  if (!httpDownloadAccelerated(base + widen(m.zip), zipTmp, cancel, nullptr, dlError, false,
+  std::wstring dlError;
+  const auto onPct = [&progress, &verLabel](int pct) {
+    if (progress) progress(pct, L"正在下载更新包 " + verLabel + L"…");
+  };
+  if (!httpDownloadAccelerated(base + widen(info.zip), zipTmp, cancel, onPct, dlError, false,
                                true)) {
     if (cancel && cancel->load()) return false;
     error = L"更新包下载失败：" + (dlError.empty() ? L"网络错误" : dlError);
     return false;
   }
+  if (cancel && cancel->load()) return false;
+
+  if (progress) progress(-1, L"正在校验更新包 SHA-256…");
   bool hashOk = false;
   const std::string actual = sha256Hex(zipTmp, hashOk);
   if (!hashOk) {
@@ -689,8 +719,10 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     error = L"更新包 SHA-256 校验失败";
     return false;
   }
+  if (cancel && cancel->load()) return false;
 
-  // 3) Extract and flatten (the zip may wrap files in a top-level folder).
+  // Extract and flatten (the zip may wrap files in a top-level folder).
+  if (progress) progress(-1, L"正在解压并验证更新文件…");
   const std::wstring extractDir = updateDir + L"\\extract";
   const std::wstring staging = updateDir + L"\\staging";
   removeTree(extractDir);
@@ -715,7 +747,7 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     return false;
   }
 
-  if (!writeFileAtomic(updateDir + L"\\ready.txt", m.version)) {
+  if (!writeFileAtomic(updateDir + L"\\ready.txt", info.version)) {
     removeTree(staging);
     error = L"更新状态写入失败（磁盘/权限？）";
     return false;
@@ -734,11 +766,23 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
     FindClose(h);
   }
 
-  stagedVersion = widen(m.version);
+  stagedVersion = verW;
+  if (progress) progress(100, L"更新包已准备就绪");
   return true;
 }
 
-bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid) {
+bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
+                         const std::string& manifestAsset, const std::string& currentVersion,
+                         const std::wstring& dir, const std::atomic<bool>* cancel,
+                         std::wstring& stagedVersion, std::wstring& error) {
+  SoftwareUpdateInfo info;
+  if (!checkSoftwareUpdate(owner, repo, manifestAsset, currentVersion, dir, cancel, info, error))
+    return false;
+  return downloadAndStageSoftwareUpdate(owner, repo, info, dir, nullptr, cancel, stagedVersion,
+                                        error);
+}
+
+bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid, bool relaunch) {
   if (!hasStagedSoftwareUpdate(dir)) return false;
   const std::wstring updateDir = dir + L"\\update";
   const std::wstring script = updateDir + L"\\apply.cmd";
@@ -758,6 +802,9 @@ bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid) {
   body += "if errorlevel 1 exit /b 1\r\n";
   body += "del /Q \"%~dp0ready.txt\" 2>nul\r\n";
   body += "rmdir /S /Q \"%~dp0staging\" 2>nul\r\n";
+  if (relaunch) {
+    body += "start \"\" \"%~dp0..\\Snap2Excel-PP.exe\"\r\n";
+  }
   body += "(goto) 2>nul & del \"%~f0\" >nul 2>&1\r\n";
   if (!writeFileAtomic(script, body)) return false;
 

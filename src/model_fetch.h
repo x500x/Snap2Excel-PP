@@ -76,11 +76,31 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
                              const std::wstring& dir, const std::atomic<bool>* cancel,
                              bool& updated, std::wstring& error);
 
-// Stage a newer exe+DLL package from the latest release. `<manifestAsset>` is a JSON
-// file next to the release assets with {version, zip, sha256}; the zip is downloaded,
-// SHA-256 verified, and extracted under dir\update\staging. `error` receives the reason
-// when staging fails; it stays empty when the running version is already the latest or
-// the check was cancelled. Returns true if staged.
+// Metadata describing a newer software release parsed from `<manifestAsset>` (update.json).
+struct SoftwareUpdateInfo {
+  std::string version;  // e.g. "1.2.0"
+  std::string zip;      // release asset basename, e.g. "Snap2Excel-PP-v1.2.0-win64.zip"
+  std::string sha256;   // 64-char hex SHA-256 of the zip archive
+  std::string notes;    // optional release summary (empty when omitted in update.json)
+};
+
+// Check the latest release's `<manifestAsset>` (update.json) without downloading the zip.
+// Returns true and fills `outInfo` when a version newer than `currentVersion` is found;
+// returns false with empty `error` when already up to date or cancelled.
+bool checkSoftwareUpdate(const std::string& owner, const std::string& repo,
+                         const std::string& manifestAsset, const std::string& currentVersion,
+                         const std::wstring& dir, const std::atomic<bool>* cancel,
+                         SoftwareUpdateInfo& outInfo, std::wstring& error);
+
+// Download, SHA-256 verify, and extract a previously discovered `info` package into
+// dir\update\staging, reporting progress via `progress`. Returns true if staged.
+bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string& repo,
+                                    const SoftwareUpdateInfo& info, const std::wstring& dir,
+                                    const FetchProgress& progress,
+                                    const std::atomic<bool>* cancel,
+                                    std::wstring& stagedVersion, std::wstring& error);
+
+// Convenience wrapper that checks and immediately stages a newer exe+DLL package.
 bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
                          const std::string& manifestAsset, const std::string& currentVersion,
                          const std::wstring& dir, const std::atomic<bool>* cancel,
@@ -94,7 +114,8 @@ bool hasStagedSoftwareUpdate(const std::wstring& dir);
 std::wstring stagedSoftwareVersion(const std::wstring& dir);
 
 // Spawn a detached helper that waits for `pid` to exit, copies the staged files over
-// `dir`, then removes the staging area. Call just before the app exits.
-bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid);
+// `dir`, then removes the staging area (and optionally relaunches the updated exe when
+// `relaunch` is true). Call just before the app exits.
+bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid, bool relaunch = false);
 
 }  // namespace tr

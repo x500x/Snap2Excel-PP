@@ -80,6 +80,8 @@ constexpr UINT WM_APP_CANCELLED = WM_APP + 4;
 constexpr UINT WM_APP_TRAY = WM_APP + 5;
 constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 6;
 constexpr UINT WM_APP_ACTIVATE = WM_APP + 7;  // another launch asks this instance to show itself
+constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 8;
+constexpr UINT WM_APP_UPDATE_STAGE_DONE = WM_APP + 9;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -192,6 +194,22 @@ constexpr int kSetHitEnhanceCrop = 5;
 constexpr int kSetHitXlsxSmartTypes = 6;
 constexpr int kSetHitXlsxVisualStyle = 7;
 constexpr int kSetHitAutoCheckUpdate = 8;
+
+enum class UpdateDialogPhase {
+  Idle = 0,
+  Checking,
+  Available,
+  Downloading,
+  Ready,
+  UpToDate,
+  Error,
+};
+
+constexpr int kUpdHitNone = 0;
+constexpr int kUpdHitPrimary = 1;
+constexpr int kUpdHitSecondary = 2;
+constexpr int kUpdHitClose = 3;
+constexpr int kUpdHitLink = 4;
 constexpr int kSetHitEnhanceInvert = 9;
 constexpr int kSetHitEnhanceDeskew = 10;
 constexpr int kSetHitEnhanceRefine = 11;
@@ -996,11 +1014,28 @@ struct AppState {
   tr::ModelDirs cachedDirs;
   std::mutex recMutex;
 
-  // GitHub config & software update worker (runs at startup and on demand via titlebar icon).
+  // GitHub config & software update worker + interactive update dialog state.
   std::thread updater;
   std::atomic<bool> updateCancel{false};
   bool updateChecking = false;
+  bool updateDownloading = false;
   bool updateManualCheck = false;
+  bool updateConfigUpdated = false;
+  bool relaunchAfterUpdate = false;
+  bool updateDialogOpen = false;
+  UpdateDialogPhase updatePhase = UpdateDialogPhase::Idle;
+  int updateDialogHot = kUpdHitNone;
+  int updateDialogDown = kUpdHitNone;
+  D2D1_RECT_F updateDialogRect{};
+  D2D1_RECT_F updateDialogCloseBtn{};
+  D2D1_RECT_F updateDialogPrimaryBtn{};
+  D2D1_RECT_F updateDialogSecondaryBtn{};
+  D2D1_RECT_F updateDialogLinkRect{};
+  tr::SoftwareUpdateInfo availableUpdate;
+  int updateProgressPct = -1;
+  float animUpdateProgressPct = 0.0f;
+  std::wstring updateProgressStage;
+  std::wstring updateErrorMessage;
   std::wstring stagedUpdateVersion;
   bool stagedUpdateReminded = false;  // balloon about a staged update already shown
   float updateSpinPhase = 0.0f;
@@ -1071,6 +1106,19 @@ std::wstring hotkeyToString(UINT mods, UINT vk);
 bool isGlobalHotkeyActive();
 void updateTrayTooltip();
 void startUpdateCheck(bool manual);
+void startUpdateDownload();
+void cancelUpdateDownload();
+void openUpdateDialog();
+void closeUpdateDialog();
+void openReleaseNotesPage();
+void triggerRestartToUpdate();
+void requestExit();
+
+std::wstring formatVersionLabel(const std::wstring& ver) {
+  if (ver.empty()) return L"";
+  if (ver[0] >= L'0' && ver[0] <= L'9') return L"v" + ver;
+  return ver;
+}
 void closeResultPopup();
 void openResultPopup(bool returnToTray);
 void executeExportDialogOption(int idx);
@@ -1667,10 +1715,10 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       break;
     }
     case IconKind::GitHubUpdate: {
-      // Dual-arc update/sync icon (spins smoothly while checking GitHub releases).
+      // Dual-arc update/sync icon (spins smoothly while checking or downloading updates).
       D2D1_MATRIX_3X2_F prev;
       g->dc->GetTransform(&prev);
-      if (g->updateChecking) {
+      if (g->updateChecking || g->updateDownloading) {
         g->dc->SetTransform(
             D2D1::Matrix3x2F::Rotation(g->updateSpinPhase, D2D1::Point2F(cx, cy)) * prev);
       }
@@ -2059,12 +2107,20 @@ void syncControlStates() {
     pinBtn->tooltip = g->alwaysOnTop ? L"取消窗口置顶" : L"窗口置顶";
   }
   if (Ctrl* updBtn = findCtrl(kCtrlCheckUpdate)) {
-    updBtn->enabled = !g->updateChecking;
-    updBtn->checked = !g->stagedUpdateVersion.empty();
-    if (g->updateChecking) {
-      updBtn->tooltip = L"正在检查 GitHub 更新…";
+    updBtn->enabled = true;
+    updBtn->checked = !g->stagedUpdateVersion.empty() || !g->availableUpdate.version.empty();
+    if (g->updateDownloading) {
+      const std::wstring pctStr =
+          g->updateProgressPct >= 0 ? (L" (" + std::to_wstring(g->updateProgressPct) + L"%)") : L"";
+      updBtn->tooltip = L"正在下载更新 " + formatVersionLabel(utf8ToWide(g->availableUpdate.version)) + pctStr +
+                        L"（点击查看进度）";
+    } else if (g->updateChecking) {
+      updBtn->tooltip = L"正在检查 GitHub 更新…（点击查看）";
     } else if (!g->stagedUpdateVersion.empty()) {
-      updBtn->tooltip = L"新版本 " + g->stagedUpdateVersion + L" 已就绪（退出后更新）";
+      updBtn->tooltip = L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) + L" 已就绪（点击立即重启更新）";
+    } else if (!g->availableUpdate.version.empty()) {
+      updBtn->tooltip =
+          L"发现新版本 " + formatVersionLabel(utf8ToWide(g->availableUpdate.version)) + L"（点击查看更新）";
     } else {
       updBtn->tooltip = L"检查 GitHub 更新 (v" APP_VERSION_W L")";
     }
@@ -2408,6 +2464,77 @@ void layoutModals() {
                                         btnRight - minW - bGap, btnBottom);
   }
 
+  // Update dialog (WinUI 3 ContentDialog proportions with recessed footer).
+  {
+    const float dlgW = std::min(484.0f, W - 40.0f);
+    const float dlgH = 294.0f;
+    const float footerH = 66.0f;
+    const float dcx = W * 0.5f, dcy = H * 0.5f;
+    D2D1_RECT_F& d = g->updateDialogRect;
+    d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
+    g->updateDialogCloseBtn =
+        D2D1::RectF(d.right - 40.0f, d.top + 14.0f, d.right - 12.0f, d.top + 42.0f);
+
+    const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
+    const float footerMidY = d.bottom - footerH * 0.5f;
+    const float btnTop = footerMidY - bH * 0.5f;
+    const float btnBottom = footerMidY + bH * 0.5f;
+    const float btnRight = d.right - bPadR;
+
+    float priW = 132.0f;
+    float secW = 104.0f;
+    bool hasSec = true;
+    switch (g->updatePhase) {
+      case UpdateDialogPhase::Checking:
+        priW = 112.0f;
+        hasSec = false;
+        break;
+      case UpdateDialogPhase::Available:
+        priW = 136.0f;
+        secW = 100.0f;
+        break;
+      case UpdateDialogPhase::Downloading:
+        priW = 116.0f;
+        secW = 104.0f;
+        break;
+      case UpdateDialogPhase::Ready:
+        priW = 148.0f;
+        secW = 108.0f;
+        break;
+      case UpdateDialogPhase::UpToDate:
+        priW = 104.0f;
+        hasSec = false;
+        break;
+      case UpdateDialogPhase::Error:
+        priW = 104.0f;
+        secW = 92.0f;
+        break;
+      default:
+        priW = 104.0f;
+        hasSec = false;
+        break;
+    }
+    g->updateDialogPrimaryBtn = D2D1::RectF(btnRight - priW, btnTop, btnRight, btnBottom);
+    if (hasSec) {
+      g->updateDialogSecondaryBtn =
+          D2D1::RectF(btnRight - priW - bGap - secW, btnTop, btnRight - priW - bGap, btnBottom);
+    } else {
+      g->updateDialogSecondaryBtn = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    const bool hasLink =
+        (g->updatePhase == UpdateDialogPhase::Available ||
+         g->updatePhase == UpdateDialogPhase::Ready ||
+         g->updatePhase == UpdateDialogPhase::Error) &&
+        !g_config.githubOwner.empty() && !g_config.githubRepo.empty();
+    if (hasLink) {
+      g->updateDialogLinkRect = D2D1::RectF(d.left + 22.0f, d.bottom - footerH - 28.0f,
+                                            d.left + 228.0f, d.bottom - footerH - 6.0f);
+    } else {
+      g->updateDialogLinkRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+
   // Settings dialog: WinUI 3 two-pane Fluent layout (left nav rail + right content pane).
   {
     const float setW = std::min(744.0f, W - 40.0f);
@@ -2551,9 +2678,18 @@ void tickAnimations() {
     keepRunning = true;
   }
 
-  if (g->updateChecking) {
+  if (g->updateChecking || g->updateDownloading) {
     g->updateSpinPhase = std::fmod(g->updateSpinPhase + 6.5f, 360.0f);
     keepRunning = true;
+  }
+  if (g->updateDownloading && g->updateProgressPct >= 0) {
+    float uDiff = (float)g->updateProgressPct - g->animUpdateProgressPct;
+    if (std::fabs(uDiff) > 0.25f) {
+      g->animUpdateProgressPct += uDiff * 0.22f;
+      keepRunning = true;
+    } else {
+      g->animUpdateProgressPct = (float)g->updateProgressPct;
+    }
   }
 
   float pDiff = (float)g->progressPct - g->animProgressPct;
@@ -4755,10 +4891,11 @@ void paintControls() {
     float cy = (r.top + r.bottom) * 0.5f;
     if (c.label.empty()) {
       drawIcon(c.icon, cx, cy, 14.5f, fg, c.checked);
-      if (c.id == kCtrlCheckUpdate && !g->stagedUpdateVersion.empty()) {
-        // Notification badge dot when a verified GitHub update is staged
-        setBrush(g->theme.successAccent);
-        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 7.0f, r.top + 7.0f), 3.2f, 3.2f),
+      if (c.id == kCtrlCheckUpdate &&
+          (!g->stagedUpdateVersion.empty() || !g->availableUpdate.version.empty())) {
+        // Green dot when verified & ready to restart; accent dot when a new version is available.
+        setBrush(!g->stagedUpdateVersion.empty() ? g->theme.successAccent : g->theme.accent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 7.0f, r.top + 7.0f), 3.4f, 3.4f),
                            g->brush);
       }
     } else if (c.icon != IconKind::None) {
@@ -5035,6 +5172,297 @@ void paintCloseDialog() {
   paintModalButton(g->closeDialogMinBtn, L"最小化到托盘", true, g->closeDialogHot == 1,
                    g->closeDialogDown == 1 && g->closeDialogHot == 1, IconKind::TrayMinimize,
                    false);
+}
+
+void paintUpdateDialog() {
+  if (!g->updateDialogOpen) return;
+  const D2D1_RECT_F& dlg = g->updateDialogRect;
+  const float footerH = 66.0f;
+
+  paintModalSurface(dlg, g->updateDialogCloseBtn, g->updateDialogHot == kUpdHitClose,
+                    g->updateDialogDown == kUpdHitClose && g->updateDialogHot == kUpdHitClose,
+                    footerH);
+
+  // Header badge + title
+  D2D1_COLOR_F badgeBg = g->theme.accentSubtle;
+  D2D1_COLOR_F badgeFg = g->theme.accent;
+  IconKind badgeIcon = IconKind::GitHubUpdate;
+  const wchar_t* titleText = L"检查更新";
+  switch (g->updatePhase) {
+    case UpdateDialogPhase::Checking:
+      titleText = L"正在检查更新";
+      break;
+    case UpdateDialogPhase::Available:
+      titleText = L"发现新版本";
+      break;
+    case UpdateDialogPhase::Downloading:
+      titleText = L"正在下载更新";
+      break;
+    case UpdateDialogPhase::Ready:
+      badgeBg = g->theme.successBg;
+      badgeFg = g->theme.successAccent;
+      badgeIcon = IconKind::Check;
+      titleText = L"新版本已准备就绪";
+      break;
+    case UpdateDialogPhase::UpToDate:
+      badgeBg = g->theme.successBg;
+      badgeFg = g->theme.successAccent;
+      badgeIcon = IconKind::Check;
+      titleText = L"当前已是最新版本";
+      break;
+    case UpdateDialogPhase::Error:
+      badgeBg = g->theme.errorBg;
+      badgeFg = g->theme.errorAccent;
+      badgeIcon = IconKind::Info;
+      titleText = L"更新遇到问题";
+      break;
+    default:
+      break;
+  }
+
+  const D2D1_RECT_F badge =
+      D2D1::RectF(dlg.left + 22.0f, dlg.top + 20.0f, dlg.left + 50.0f, dlg.top + 48.0f);
+  fillRound(badge, kRadiusCtrl, badgeBg);
+  strokeRound(badge, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+  drawIcon(badgeIcon, (badge.left + badge.right) * 0.5f, (badge.top + badge.bottom) * 0.5f, 14.5f,
+           badgeFg);
+
+  drawText(titleText, g->fmtDialogTitle,
+           D2D1::RectF(badge.right + 12.0f, dlg.top + 20.0f, dlg.right - 48.0f, dlg.top + 48.0f),
+           g->theme.textPrimary);
+
+  // Recessed version banner card
+  const D2D1_RECT_F verCard =
+      D2D1::RectF(dlg.left + 22.0f, dlg.top + 62.0f, dlg.right - 22.0f, dlg.top + 118.0f);
+  fillRound(verCard, kRadiusCtrl, g->theme.cardFillSecondary);
+  strokeRound(verCard, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+
+  const std::wstring targetVer =
+      !g->stagedUpdateVersion.empty() ? g->stagedUpdateVersion
+                                      : utf8ToWide(g->availableUpdate.version);
+  const bool showTargetVer =
+      !targetVer.empty() && (g->updatePhase == UpdateDialogPhase::Available ||
+                             g->updatePhase == UpdateDialogPhase::Downloading ||
+                             g->updatePhase == UpdateDialogPhase::Ready);
+
+  if (showTargetVer) {
+    drawText(L"当前版本", g->fmtCaption,
+             D2D1::RectF(verCard.left + 16.0f, verCard.top + 8.0f, verCard.left + 120.0f,
+                         verCard.top + 24.0f),
+             g->theme.textTertiary);
+    drawText(L"v" APP_VERSION_W, g->fmtBodyStrong,
+             D2D1::RectF(verCard.left + 16.0f, verCard.top + 26.0f, verCard.left + 140.0f,
+                         verCard.top + 48.0f),
+             g->theme.textPrimary);
+
+    const float midX = (verCard.left + verCard.right) * 0.5f;
+    drawText(L"→", g->fmtDialogTitle,
+             D2D1::RectF(midX - 18.0f, verCard.top + 14.0f, midX + 18.0f, verCard.bottom - 14.0f),
+             g->theme.textTertiary);
+
+    const float rightColL = midX + 24.0f;
+    drawText(g->updatePhase == UpdateDialogPhase::Ready ? L"已就绪版本" : L"最新版本",
+             g->fmtCaption,
+             D2D1::RectF(rightColL, verCard.top + 8.0f, verCard.right - 16.0f, verCard.top + 24.0f),
+             g->theme.textTertiary);
+
+    const std::wstring newVerPill = formatVersionLabel(targetVer);
+    const float pillW = std::min(verCard.right - 16.0f - rightColL,
+                                 std::max(64.0f, textWidth(newVerPill, g->fmtBodyStrong) + 18.0f));
+    const D2D1_RECT_F pill =
+        D2D1::RectF(rightColL, verCard.top + 26.0f, rightColL + pillW, verCard.top + 48.0f);
+    const D2D1_COLOR_F pillBg =
+        (g->updatePhase == UpdateDialogPhase::Ready) ? g->theme.successBg : g->theme.accentSubtle;
+    const D2D1_COLOR_F pillFg =
+        (g->updatePhase == UpdateDialogPhase::Ready) ? g->theme.successAccent : g->theme.accent;
+    fillRound(pill, 4.5f, pillBg);
+    drawText(newVerPill, g->fmtBodyStrong,
+             D2D1::RectF(pill.left + 9.0f, pill.top, pill.right - 6.0f, pill.bottom), pillFg);
+  } else {
+    drawText(L"当前版本  v" APP_VERSION_W, g->fmtBodyStrong,
+             D2D1::RectF(verCard.left + 16.0f, verCard.top + 10.0f, verCard.right - 16.0f,
+                         verCard.top + 30.0f),
+             g->theme.textPrimary);
+    const wchar_t* sub = L"更新源：GitHub Releases";
+    if (g->updatePhase == UpdateDialogPhase::Checking) {
+      sub = L"正在连接 GitHub Releases 检查最新版本与模型配置…";
+    } else if (g->updatePhase == UpdateDialogPhase::UpToDate) {
+      sub = g->updateConfigUpdated ? L"已是最新主程序，模型配置已同步更新（重启后生效）"
+                                   : L"当前运行的是最新正式版本，无需更新";
+    } else if (g->updatePhase == UpdateDialogPhase::Error) {
+      sub = L"本次检查或下载未能完成，可重试或前往 GitHub 手动下载";
+    }
+    drawText(sub, g->fmtCaption,
+             D2D1::RectF(verCard.left + 16.0f, verCard.top + 31.0f, verCard.right - 16.0f,
+                         verCard.bottom - 8.0f),
+             g->theme.textSecondary);
+  }
+
+  // Body content area
+  const float bodyL = dlg.left + 22.0f;
+  const float bodyR = dlg.right - 22.0f;
+  const float bodyT = verCard.bottom + 14.0f;
+  const float bodyB = dlg.bottom - footerH - 34.0f;
+
+  auto paintProgressTrack = [&](float yTop, bool isIndet, float pctVal, D2D1_COLOR_F fillCol) {
+    const float barH = 6.0f;
+    const float barW = std::max(1.0f, bodyR - bodyL);
+    fillRound(D2D1::RectF(bodyL, yTop, bodyR, yTop + barH), 3.0f,
+              g->dark ? rgba(255, 255, 255, 0.10f) : rgba(0, 0, 0, 0.08f));
+    if (isIndet) {
+      const float segW = barW * 0.30f;
+      const float t = std::fmod(g->updateSpinPhase / 360.0f, 1.0f);
+      const float x1 = bodyL + (barW + segW) * t - segW;
+      const float cx1 = std::max(bodyL, x1);
+      const float cx2 = std::min(bodyR, x1 + segW);
+      if (cx2 > cx1 + 1.0f) {
+        fillRound(D2D1::RectF(cx1, yTop, cx2, yTop + barH), 3.0f, fillCol);
+      }
+    } else {
+      const float fillW = barW * std::clamp(pctVal / 100.0f, 0.0f, 1.0f);
+      if (fillW > 0.5f) {
+        const float clampedW = std::min(barW, std::max(fillW, barH));
+        fillRound(D2D1::RectF(bodyL, yTop, bodyL + clampedW, yTop + barH), 3.0f, fillCol);
+      }
+    }
+  };
+
+  if (g->updatePhase == UpdateDialogPhase::Checking) {
+    drawText(L"正在获取版本清单…", g->fmtBody,
+             D2D1::RectF(bodyL, bodyT, bodyR, bodyT + 20.0f), g->theme.textSecondary);
+    paintProgressTrack(bodyT + 30.0f, true, 0.0f, g->theme.accent);
+  } else if (g->updatePhase == UpdateDialogPhase::Available) {
+    const std::wstring notes =
+        g->availableUpdate.notes.empty()
+            ? L"检测到可用的新版本。点击「立即下载更新」后将通过多节点加速下载并自动校验 SHA-256（支持断点续传）。"
+            : utf8ToWide(g->availableUpdate.notes);
+    drawText(notes, g->fmtCellWrap, D2D1::RectF(bodyL, bodyT, bodyR, bodyB),
+             g->theme.textSecondary);
+  } else if (g->updatePhase == UpdateDialogPhase::Downloading) {
+    const bool cancelling = g->updateCancel.load();
+    const bool isIndet = cancelling || g->updateProgressPct < 0;
+    const std::wstring stageText =
+        cancelling
+            ? L"正在取消下载…"
+            : (g->updateProgressStage.empty() ? L"正在下载更新包…" : g->updateProgressStage);
+    const std::wstring pctText =
+        cancelling ? L"请稍候…"
+                   : (isIndet ? L"处理中…" : (std::to_wstring(g->updateProgressPct) + L"%"));
+    const float pctW = textWidth(pctText, g->fmtBodyStrong) + 4.0f;
+    drawText(stageText, g->fmtBody,
+             D2D1::RectF(bodyL, bodyT, std::max(bodyL, bodyR - pctW - 8.0f), bodyT + 20.0f),
+             g->theme.textPrimary);
+    drawText(pctText, g->fmtBodyStrong,
+             D2D1::RectF(bodyR - pctW, bodyT, bodyR, bodyT + 20.0f),
+             cancelling ? g->theme.warnAccent
+                        : (isIndet ? g->theme.textSecondary : g->theme.accent));
+    paintProgressTrack(bodyT + 28.0f, isIndet, g->animUpdateProgressPct,
+                       cancelling ? g->theme.warnAccent : g->theme.accent);
+    drawText(L"点击「后台下载」可收起窗口继续使用，标题栏图标会同步显示进度。", g->fmtCaption,
+             D2D1::RectF(bodyL, bodyT + 44.0f, bodyR, bodyT + 66.0f), g->theme.textTertiary);
+  } else if (g->updatePhase == UpdateDialogPhase::Ready) {
+    const D2D1_RECT_F readyBox = D2D1::RectF(bodyL, bodyT, bodyR, bodyB);
+    fillRound(readyBox, kRadiusCtrl, g->theme.successBg);
+    strokeRound(readyBox, kRadiusCtrl, 1.0f, g->theme.successAccent);
+    drawText(L"更新包已下载并通过 SHA-256 完整性校验。点击「立即重启并更新」将自动替换程序文件并重新启动，也可选择稍后退出时更新。",
+             g->fmtCellWrap,
+             D2D1::RectF(readyBox.left + 12.0f, readyBox.top + 6.0f, readyBox.right - 12.0f,
+                         readyBox.bottom - 6.0f),
+             g->theme.textPrimary);
+  } else if (g->updatePhase == UpdateDialogPhase::UpToDate) {
+    drawText(L"软件与内置配置均为最新状态。你可以在「设置 → 常规」中调整启动自动检查选项。",
+             g->fmtCellWrap, D2D1::RectF(bodyL, bodyT, bodyR, bodyB), g->theme.textSecondary);
+  } else if (g->updatePhase == UpdateDialogPhase::Error) {
+    const D2D1_RECT_F errBox = D2D1::RectF(bodyL, bodyT, bodyR, bodyB);
+    fillRound(errBox, kRadiusCtrl, g->theme.errorBg);
+    strokeRound(errBox, kRadiusCtrl, 1.0f, g->theme.errorAccent);
+    const std::wstring errMsg =
+        g->updateErrorMessage.empty() ? L"网络连接异常，请稍后重试。" : g->updateErrorMessage;
+    drawText(errMsg, g->fmtCellWrap,
+             D2D1::RectF(errBox.left + 12.0f, errBox.top + 6.0f, errBox.right - 12.0f,
+                         errBox.bottom - 6.0f),
+             g->theme.errorAccent);
+  }
+
+  // Optional GitHub release notes link
+  if (g->updateDialogLinkRect.right > g->updateDialogLinkRect.left) {
+    const bool linkHot = (g->updateDialogHot == kUpdHitLink);
+    const wchar_t* linkText = (g->updatePhase == UpdateDialogPhase::Error)
+                                  ? L"前往 GitHub Releases 手动下载 →"
+                                  : L"查看 GitHub 发布说明 →";
+    const D2D1_COLOR_F linkCol = linkHot ? g->theme.accentHover : g->theme.accent;
+    drawText(linkText, g->fmtCaption, g->updateDialogLinkRect, linkCol);
+    if (linkHot) {
+      const float lw = std::min(g->updateDialogLinkRect.right - g->updateDialogLinkRect.left,
+                                textWidth(linkText, g->fmtCaption));
+      setBrush(linkCol);
+      g->dc->DrawLine(
+          D2D1::Point2F(g->updateDialogLinkRect.left, g->updateDialogLinkRect.bottom - 3.0f),
+          D2D1::Point2F(g->updateDialogLinkRect.left + lw, g->updateDialogLinkRect.bottom - 3.0f),
+          g->brush, 1.0f);
+    }
+  }
+
+  // Footer hint & action buttons
+  const wchar_t* footerHint = L"Esc 关闭";
+  const wchar_t* priLabel = L"知道了";
+  const wchar_t* secLabel = nullptr;
+  IconKind priIcon = IconKind::None;
+  bool secDanger = false;
+  switch (g->updatePhase) {
+    case UpdateDialogPhase::Checking:
+      footerHint = L"Esc 后台继续";
+      priLabel = L"后台检查";
+      break;
+    case UpdateDialogPhase::Available:
+      footerHint = L"Esc 稍后 · Enter 下载";
+      priLabel = L"立即下载更新";
+      secLabel = L"稍后再说";
+      priIcon = IconKind::GitHubUpdate;
+      break;
+    case UpdateDialogPhase::Downloading:
+      footerHint = L"支持断点续传";
+      priLabel = L"后台下载";
+      secLabel = L"取消下载";
+      secDanger = true;
+      break;
+    case UpdateDialogPhase::Ready:
+      footerHint = L"Esc 稍后 · Enter 重启";
+      priLabel = L"立即重启并更新";
+      secLabel = L"退出时更新";
+      priIcon = IconKind::GitHubUpdate;
+      break;
+    case UpdateDialogPhase::UpToDate:
+      footerHint = L"Esc 关闭";
+      priLabel = L"知道了";
+      break;
+    case UpdateDialogPhase::Error:
+      footerHint = L"Esc 关闭";
+      priLabel = L"重试";
+      secLabel = L"关闭";
+      priIcon = IconKind::Reset;
+      break;
+    default:
+      break;
+  }
+
+  const float hintRight = (secLabel != nullptr) ? g->updateDialogSecondaryBtn.left - 12.0f
+                                                : g->updateDialogPrimaryBtn.left - 12.0f;
+  drawText(footerHint, g->fmtCaption,
+           D2D1::RectF(dlg.left + 22.0f, dlg.bottom - footerH, hintRight, dlg.bottom),
+           g->theme.textTertiary);
+
+  if (secLabel != nullptr) {
+    paintModalButton(g->updateDialogSecondaryBtn, secLabel, false,
+                     g->updateDialogHot == kUpdHitSecondary,
+                     g->updateDialogDown == kUpdHitSecondary &&
+                         g->updateDialogHot == kUpdHitSecondary,
+                     IconKind::None, secDanger);
+  }
+  paintModalButton(g->updateDialogPrimaryBtn, priLabel, true,
+                   g->updateDialogHot == kUpdHitPrimary,
+                   g->updateDialogDown == kUpdHitPrimary && g->updateDialogHot == kUpdHitPrimary,
+                   priIcon, false);
 }
 
 void paintResultPopup() {
@@ -5545,7 +5973,7 @@ void paintSettings() {
                        L"本地模型缓存策略", L"控制识别完成后本地模型在内存中的保留时长",
                        cacheLabels, g->modelCachePolicy);
     paintToggleCard(g->settingsAutoUpdateRect, kSetHitAutoCheckUpdate, L"启动时自动检查更新",
-                    L"启动后在后台检查 GitHub 新版本与模型配置更新", g->autoCheckUpdate);
+                    L"启动后检查新版本并弹窗提醒（不自动下载安装包）", g->autoCheckUpdate);
   }
 
   const wchar_t* resetLabel =
@@ -5557,7 +5985,7 @@ void paintSettings() {
 }
 
 void paintTooltip() {
-  if (g->closeDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
+  if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
   const Ctrl& c = g->controls[g->hotCtrl];
   if (!c.visible || c.tooltip.empty()) return;
@@ -5612,6 +6040,7 @@ void paint() {
   paintComboPopup();
   paintTooltip();
   paintCloseDialog();
+  paintUpdateDialog();
   paintSettings();
 
   HRESULT hr = g->dc->EndDraw();
@@ -5666,6 +6095,19 @@ int hitCloseDialogButton(float x, float y) {
   if (ptInRect(g->closeDialogExitBtn, x, y)) return 2;
   if (ptInRect(g->closeDialogMinBtn, x, y)) return 1;
   return 0;
+}
+
+int hitUpdateDialogElement(float x, float y) {
+  if (!g->updateDialogOpen) return kUpdHitNone;
+  if (ptInRect(g->updateDialogCloseBtn, x, y)) return kUpdHitClose;
+  if (ptInRect(g->updateDialogPrimaryBtn, x, y)) return kUpdHitPrimary;
+  if (g->updateDialogSecondaryBtn.right > g->updateDialogSecondaryBtn.left &&
+      ptInRect(g->updateDialogSecondaryBtn, x, y))
+    return kUpdHitSecondary;
+  if (g->updateDialogLinkRect.right > g->updateDialogLinkRect.left &&
+      ptInRect(g->updateDialogLinkRect, x, y))
+    return kUpdHitLink;
+  return kUpdHitNone;
 }
 
 int hitExportDialogElement(float x, float y) {
@@ -6123,6 +6565,7 @@ void openSettings() {
   if (g->settingsOpen) return;
   closeResultPopup();
   g->closeDialogOpen = false;
+  g->updateDialogOpen = false;
   g->settingsOpen = true;
   g->capturingSlot = -1;
   g->capturingMods = 0;
@@ -6296,14 +6739,83 @@ void updateTrayTooltip() {
 struct UpdateCheckOutcome {
   bool manual = false;
   bool configUpdated = false;
-  std::wstring stagedVersion;
+  bool hasSoftwareUpdate = false;
+  tr::SoftwareUpdateInfo softwareInfo;
   std::wstring error;  // why the check failed (empty = genuinely up to date)
 };
 
+struct UpdateProgressMsg {
+  int pct = -1;
+  std::wstring stage;
+};
+
+struct UpdateStageOutcome {
+  bool cancelled = false;
+  std::wstring stagedVersion;
+  std::wstring error;
+};
+
+void openUpdateDialog() {
+  closeResultPopup();
+  g->closeDialogOpen = false;
+  if (g->settingsOpen) closeSettings();
+  g->updateDialogOpen = true;
+  g->updateDialogHot = kUpdHitNone;
+  g->updateDialogDown = kUpdHitNone;
+  g->openCombo = -1;
+  if (g->focusEdit >= 0) {
+    g->controls[g->focusEdit].focused = false;
+    g->focusEdit = -1;
+    KillTimer(g->hwnd, kCaretTimerId);
+  }
+  layoutUI();
+  ensureAnimTimer();
+  SetForegroundWindow(g->hwnd);
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void closeUpdateDialog() {
+  if (!g->updateDialogOpen) return;
+  g->updateDialogOpen = false;
+  g->updateDialogHot = kUpdHitNone;
+  g->updateDialogDown = kUpdHitNone;
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void openReleaseNotesPage() {
+  if (g_config.githubOwner.empty() || g_config.githubRepo.empty()) return;
+  std::wstring ver =
+      !g->stagedUpdateVersion.empty() ? g->stagedUpdateVersion
+                                      : utf8ToWide(g->availableUpdate.version);
+  std::wstring url = L"https://github.com/" + utf8ToWide(g_config.githubOwner) + L"/" +
+                     utf8ToWide(g_config.githubRepo) + L"/releases";
+  if (!ver.empty()) {
+    if (ver[0] == L'v' || ver[0] == L'V') ver.erase(ver.begin());
+    url += L"/tag/v" + ver;
+  } else {
+    url += L"/latest";
+  }
+  ShellExecuteW(g->hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void triggerRestartToUpdate() {
+  if (g->stagedUpdateVersion.empty()) return;
+  g->relaunchAfterUpdate = true;
+  g->updateDialogOpen = false;
+  requestExit();
+}
+
 void startUpdateCheck(bool manual) {
-  if (g->updateChecking) return;
+  if (g->updateChecking || g->updateDownloading) {
+    if (manual) openUpdateDialog();
+    return;
+  }
   if (g_config.githubOwner.empty() || g_config.githubRepo.empty()) {
-    if (manual) setInfoBar(InfoSeverity::Warning, L"未配置 GitHub 更新源。");
+    if (manual) {
+      g->updatePhase = UpdateDialogPhase::Error;
+      g->updateErrorMessage = L"未配置 GitHub 更新源，请检查程序目录下的 config.json。";
+      openUpdateDialog();
+    }
     return;
   }
   if (g->updater.joinable()) g->updater.join();
@@ -6311,11 +6823,13 @@ void startUpdateCheck(bool manual) {
   g->updateCancel = false;
   g->updateChecking = true;
   g->updateManualCheck = manual;
+  g->updateErrorMessage.clear();
+  if (manual) {
+    g->updatePhase = UpdateDialogPhase::Checking;
+    openUpdateDialog();
+  }
   syncControlStates();
   ensureAnimTimer();
-  if (manual) {
-    setInfoBar(InfoSeverity::Info, L"正在检查 GitHub 更新…");
-  }
 
   const std::string owner = g_config.githubOwner;
   const std::string repo = g_config.githubRepo;
@@ -6338,22 +6852,74 @@ void startUpdateCheck(bool manual) {
       outcome->configUpdated = true;
     }
 
-    std::wstring stageError;
+    std::wstring checkError;
     if (!g->updateCancel.load() && !tr::hasStagedSoftwareUpdate(appDir)) {
-      std::wstring staged;
-      if (tr::stageSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
-                                  &g->updateCancel, staged, stageError)) {
-        outcome->stagedVersion = std::move(staged);
+      tr::SoftwareUpdateInfo info;
+      if (tr::checkSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
+                                  &g->updateCancel, info, checkError)) {
+        outcome->hasSoftwareUpdate = true;
+        outcome->softwareInfo = std::move(info);
       }
     }
-    // Only surface a failure when nothing was actually updated; a config download that
-    // failed while the software check succeeded is not worth a dialog.
-    if (outcome->stagedVersion.empty() && !outcome->configUpdated)
-      outcome->error = stageError.empty() ? configError : stageError;
+    if (!outcome->hasSoftwareUpdate && !outcome->configUpdated)
+      outcome->error = checkError.empty() ? configError : checkError;
     if (!g->hwnd || !PostMessageW(g->hwnd, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)outcome)) {
       delete outcome;
     }
   });
+}
+
+void startUpdateDownload() {
+  if (g->updateChecking || g->updateDownloading) return;
+  if (g->availableUpdate.version.empty()) {
+    startUpdateCheck(true);
+    return;
+  }
+  if (g->updater.joinable()) g->updater.join();
+
+  g->updateCancel = false;
+  g->updateDownloading = true;
+  g->updatePhase = UpdateDialogPhase::Downloading;
+  g->updateProgressPct = -1;
+  g->animUpdateProgressPct = 0.0f;
+  g->updateProgressStage = L"正在连接加速节点…";
+  g->updateErrorMessage.clear();
+  syncControlStates();
+  openUpdateDialog();
+
+  const std::string owner = g_config.githubOwner;
+  const std::string repo = g_config.githubRepo;
+  const tr::SoftwareUpdateInfo info = g->availableUpdate;
+  const std::wstring appDir = tr::exeDir();
+
+  g->updater = std::thread([owner, repo, info, appDir]() {
+    auto* outcome = new UpdateStageOutcome();
+    auto progressCb = [](int pct, const std::wstring& stage) {
+      if (!g || !g->hwnd) return;
+      auto* msg = new UpdateProgressMsg{pct, stage};
+      if (!PostMessageW(g->hwnd, WM_APP_UPDATE_PROGRESS, 0, (LPARAM)msg)) delete msg;
+    };
+    std::wstring staged;
+    std::wstring stageError;
+    if (tr::downloadAndStageSoftwareUpdate(owner, repo, info, appDir, progressCb, &g->updateCancel,
+                                           staged, stageError)) {
+      outcome->stagedVersion = std::move(staged);
+    } else if (g->updateCancel.load()) {
+      outcome->cancelled = true;
+    } else {
+      outcome->error = stageError.empty() ? L"更新包下载或校验失败。" : stageError;
+    }
+    if (!g->hwnd || !PostMessageW(g->hwnd, WM_APP_UPDATE_STAGE_DONE, 0, (LPARAM)outcome)) {
+      delete outcome;
+    }
+  });
+}
+
+void cancelUpdateDownload() {
+  if (!g->updateDownloading) return;
+  g->updateCancel = true;
+  g->updateProgressStage = L"正在取消下载…";
+  InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 void removeTrayIcon() {
@@ -6386,13 +6952,16 @@ void showTrayMenu() {
   AppendMenuW(menu, MF_STRING | (g->autoCopyTsvBackground ? MF_CHECKED : MF_UNCHECKED),
               kTrayMenuAutoCopyTsv, L"后台识别后自动复制表格 (TSV)");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  // Update entry doubles as the reminder: once a version is staged the label says so.
-  const std::wstring updateLabel =
-      g->stagedUpdateVersion.empty()
-          ? L"检查更新…"
-          : (L"新版本 " + g->stagedUpdateVersion + L" 已就绪（退出后更新）");
-  AppendMenuW(menu, MF_STRING | (g->updateChecking ? MF_GRAYED : 0), kTrayMenuUpdate,
-              updateLabel.c_str());
+  // Update entry reflects current update state and opens the interactive update dialog.
+  std::wstring updateLabel = L"检查更新…";
+  if (!g->stagedUpdateVersion.empty()) {
+    updateLabel = L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) + L" 已就绪（点击更新）…";
+  } else if (g->updateDownloading) {
+    updateLabel = L"正在下载更新 " + formatVersionLabel(utf8ToWide(g->availableUpdate.version)) + L"…";
+  } else if (!g->availableUpdate.version.empty()) {
+    updateLabel = L"发现新版本 " + formatVersionLabel(utf8ToWide(g->availableUpdate.version)) + L"…";
+  }
+  AppendMenuW(menu, MF_STRING, kTrayMenuUpdate, updateLabel.c_str());
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kTrayMenuExit, L"完全退出");
   POINT pt{};
@@ -6406,11 +6975,13 @@ void showTrayMenu() {
 
 void requestExit() {
   g->closeDialogOpen = false;
+  g->updateDialogOpen = false;
   DestroyWindow(g->hwnd);
 }
 
 void minimizeToTray() {
   g->closeDialogOpen = false;
+  g->updateDialogOpen = false;
   ShowWindow(g->hwnd, SW_HIDE);
   // Remind once per session that a staged update waits for exit (the tray menu keeps
   // showing it on every open, so repeating the balloon on each minimize would nag).
@@ -6827,6 +7398,7 @@ void createResultPopupWindow() {
 void openCloseDialog() {
   if (g->closeDialogOpen) return;
   closeResultPopup();
+  g->updateDialogOpen = false;
   g->closeDialogOpen = true;
   g->closeDialogHot = 0;
   g->closeDialogDown = 0;
@@ -6851,6 +7423,7 @@ void closeResultPopup() {
 void openResultPopup(bool returnToTray) {
   if (g->grid.empty()) return;
   g->closeDialogOpen = false;
+  g->updateDialogOpen = false;
   if (g->settingsOpen) closeSettings();
   g->popupReturnToTray = returnToTray;
   g->popupHot = kExpHitNone;
@@ -7103,9 +7676,13 @@ void onCommand(int id) {
       break;
     case kCtrlCheckUpdate:
       if (!g->stagedUpdateVersion.empty()) {
-        setInfoBar(InfoSeverity::Success,
-                   L"新版本 " + g->stagedUpdateVersion +
-                       L" 已下载并校验，完全退出程序后将自动完成更新。");
+        g->updatePhase = UpdateDialogPhase::Ready;
+        openUpdateDialog();
+      } else if (g->updateDownloading || g->updateChecking) {
+        openUpdateDialog();
+      } else if (!g->availableUpdate.version.empty()) {
+        g->updatePhase = UpdateDialogPhase::Available;
+        openUpdateDialog();
       } else {
         startUpdateCheck(true);
       }
@@ -7293,7 +7870,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           toggleAutoCopyTsvBackground();
           return 0;
         case kTrayMenuUpdate:
-          startUpdateCheck(true);
+          showMainWindow();
+          if (!g->stagedUpdateVersion.empty()) {
+            g->updatePhase = UpdateDialogPhase::Ready;
+            openUpdateDialog();
+          } else if (g->updateDownloading || g->updateChecking) {
+            openUpdateDialog();
+          } else if (!g->availableUpdate.version.empty()) {
+            g->updatePhase = UpdateDialogPhase::Available;
+            openUpdateDialog();
+          } else {
+            startUpdateCheck(true);
+          }
           return 0;
         case kTrayMenuExit:
           requestExit();
@@ -7365,7 +7953,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      if (g->closeDialogOpen || g->settingsOpen) return HTCLIENT;  // modal: no drag / resize
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen)
+        return HTCLIENT;  // modal: no drag / resize
 
       if (!IsZoomed(hwnd)) {
         const float border = 6.0f;
@@ -7472,6 +8061,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int h = hitCloseDialogButton(dp.x, dp.y);
         if (h != g->closeDialogHot) {
           g->closeDialogHot = h;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      if (g->updateDialogOpen) {
+        int h = hitUpdateDialogElement(dp.x, dp.y);
+        if (h != g->updateDialogHot) {
+          g->updateDialogHot = h;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -7654,6 +8251,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (g->updateDialogOpen) {
+        int b = hitUpdateDialogElement(dp.x, dp.y);
+        if (b != kUpdHitNone) {
+          g->updateDialogDown = b;
+          g->updateDialogHot = b;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (!ptInRect(g->updateDialogRect, dp.x, dp.y)) {
+          closeUpdateDialog();
+        }
+        return 0;
+      }
       if (g->settingsOpen) {
         if (!ptInRect(g->settingsRect, dp.x, dp.y)) {
           closeSettings();
@@ -7797,7 +8405,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONDBLCLK: {
-      if (g->closeDialogOpen || g->settingsOpen) return 0;
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
@@ -7842,6 +8450,47 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
           } else if (b == 3) {
             g->closeDialogOpen = false;
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (g->updateDialogOpen) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        int b = hitUpdateDialogElement(dp.x, dp.y);
+        int down = g->updateDialogDown;
+        g->updateDialogDown = kUpdHitNone;
+        ReleaseCapture();
+        if (b != kUpdHitNone && b == down) {
+          if (b == kUpdHitClose) {
+            closeUpdateDialog();
+          } else if (b == kUpdHitLink) {
+            openReleaseNotesPage();
+          } else if (b == kUpdHitPrimary) {
+            switch (g->updatePhase) {
+              case UpdateDialogPhase::Available:
+                startUpdateDownload();
+                break;
+              case UpdateDialogPhase::Ready:
+                triggerRestartToUpdate();
+                return 0;
+              case UpdateDialogPhase::Error:
+                if (!g->availableUpdate.version.empty())
+                  startUpdateDownload();
+                else
+                  startUpdateCheck(true);
+                break;
+              default:
+                closeUpdateDialog();
+                break;
+            }
+          } else if (b == kUpdHitSecondary) {
+            if (g->updatePhase == UpdateDialogPhase::Downloading) {
+              cancelUpdateDownload();
+            } else {
+              closeUpdateDialog();
+            }
           }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -7952,7 +8601,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_MOUSEWHEEL: {
-      if (g->closeDialogOpen || g->settingsOpen) return 0;
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -8033,6 +8682,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == VK_RETURN) {
           minimizeToTray();
+        }
+        return 0;
+      }
+      if (g->updateDialogOpen) {
+        if (wParam == VK_ESCAPE) {
+          closeUpdateDialog();
+        } else if (wParam == VK_RETURN) {
+          if (g->updatePhase == UpdateDialogPhase::Available) {
+            startUpdateDownload();
+          } else if (g->updatePhase == UpdateDialogPhase::Ready) {
+            triggerRestartToUpdate();
+            return 0;
+          } else if (g->updatePhase == UpdateDialogPhase::Error) {
+            if (!g->availableUpdate.version.empty())
+              startUpdateDownload();
+            else
+              startUpdateCheck(true);
+          } else {
+            closeUpdateDialog();
+          }
         }
         return 0;
       }
@@ -8279,6 +8948,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                                    : LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
       }
+      if (g->updateDialogOpen) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        SetCursor(hitUpdateDialogElement(dp.x, dp.y) != kUpdHitNone
+                      ? LoadCursorW(nullptr, IDC_HAND)
+                      : LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+      }
       if (g->settingsOpen) {
         POINT pt{};
         GetCursorPos(&pt);
@@ -8435,44 +9114,115 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_APP_UPDATE_CHECK_DONE: {
-      auto* outcome = reinterpret_cast<UpdateCheckOutcome*>(lParam);
+      std::unique_ptr<UpdateCheckOutcome> outcome(reinterpret_cast<UpdateCheckOutcome*>(lParam));
       g->updateChecking = false;
-      bool manual = outcome ? outcome->manual : false;
-      bool cfgUpdated = outcome ? outcome->configUpdated : false;
-      std::wstring staged = outcome ? outcome->stagedVersion : L"";
-      std::wstring checkError = outcome ? outcome->error : L"";
-      delete outcome;
-      if (!staged.empty()) {
-        g->stagedUpdateVersion = staged;
+      const bool manual = outcome ? outcome->manual : false;
+      const bool cfgUpdated = outcome ? outcome->configUpdated : false;
+      const bool hasSoftwareUpdate = outcome ? outcome->hasSoftwareUpdate : false;
+      tr::SoftwareUpdateInfo info = outcome ? outcome->softwareInfo : tr::SoftwareUpdateInfo{};
+      const std::wstring checkError = outcome ? outcome->error : L"";
+      if (cfgUpdated) g->updateConfigUpdated = true;
+
+      if (hasSoftwareUpdate) {
+        g->availableUpdate = std::move(info);
+        g->updatePhase = UpdateDialogPhase::Available;
+        g->updateErrorMessage.clear();
         syncControlStates();
-        setInfoBar(InfoSeverity::Success,
-                   L"发现新版本 " + staged + L"，已下载并校验，退出后将自动更新。");
-        // Reminder for the tray case (the info bar is invisible while hidden): only shows
-        // when the window is out of sight.
-        showTrayBalloon(L"发现新版本 " + staged,
-                        L"已下载并校验，退出后自动更新；也可从托盘菜单查看。");
-      } else if (cfgUpdated) {
+        const std::wstring verLabel = formatVersionLabel(utf8ToWide(g->availableUpdate.version));
+        setInfoBar(InfoSeverity::Info,
+                   L"发现新版本 " + verLabel + L"，点击标题栏更新图标可查看并下载。");
+        showTrayBalloon(L"发现新版本 " + verLabel,
+                        L"点击程序标题栏更新按钮或托盘菜单可下载并更新。");
+        // Show the update dialog immediately on manual check, or on startup check when the
+        // main window is visible and the user is not in another modal or active recognition.
+        const bool canAutoPrompt = IsWindowVisible(hwnd) && !IsIconic(hwnd) && !g->settingsOpen &&
+                                   !g->closeDialogOpen && !g->resultPopupOpen && !g->busy;
+        if (manual || g->updateDialogOpen || canAutoPrompt) {
+          openUpdateDialog();
+        }
+      } else if (!g->stagedUpdateVersion.empty()) {
+        g->updatePhase = UpdateDialogPhase::Ready;
         syncControlStates();
-        setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
-        showTrayBalloon(L"模型配置已更新", L"新的模型清单已就绪，重启后生效。");
-      } else if (manual) {
+        if (manual || g->updateDialogOpen) openUpdateDialog();
+      } else if (!checkError.empty()) {
         syncControlStates();
-        if (!g->stagedUpdateVersion.empty()) {
-          setInfoBar(InfoSeverity::Success,
-                     L"新版本 " + g->stagedUpdateVersion + L" 已准备就绪，退出后将自动更新。");
-          showTrayBalloon(L"新版本 " + g->stagedUpdateVersion + L" 已就绪",
-                          L"退出程序后会自动更新。");
-        } else if (!checkError.empty()) {
-          setInfoBar(InfoSeverity::Error, L"检查更新失败：" + checkError);
-          showTrayBalloon(L"检查更新失败", checkError);
-        } else {
-          setInfoBar(InfoSeverity::Success, L"当前已是最新版本（v" APP_VERSION_W L"）。");
-          showTrayBalloon(L"检查更新", L"当前已是最新版本（v" APP_VERSION_W L"）。");
+        if (manual || g->updateDialogOpen) {
+          g->updatePhase = UpdateDialogPhase::Error;
+          g->updateErrorMessage = checkError;
+          openUpdateDialog();
         }
       } else {
         syncControlStates();
+        if (cfgUpdated) {
+          setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
+          showTrayBalloon(L"模型配置已更新", L"新的模型清单已就绪，重启后生效。");
+        }
+        if (manual || g->updateDialogOpen) {
+          g->updatePhase = UpdateDialogPhase::UpToDate;
+          openUpdateDialog();
+        }
       }
       InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+
+    case WM_APP_UPDATE_PROGRESS: {
+      std::unique_ptr<UpdateProgressMsg> progress(reinterpret_cast<UpdateProgressMsg*>(lParam));
+      if (progress && g->updateDownloading) {
+        g->updateProgressPct = progress->pct;
+        if (!progress->stage.empty()) g->updateProgressStage = progress->stage;
+        syncControlStates();
+        ensureAnimTimer();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+
+    case WM_APP_UPDATE_STAGE_DONE: {
+      std::unique_ptr<UpdateStageOutcome> outcome(reinterpret_cast<UpdateStageOutcome*>(lParam));
+      g->updateDownloading = false;
+      const bool cancelled = outcome ? outcome->cancelled : false;
+      const std::wstring staged = outcome ? outcome->stagedVersion : L"";
+      const std::wstring stageError = outcome ? outcome->error : L"";
+
+      if (!staged.empty()) {
+        g->stagedUpdateVersion = staged;
+        g->updatePhase = UpdateDialogPhase::Ready;
+        g->updateProgressPct = 100;
+        g->animUpdateProgressPct = 100.0f;
+        g->updateErrorMessage.clear();
+        syncControlStates();
+        const std::wstring stagedLabel = formatVersionLabel(staged);
+        setInfoBar(InfoSeverity::Success,
+                   L"新版本 " + stagedLabel + L" 已下载并校验，可立即重启更新或退出时自动更新。");
+        showTrayBalloon(L"新版本 " + stagedLabel + L" 已准备就绪",
+                        L"点击标题栏更新按钮或托盘菜单可立即重启并更新。");
+        if (g->updateDialogOpen) {
+          layoutModals();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      } else if (cancelled) {
+        g->updatePhase = !g->availableUpdate.version.empty() ? UpdateDialogPhase::Available
+                                                             : UpdateDialogPhase::Idle;
+        g->updateProgressPct = -1;
+        g->animUpdateProgressPct = 0.0f;
+        g->updateProgressStage.clear();
+        syncControlStates();
+        setInfoBar(InfoSeverity::Info, L"已取消更新下载（已下载分片已保留，下次可断点续传）。");
+        if (g->updateDialogOpen) {
+          layoutModals();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      } else {
+        g->updatePhase = UpdateDialogPhase::Error;
+        g->updateErrorMessage = stageError.empty() ? L"更新包下载失败，请稍后重试。" : stageError;
+        syncControlStates();
+        setInfoBar(InfoSeverity::Error, L"更新下载失败：" + g->updateErrorMessage);
+        if (g->updateDialogOpen) {
+          layoutModals();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
       return 0;
     }
 
@@ -8662,10 +9412,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     if (tr::hasStagedSoftwareUpdate(tr::exeDir())) {
       g->stagedUpdateVersion = tr::stagedSoftwareVersion(tr::exeDir());
       if (g->stagedUpdateVersion.empty()) g->stagedUpdateVersion = L"新版本";
+      g->updatePhase = UpdateDialogPhase::Ready;
       syncControlStates();
-      setInfoBar(InfoSeverity::Info,
-                 L"新版本 " + g->stagedUpdateVersion +
-                     L" 已下载并校验，退出程序后会自动更新。");
+      setInfoBar(InfoSeverity::Success,
+                 L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) +
+                     L" 已准备就绪，点击标题栏更新图标可立即重启更新。");
     }
     if (g->autoCheckUpdate) startUpdateCheck(false);
   }
@@ -8684,7 +9435,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   g->updateCancel = true;
   if (g->updater.joinable()) g->updater.join();
   if (imageArg.empty() && tr::hasStagedSoftwareUpdate(tr::exeDir()) &&
-      !tr::applyStagedUpdateOnExit(tr::exeDir(), GetCurrentProcessId())) {
+      !tr::applyStagedUpdateOnExit(tr::exeDir(), GetCurrentProcessId(), g->relaunchAfterUpdate)) {
     MessageBoxW(nullptr,
                 L"已下载的更新无法自动安装（无法启动更新程序）。\n"
                 L"请重新启动本程序，更新会在下次退出时再次尝试。",
