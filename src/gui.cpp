@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -84,6 +85,7 @@ constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 6;
 constexpr UINT WM_APP_ACTIVATE = WM_APP + 7;  // another launch asks this instance to show itself
 constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 8;
 constexpr UINT WM_APP_UPDATE_STAGE_DONE = WM_APP + 9;
+constexpr UINT WM_APP_PDF_PAGE_READY = WM_APP + 10;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -320,6 +322,9 @@ constexpr int kCtrlEnhanceClear = 143;     // reset all enhance chips to off
 constexpr int kCtrlClearImage = 144;       // clear current image and recognition result
 constexpr int kCtrlComboAlgorithm = 145;   // table algorithm selector (Self / MinerU Basic / Standard / Advanced)
 constexpr int kCtrlComboVlmDevice = 146;   // VLM execution device selector (Auto / GPU / CPU)
+constexpr int kCtrlPdfPrev = 147;          // previous PDF preview page
+constexpr int kCtrlPdfNext = 148;          // next PDF preview page
+constexpr int kCtrlPdfPageJump = 149;      // current/total PDF page button -> jump dialog
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -679,6 +684,8 @@ enum class IconKind {
   ZoomIn,
   ZoomOut,
   ZoomFit,
+  ChevronLeft,
+  ChevronRight,
   Sun,
   Moon,
   Close,
@@ -765,6 +772,7 @@ struct Layout {
   D2D1_RECT_F previewCanvas{};
   D2D1_RECT_F previewClickZone{};
   D2D1_RECT_F previewZoomDock{};
+  D2D1_RECT_F previewPageDock{};
   float previewActionDividerX = 0.0f;
   D2D1_RECT_F splitter{};
   D2D1_RECT_F tableCard{};
@@ -856,7 +864,21 @@ struct AppState {
   ID2D1Bitmap* previewBmp = nullptr;
   std::wstring imagePath;
   std::wstring tempClipboardFile;
+  struct PdfCachedPage {
+    int pageIndex = 0;
+    ID2D1Bitmap* bmp = nullptr;
+    UINT pixelW = 0;
+    UINT pixelH = 0;
+  };
+  static constexpr size_t kMaxPdfPreviewCache = 8;
+  std::shared_ptr<tr::PdfDoc> pdfDoc;     // open PDF handle kept for multi-page preview
   int pdfPageCount = 0;                   // >0 when current file is a PDF
+  int pdfCurrentPage = 0;                 // 0-based page index currently shown in preview
+  int pdfLoadingPage = -1;                // 0-based page index rendering async (-1 = idle)
+  uint64_t pdfRenderGen = 0;              // invalidates stale async page-render completions
+  std::shared_ptr<std::atomic<bool>> pdfRenderCancel;
+  std::thread pdfRenderWorker;
+  std::vector<PdfCachedPage> pdfPageCache;  // bounded LRU cache of rendered PDF preview pages
   std::wstring pdfPassword;               // cached password for current encrypted PDF
   tr::PdfOptions pdfOpts;                 // PDF rasterization / page-range / merge options
   UINT imgPixelW = 0, imgPixelH = 0;
@@ -1061,6 +1083,11 @@ struct AppState {
     }
     updateCancel = true;
     if (updater.joinable()) updater.join();
+    if (pdfRenderCancel) pdfRenderCancel->store(true);
+    if (pdfRenderWorker.joinable()) pdfRenderWorker.join();
+    for (auto& cp : pdfPageCache) release(cp.bmp);
+    pdfPageCache.clear();
+    pdfDoc.reset();
     if (!tempClipboardFile.empty()) {
       DeleteFileW(tempClipboardFile.c_str());
     }
@@ -1575,6 +1602,20 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       g->dc->DrawLine(D2D1::Point2F(cx - d, cy + d), D2D1::Point2F(cx - d + leg, cy + d), g->brush, sw, st);
       g->dc->DrawLine(D2D1::Point2F(cx + d - leg, cy + d), D2D1::Point2F(cx + d, cy + d), g->brush, sw, st);
       g->dc->DrawLine(D2D1::Point2F(cx + d, cy + d), D2D1::Point2F(cx + d, cy + d - leg), g->brush, sw, st);
+      break;
+    }
+    case IconKind::ChevronLeft: {
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.25f, cy - h * 0.58f),
+                      D2D1::Point2F(cx - h * 0.30f, cy), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.30f, cy),
+                      D2D1::Point2F(cx + h * 0.25f, cy + h * 0.58f), g->brush, sw, st);
+      break;
+    }
+    case IconKind::ChevronRight: {
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.25f, cy - h * 0.58f),
+                      D2D1::Point2F(cx + h * 0.30f, cy), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.30f, cy),
+                      D2D1::Point2F(cx - h * 0.25f, cy + h * 0.58f), g->brush, sw, st);
       break;
     }
     case IconKind::Sun: {
@@ -2110,6 +2151,12 @@ void initControls() {
   setTip(kCtrlZoomFit, L"适应窗口大小");
   setTip(kCtrlZoom100, L"原始尺寸 (100%)");
   setTip(kCtrlZoomIn, L"放大预览");
+  addBtn(kCtrlPdfPrev, L"", BtnVariant::Subtle, IconKind::ChevronLeft);
+  addBtn(kCtrlPdfPageJump, L"1 / 1", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlPdfNext, L"", BtnVariant::Subtle, IconKind::ChevronRight);
+  setTip(kCtrlPdfPrev, L"上一页 (PageUp / Shift+滚轮)");
+  setTip(kCtrlPdfPageJump, L"点击跳转到指定页码");
+  setTip(kCtrlPdfNext, L"下一页 (PageDown / Shift+滚轮)");
   addBtn(kCtrlTableZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlTableZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlTableZoom100, L"100%", BtnVariant::Subtle, IconKind::None);
@@ -2188,6 +2235,14 @@ void syncControlStates() {
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoom100, hasImg, hasImg);
   setState(kCtrlZoomIn, hasImg, hasImg);
+  const bool multiPdf = hasImg && g->pdfPageCount > 1;
+  setState(kCtrlPdfPrev, multiPdf && g->pdfCurrentPage > 0, multiPdf);
+  setState(kCtrlPdfPageJump, multiPdf, multiPdf);
+  setState(kCtrlPdfNext, multiPdf && g->pdfCurrentPage + 1 < g->pdfPageCount, multiPdf);
+  if (Ctrl* pageBtn = findCtrl(kCtrlPdfPageJump); pageBtn && multiPdf) {
+    pageBtn->label =
+        std::to_wstring(g->pdfCurrentPage + 1) + L" / " + std::to_wstring(g->pdfPageCount);
+  }
   setState(kCtrlTableZoomOut, !g->busy && hasGrid, hasGrid);
   setState(kCtrlTableZoomFit, !g->busy && hasGrid, hasGrid);
   setState(kCtrlTableZoom100, !g->busy && hasGrid, hasGrid);
@@ -2418,6 +2473,7 @@ void layoutUI() {
   if (!hasImg) {
     // Empty state: integrate Open & Paste directly inside the centered drop card.
     g->layout.previewZoomDock = D2D1::RectF(0, 0, 0, 0);
+    g->layout.previewPageDock = D2D1::RectF(0, 0, 0, 0);
     const D2D1_RECT_F& dz = g->layout.previewClickZone;
     const float dcx = (dz.left + dz.right) * 0.5f;
     const float dcy = (dz.top + dz.bottom) * 0.5f;
@@ -2463,15 +2519,52 @@ void layoutUI() {
       c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
     }
 
-    // Floating bottom-center zoom capsule inside previewCanvas.
+    // Floating bottom-center zoom capsule (+ PDF page capsule when multi-page) inside previewCanvas.
     const D2D1_RECT_F& cv = g->layout.previewCanvas;
     const float dockW = 164.0f;
     const float dockH = 34.0f;
     const float dockCx = (cv.left + cv.right) * 0.5f;
     const float dockB = cv.bottom - 12.0f;
     const float dockT = dockB - dockH;
-    const float dockL = dockCx - dockW * 0.5f;
-    const float dockR = dockCx + dockW * 0.5f;
+    float dockL = dockCx - dockW * 0.5f;
+    if (g->pdfPageCount > 1) {
+      const std::wstring pageLbl =
+          std::to_wstring(g->pdfCurrentPage + 1) + L" / " + std::to_wstring(g->pdfPageCount);
+      const float lblW = std::max(44.0f, textWidth(pageLbl, g->fmtBodyCenter) + 16.0f);
+      const float pageDockW = 8.0f + 26.0f + 2.0f + lblW + 2.0f + 26.0f + 8.0f;
+      const float dockGap = 8.0f;
+      const float canvasW = std::max(0.0f, cv.right - cv.left);
+      float pageDockL = 0.0f;
+      float pageDockT = 0.0f;
+      if (canvasW >= pageDockW + dockGap + dockW + 16.0f) {
+        const float totalW = pageDockW + dockGap + dockW;
+        pageDockL = dockCx - totalW * 0.5f;
+        pageDockT = dockT;
+        dockL = pageDockL + pageDockW + dockGap;
+      } else {
+        pageDockL = dockCx - pageDockW * 0.5f;
+        pageDockT = dockT - dockH - 6.0f;
+        dockL = dockCx - dockW * 0.5f;
+      }
+      g->layout.previewPageDock =
+          D2D1::RectF(pageDockL, pageDockT, pageDockL + pageDockW, pageDockT + dockH);
+      float px = pageDockL + 8.0f;
+      const float py1 = pageDockT + 4.0f, py2 = pageDockT + dockH - 4.0f;
+      if (Ctrl* c = findCtrl(kCtrlPdfPrev)) {
+        c->rect = D2D1::RectF(px, py1, px + 26.0f, py2);
+        px += 28.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlPdfPageJump)) {
+        c->rect = D2D1::RectF(px, py1, px + lblW, py2);
+        px += lblW + 2.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlPdfNext)) {
+        c->rect = D2D1::RectF(px, py1, px + 26.0f, py2);
+      }
+    } else {
+      g->layout.previewPageDock = D2D1::RectF(0, 0, 0, 0);
+    }
+    const float dockR = dockL + dockW;
     g->layout.previewZoomDock = D2D1::RectF(dockL, dockT, dockR, dockB);
     float zx = dockL + 8.0f;
     const float zy1 = dockT + 4.0f, zy2 = dockB - 4.0f;
@@ -3370,7 +3463,252 @@ bool promptPdfPasswordDialog(HWND owner, const std::wstring& fileName, bool wron
   return true;
 }
 
-bool loadPreviewBitmapFromMemory(const std::string& bytes, std::wstring* err) {
+// Lightweight Win32 modal dialog to jump directly to a 1-based PDF preview page.
+bool promptPdfPageJumpDialog(HWND owner, int currentPage1Based, int pageCount,
+                             int* outPage1Based) {
+  if (!outPage1Based || pageCount <= 1) return false;
+  struct DlgState {
+    HWND edit = nullptr;
+    int pageCount = 1;
+    int result = 1;
+    bool accepted = false;
+    bool done = false;
+  } st;
+  st.pageCount = pageCount;
+  st.result = std::clamp(currentPage1Based, 1, pageCount);
+
+  static const wchar_t* kJumpClass = L"Snap2ExcelPdfPageJumpDlg";
+  static bool registered = false;
+  auto dlgProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+    DlgState* s = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+      case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return 0;
+      }
+      case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        if (s && (id == IDOK || id == IDCANCEL)) {
+          if (id == IDOK && s->edit) {
+            wchar_t buf[32] = L"";
+            GetWindowTextW(s->edit, buf, 32);
+            const int val = _wtoi(buf);
+            if (val >= 1 && val <= s->pageCount) {
+              s->result = val;
+              s->accepted = true;
+            }
+          }
+          s->done = true;
+          DestroyWindow(hwnd);
+          return 0;
+        }
+        break;
+      }
+      case WM_CLOSE:
+        if (s) s->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+  };
+
+  HINSTANCE hInst = GetModuleHandleW(nullptr);
+  if (!registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = dlgProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kJumpClass;
+    RegisterClassExW(&wc);
+    registered = true;
+  }
+
+  const UINT dpi = owner ? GetDpiForWindow(owner) : 96u;
+  auto sc = [dpi](int px) { return MulDiv(px, (int)dpi, 96); };
+  const int w = sc(300), h = sc(155);
+  RECT rcOwner{};
+  if (owner) GetWindowRect(owner, &rcOwner);
+  const int x = owner ? (rcOwner.left + ((rcOwner.right - rcOwner.left) - w) / 2) : CW_USEDEFAULT;
+  const int y = owner ? (rcOwner.top + ((rcOwner.bottom - rcOwner.top) - h) / 2) : CW_USEDEFAULT;
+
+  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, kJumpClass,
+                             L"跳转到指定页码",
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, owner,
+                             nullptr, hInst, &st);
+  if (!dlg) return false;
+
+  HFONT font = CreateFontW(-sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+  const std::wstring prompt = L"请输入页码（1 - " + std::to_wstring(pageCount) + L"）：";
+  const std::wstring initVal = std::to_wstring(st.result);
+  HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(), WS_CHILD | WS_VISIBLE, sc(18), sc(16),
+                             sc(252), sc(22), dlg, nullptr, hInst, nullptr);
+  st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initVal.c_str(),
+                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                            sc(18), sc(44), sc(252), sc(28), dlg, nullptr, hInst, nullptr);
+  HWND btnOk = CreateWindowExW(0, L"BUTTON", L"跳转",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, sc(110),
+                               sc(84), sc(76), sc(28), dlg, reinterpret_cast<HMENU>(IDOK), hInst,
+                               nullptr);
+  HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, sc(194),
+                                   sc(84), sc(76), sc(28), dlg, reinterpret_cast<HMENU>(IDCANCEL),
+                                   hInst, nullptr);
+  if (font) {
+    SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+  }
+
+  if (owner) EnableWindow(owner, FALSE);
+  SetFocus(st.edit);
+  SendMessageW(st.edit, EM_SETSEL, 0, -1);
+
+  MSG msg{};
+  while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+      SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+      continue;
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+      SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+      continue;
+    }
+    if (!IsDialogMessageW(dlg, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+
+  if (owner) {
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+  }
+  if (font) DeleteObject(font);
+  if (!st.accepted) return false;
+  *outPage1Based = st.result;
+  return true;
+}
+
+struct PdfPageRenderResult {
+  uint64_t gen = 0;
+  int pageIndex = 0;
+  bool ok = false;
+  bool cancelled = false;
+  std::string pngBytes;
+  std::wstring err;
+};
+
+void clampPreviewPan();
+
+void clearPdfPreviewCache() {
+  for (auto& cp : g->pdfPageCache) release(cp.bmp);
+  g->pdfPageCache.clear();
+}
+
+void stopPdfPreviewRender() {
+  ++g->pdfRenderGen;
+  g->pdfLoadingPage = -1;
+  if (g->pdfRenderCancel) g->pdfRenderCancel->store(true);
+  if (g->pdfRenderWorker.joinable()) g->pdfRenderWorker.join();
+  g->pdfRenderCancel.reset();
+}
+
+void storePdfPageInCache(int pageIndex, ID2D1Bitmap* bmp, UINT w, UINT h) {
+  if (!bmp) return;
+  for (auto it = g->pdfPageCache.begin(); it != g->pdfPageCache.end(); ++it) {
+    if (it->pageIndex == pageIndex) {
+      release(it->bmp);
+      g->pdfPageCache.erase(it);
+      break;
+    }
+  }
+  while (g->pdfPageCache.size() >= AppState::kMaxPdfPreviewCache) {
+    release(g->pdfPageCache.front().bmp);
+    g->pdfPageCache.erase(g->pdfPageCache.begin());
+  }
+  bmp->AddRef();
+  g->pdfPageCache.push_back({pageIndex, bmp, w, h});
+}
+
+bool applyCachedPdfPage(int pageIndex) {
+  for (size_t i = 0; i < g->pdfPageCache.size(); ++i) {
+    if (g->pdfPageCache[i].pageIndex == pageIndex) {
+      AppState::PdfCachedPage entry = g->pdfPageCache[i];
+      g->pdfPageCache.erase(g->pdfPageCache.begin() + (ptrdiff_t)i);
+      g->pdfPageCache.push_back(entry);
+      release(g->previewBmp);
+      g->previewBmp = entry.bmp;
+      if (g->previewBmp) g->previewBmp->AddRef();
+      g->imgPixelW = entry.pixelW;
+      g->imgPixelH = entry.pixelH;
+      g->previewPanX = g->previewPanY = 0.0f;
+      clampPreviewPan();
+      return true;
+    }
+  }
+  return false;
+}
+
+void startPdfPageRender(int pageIndex) {
+  if (g->pdfRenderWorker.joinable() || !g->pdfDoc || !g->pdfDoc->isOpen()) return;
+  auto doc = g->pdfDoc;
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  g->pdfRenderCancel = cancel;
+  g->pdfLoadingPage = pageIndex;
+  const uint64_t gen = g->pdfRenderGen;
+  HWND hwnd = g->hwnd;
+  g->pdfRenderWorker = std::thread([hwnd, doc, pageIndex, gen, cancel]() {
+    auto* res = new PdfPageRenderResult();
+    res->gen = gen;
+    res->pageIndex = pageIndex;
+    res->ok = doc->renderPageToPngBytes(pageIndex, 150, 2400, &res->pngBytes, &res->err,
+                                        cancel.get());
+    res->cancelled = cancel->load();
+    if (!hwnd || !PostMessageW(hwnd, WM_APP_PDF_PAGE_READY, 0,
+                               reinterpret_cast<LPARAM>(res))) {
+      delete res;
+    }
+  });
+}
+
+void navigatePdfPage(int targetPage) {
+  if (g->pdfPageCount <= 1 || !g->pdfDoc || !g->pdfDoc->isOpen()) return;
+  targetPage = std::clamp(targetPage, 0, g->pdfPageCount - 1);
+  if (targetPage == g->pdfCurrentPage && g->pdfLoadingPage < 0) return;
+
+  g->pdfCurrentPage = targetPage;
+  ++g->pdfRenderGen;
+  if (g->pdfRenderCancel) g->pdfRenderCancel->store(true);
+
+  if (applyCachedPdfPage(targetPage)) {
+    g->pdfLoadingPage = -1;
+  } else {
+    g->pdfLoadingPage = targetPage;
+    if (!g->pdfRenderWorker.joinable()) {
+      startPdfPageRender(targetPage);
+    }
+  }
+  layoutUI();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+bool decodePreviewBitmapFromMemory(const std::string& bytes, ID2D1Bitmap** outBmp, UINT* outW,
+                                   UINT* outH, std::wstring* err) {
+  if (!outBmp || !outW || !outH) return false;
+  *outBmp = nullptr;
+  *outW = *outH = 0;
+  createDeviceResources();
+  ensureWic();
+  if (!g->wic || !g->dc) {
+    if (err) *err = L"图形设备初始化失败";
+    return false;
+  }
   IWICStream* stream = nullptr;
   IWICBitmapDecoder* decoder = nullptr;
   IWICBitmapFrameDecode* frame = nullptr;
@@ -3382,12 +3720,12 @@ bool loadPreviewBitmapFromMemory(const std::string& bytes, std::wstring* err) {
       SUCCEEDED(g->wic->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand,
                                                 &decoder)) &&
       SUCCEEDED(decoder->GetFrame(0, &frame))) {
-    frame->GetSize(&g->imgPixelW, &g->imgPixelH);
+    frame->GetSize(outW, outH);
     if (SUCCEEDED(g->wic->CreateFormatConverter(&converter)) &&
         SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
                                         WICBitmapDitherTypeNone, nullptr, 0.0,
                                         WICBitmapPaletteTypeCustom))) {
-      ok = SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &g->previewBmp));
+      ok = SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, outBmp));
     }
   }
   if (!ok && err) *err = L"PDF 预览解码失败";
@@ -3399,9 +3737,13 @@ bool loadPreviewBitmapFromMemory(const std::string& bytes, std::wstring* err) {
 }
 
 bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
+  stopPdfPreviewRender();
+  clearPdfPreviewCache();
+  g->pdfDoc.reset();
   release(g->previewBmp);
   g->imgPixelW = g->imgPixelH = 0;
   g->pdfPageCount = 0;
+  g->pdfCurrentPage = 0;
   createDeviceResources();
   ensureWic();
   if (!g->wic || !g->dc) {
@@ -3420,23 +3762,35 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
       std::wstring pdfWhy;
       std::string pngBytes;
       int pageCount = 0;
+      std::shared_ptr<tr::PdfDoc> openedDoc;
       std::thread renderThread([&]() {
-        tr::PdfDoc doc = tr::PdfDoc::open(wideToUtf8(path), wideToUtf8(pwd), &st, &pdfWhy);
-        if (st == tr::PdfOpenStatus::Ok && doc.isOpen()) {
-          pageCount = doc.pageCount();
+        auto doc = std::make_shared<tr::PdfDoc>(
+            tr::PdfDoc::open(wideToUtf8(path), wideToUtf8(pwd), &st, &pdfWhy));
+        if (st == tr::PdfOpenStatus::Ok && doc->isOpen()) {
+          pageCount = doc->pageCount();
           std::wstring renderWhy;
-          if (!doc.renderPageToPngBytes(0, 150, 2400, &pngBytes, &renderWhy)) {
+          if (!doc->renderPageToPngBytes(0, 150, 2400, &pngBytes, &renderWhy)) {
             st = tr::PdfOpenStatus::Error;
             pdfWhy = renderWhy.empty() ? L"PDF 首页渲染失败" : renderWhy;
             pngBytes.clear();
+          } else {
+            openedDoc = std::move(doc);
           }
         }
       });
       renderThread.join();
-      if (st == tr::PdfOpenStatus::Ok && !pngBytes.empty()) {
-        if (!loadPreviewBitmapFromMemory(pngBytes, err)) return false;
+      if (st == tr::PdfOpenStatus::Ok && !pngBytes.empty() && openedDoc) {
+        ID2D1Bitmap* firstBmp = nullptr;
+        UINT w = 0, h = 0;
+        if (!decodePreviewBitmapFromMemory(pngBytes, &firstBmp, &w, &h, err)) return false;
+        g->previewBmp = firstBmp;
+        g->imgPixelW = w;
+        g->imgPixelH = h;
+        g->pdfDoc = std::move(openedDoc);
         g->pdfPageCount = pageCount;
+        g->pdfCurrentPage = 0;
         g->pdfPassword = std::move(pwd);
+        storePdfPageInCache(0, firstBmp, w, h);
         return true;
       }
       if (st == tr::PdfOpenStatus::PasswordRequired) {
@@ -3529,10 +3883,13 @@ void loadImageFromPath(const std::wstring& path) {
   g->animProgressPct = 0.0f;
   g->progressStage.clear();
   clearInfoBar();
-  if (g->pdfPageCount > 0) {
+  if (g->pdfPageCount > 1) {
     setInfoBar(InfoSeverity::Info,
                L"已加载 PDF（共 " + std::to_wstring(g->pdfPageCount) +
-                   L" 页，当前预览第 1 页），识别时将自动逐页提取并合并跨页表格。");
+                   L" 页，支持翻页预览），识别时将自动逐页提取并合并跨页表格。");
+  } else if (g->pdfPageCount == 1) {
+    setInfoBar(InfoSeverity::Info,
+               L"已加载 PDF（共 1 页），点击「开始识别」即可提取表格。");
   }
   layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -3540,6 +3897,9 @@ void loadImageFromPath(const std::wstring& path) {
 
 void clearImage() {
   if (g->busy) return;
+  stopPdfPreviewRender();
+  clearPdfPreviewCache();
+  g->pdfDoc.reset();
   release(g->previewBmp);
   if (!g->tempClipboardFile.empty()) {
     DeleteFileW(g->tempClipboardFile.c_str());
@@ -3548,6 +3908,7 @@ void clearImage() {
   g->imagePath.clear();
   g->imgPixelW = g->imgPixelH = 0;
   g->pdfPageCount = 0;
+  g->pdfCurrentPage = 0;
   g->pdfPassword.clear();
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
@@ -4211,7 +4572,12 @@ void paintInfoBar() {
 
 D2D1_RECT_F previewStageRect(const D2D1_RECT_F& canvas) {
   const float cH = canvas.bottom - canvas.top;
-  const float dockReserve = (cH > 140.0f) ? 46.0f : 0.0f;
+  const bool stackedDocks =
+      g->layout.previewPageDock.bottom > g->layout.previewPageDock.top &&
+      g->layout.previewZoomDock.bottom > g->layout.previewZoomDock.top &&
+      g->layout.previewPageDock.top < g->layout.previewZoomDock.top - 1.0f;
+  const float dockReserve =
+      stackedDocks ? ((cH > 180.0f) ? 86.0f : 0.0f) : ((cH > 140.0f) ? 46.0f : 0.0f);
   return D2D1::RectF(canvas.left, canvas.top, canvas.right, canvas.bottom - dockReserve);
 }
 
@@ -4288,7 +4654,7 @@ void paintPreviewCard() {
   const float effectiveScale = g->previewBmp ? currentPreviewScale(canvas) : 1.0f;
   const int zoomPct = std::max(1, (int)std::lround(effectiveScale * 100.0f));
 
-  drawText(L"图片预览", g->fmtSection,
+  drawText(g->pdfPageCount > 0 ? L"PDF 预览" : L"图片预览", g->fmtSection,
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
   if (g->imgPixelW > 0 && g->imgPixelH > 0) {
@@ -4359,16 +4725,33 @@ void paintPreviewCard() {
     g->dc->DrawRectangle(D2D1::RectF(dst.left - 0.5f, dst.top - 0.5f, dst.right + 0.5f, dst.bottom + 0.5f),
                          g->brush, 1.0f);
 
-    // Floating translucent zoom capsule anchored at the bottom-center of the preview stage.
-    const D2D1_RECT_F& dock = g->layout.previewZoomDock;
-    if (dock.right > dock.left && dock.bottom > dock.top) {
+    // Subtle top-center badge while rendering a new PDF page asynchronously.
+    if (g->pdfLoadingPage >= 0) {
+      const std::wstring loadTxt =
+          L"正在加载第 " + std::to_wstring(g->pdfLoadingPage + 1) + L" 页…";
+      const float pw = textWidth(loadTxt, g->fmtCaption) + 22.0f;
+      const float ph = 26.0f;
+      const float pcx = (canvas.left + canvas.right) * 0.5f;
+      const D2D1_RECT_F pill =
+          D2D1::RectF(pcx - pw * 0.5f, canvas.top + 10.0f, pcx + pw * 0.5f, canvas.top + 10.0f + ph);
+      fillRound(pill, ph * 0.5f,
+                g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
+      strokeRound(pill, ph * 0.5f, 1.0f, g->theme.cardStroke);
+      drawText(loadTxt, g->fmtCaptionWrapCenter, pill, g->theme.textSecondary);
+    }
+
+    // Floating translucent capsules anchored at the bottom-center of the preview stage.
+    auto paintFloatingDock = [&](const D2D1_RECT_F& dock) {
+      if (dock.right <= dock.left || dock.bottom <= dock.top) return;
       const float dockR = (dock.bottom - dock.top) * 0.5f;
       fillRound(D2D1::RectF(dock.left - 1.0f, dock.top + 2.0f, dock.right + 1.0f, dock.bottom + 5.0f),
                 dockR, rgba(0, 0, 0, g->dark ? 0.34f : 0.10f));
       fillRound(dock, dockR,
                 g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
       strokeRound(dock, dockR, 1.0f, g->theme.cardStroke);
-    }
+    };
+    paintFloatingDock(g->layout.previewPageDock);
+    paintFloatingDock(g->layout.previewZoomDock);
   } else {
     const D2D1_RECT_F& dz = g->layout.previewClickZone;
     const float t = g->previewClickAnim;
@@ -7980,6 +8363,22 @@ void onCommand(int id) {
       g->previewZoom = 1.0f;
       g->previewPanX = g->previewPanY = 0.0f;
       break;
+    case kCtrlPdfPrev:
+      navigatePdfPage(g->pdfCurrentPage - 1);
+      break;
+    case kCtrlPdfNext:
+      navigatePdfPage(g->pdfCurrentPage + 1);
+      break;
+    case kCtrlPdfPageJump: {
+      if (g->pdfPageCount > 1) {
+        int target1Based = g->pdfCurrentPage + 1;
+        if (promptPdfPageJumpDialog(g->hwnd, g->pdfCurrentPage + 1, g->pdfPageCount,
+                                    &target1Based)) {
+          navigatePdfPage(target1Based - 1);
+        }
+      }
+      break;
+    }
     case kCtrlTableZoomIn: {
       const D2D1_RECT_F& body = g->layout.tableBody;
       const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
@@ -8770,7 +9169,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         if (g->previewBmp) {
-          if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y)) {
+          if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y) ||
+              ptInRect(g->layout.previewPageDock, dp.x, dp.y)) {
             ReleaseCapture();
             return 0;
           }
@@ -8799,7 +9199,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
-        if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y)) return 0;
+        if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y) ||
+            ptInRect(g->layout.previewPageDock, dp.x, dp.y)) return 0;
         if (g->previewFitMode) {
           float fitScale = computePreviewFitScale(g->layout.previewCanvas);
           float target = (fitScale < 0.95f) ? 1.0f : 2.0f;
@@ -8998,6 +9399,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       int delta = GET_WHEEL_DELTA_WPARAM(wParam);
 
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
+        if (g->pdfPageCount > 1 && (GetKeyState(VK_SHIFT) & 0x8000)) {
+          navigatePdfPage(g->pdfCurrentPage + (delta > 0 ? -1 : 1));
+          return 0;
+        }
         float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
         zoomPreviewAt(currentPreviewScale(g->layout.previewCanvas) * factor, dp.x, dp.y);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -9270,6 +9675,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (mods == 0 && g->pdfPageCount > 1) {
+        if (vk == VK_PRIOR || (g->grid.empty() && vk == VK_LEFT)) {
+          navigatePdfPage(g->pdfCurrentPage - 1);
+          return 0;
+        }
+        if (vk == VK_NEXT || (g->grid.empty() && vk == VK_RIGHT)) {
+          navigatePdfPage(g->pdfCurrentPage + 1);
+          return 0;
+        }
+      }
       if (!g->busy && !g->grid.empty()) {
         if ((mods == MOD_CONTROL || mods == (MOD_CONTROL | MOD_SHIFT)) &&
             (vk == VK_OEM_PLUS || vk == VK_ADD)) {
@@ -9374,7 +9789,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if ((ctrl >= 0 && g->controls[ctrl].enabled) ||
             (!g->previewBmp && !g->busy && ptInRect(g->layout.previewClickZone, dp.x, dp.y)) ||
             (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
-             !ptInRect(g->layout.previewZoomDock, dp.x, dp.y))) {
+             !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
+             !ptInRect(g->layout.previewPageDock, dp.x, dp.y))) {
           SetCursor(LoadCursorW(nullptr, IDC_HAND));
           return TRUE;
         }
@@ -9382,6 +9798,45 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return TRUE;
       }
       break;
+    }
+
+    case WM_APP_PDF_PAGE_READY: {
+      std::unique_ptr<PdfPageRenderResult> res(reinterpret_cast<PdfPageRenderResult*>(lParam));
+      if (g->pdfRenderWorker.joinable()) g->pdfRenderWorker.join();
+      if (!res) return 0;
+
+      if (res->gen == g->pdfRenderGen && g->pdfDoc && g->pdfPageCount > 0 &&
+          res->pageIndex == g->pdfCurrentPage) {
+        g->pdfLoadingPage = -1;
+        if (res->ok && !res->pngBytes.empty()) {
+          ID2D1Bitmap* newBmp = nullptr;
+          UINT w = 0, h = 0;
+          std::wstring err;
+          if (decodePreviewBitmapFromMemory(res->pngBytes, &newBmp, &w, &h, &err)) {
+            storePdfPageInCache(res->pageIndex, newBmp, w, h);
+            release(g->previewBmp);
+            g->previewBmp = newBmp;
+            g->imgPixelW = w;
+            g->imgPixelH = h;
+            g->previewPanX = g->previewPanY = 0.0f;
+            clampPreviewPan();
+          } else {
+            setInfoBar(InfoSeverity::Error,
+                       L"PDF 第 " + std::to_wstring(res->pageIndex + 1) + L" 页预览解码失败：" +
+                           (err.empty() ? L"未知错误" : err));
+          }
+        } else if (!res->cancelled) {
+          setInfoBar(InfoSeverity::Error,
+                     L"PDF 第 " + std::to_wstring(res->pageIndex + 1) + L" 页渲染失败：" +
+                         (res->err.empty() ? L"未知错误" : res->err));
+        }
+        layoutUI();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (g->pdfDoc && g->pdfDoc->isOpen() && g->pdfLoadingPage >= 0 &&
+                 g->pdfLoadingPage == g->pdfCurrentPage) {
+        startPdfPageRender(g->pdfCurrentPage);
+      }
+      return 0;
     }
 
     case WM_APP_PROGRESS: {

@@ -13,9 +13,13 @@ class Mat;
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace tr {
+
+// Process-wide mutex serializing PDFium calls across preview and recognition threads.
+std::mutex& pdfiumMutex();
 
 enum class PdfOpenStatus {
   Ok = 0,

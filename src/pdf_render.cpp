@@ -27,6 +27,11 @@
 
 namespace tr {
 
+std::mutex& pdfiumMutex() {
+  static std::mutex mu;
+  return mu;
+}
+
 namespace {
 
 // PDFium's library init is process-global and reference-counted; guard with call_once so
@@ -45,7 +50,10 @@ struct PdfHandle {
   int pageCount = 0;
   bool encrypted = false;
   ~PdfHandle() {
-    if (doc) FPDF_CloseDocument(doc);
+    if (doc) {
+      std::lock_guard<std::mutex> lock(pdfiumMutex());
+      FPDF_CloseDocument(doc);
+    }
   }
 };
 
@@ -61,6 +69,9 @@ bool renderPageToBgr(FPDF_DOCUMENT doc, int pageIndex, int dpi, int maxLongEdgeP
 
   const int clampedDpi = std::clamp(dpi, 72, 400);
   const int clampedMaxEdge = std::clamp(maxLongEdgePx, 512, 6000);
+
+  std::lock_guard<std::mutex> pdfLock(pdfiumMutex());
+  if (cancel && cancel->load()) return fail(L"已取消");
 
   FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
   if (!page) return fail(L"无法读取 PDF 第 " + std::to_wstring(pageIndex + 1) + L" 页");
@@ -138,8 +149,6 @@ PdfDoc PdfDoc::open(const std::string& utf8Path, const std::string& password,
     return PdfDoc();
   };
 
-  ensurePdfium();
-
   std::string bytes;
   std::wstring ioWhy;
   if (!readFileBytes(utf8Path, bytes, &ioWhy)) {
@@ -153,18 +162,37 @@ PdfDoc PdfDoc::open(const std::string& utf8Path, const std::string& password,
   h->encrypted = bytes.find("/Encrypt") != std::string::npos;
   h->bytes = std::move(bytes);  // keep the buffer alive for the doc's lifetime
 
-  h->doc = FPDF_LoadMemDocument(h->bytes.data(), static_cast<int>(h->bytes.size()),
-                                password.empty() ? nullptr : password.c_str());
-  if (!h->doc) {
-    if (FPDF_GetLastError() == FPDF_ERR_PASSWORD) {
+  FPDF_DOCUMENT rawDoc = nullptr;
+  int count = 0;
+  unsigned long loadErr = 0;
+  bool emptyDoc = false;
+  {
+    std::lock_guard<std::mutex> lock(pdfiumMutex());
+    ensurePdfium();
+    rawDoc = FPDF_LoadMemDocument(h->bytes.data(), static_cast<int>(h->bytes.size()),
+                                  password.empty() ? nullptr : password.c_str());
+    if (!rawDoc) {
+      loadErr = FPDF_GetLastError();
+    } else {
+      count = FPDF_GetPageCount(rawDoc);
+      if (count <= 0) {
+        emptyDoc = true;
+        FPDF_CloseDocument(rawDoc);
+        rawDoc = nullptr;
+      }
+    }
+  }
+  if (!rawDoc) {
+    if (loadErr == FPDF_ERR_PASSWORD) {
       return fail(PdfOpenStatus::PasswordRequired,
                   password.empty() ? L"PDF 已加密，请输入打开密码" : L"PDF 密码错误");
     }
+    if (emptyDoc) {
+      return fail(PdfOpenStatus::Error, L"PDF 不包含任何页面");
+    }
     return fail(PdfOpenStatus::Error, L"无法解析 PDF 文档（文件可能已损坏）");
   }
-
-  const int count = FPDF_GetPageCount(h->doc);
-  if (count <= 0) return fail(PdfOpenStatus::Error, L"PDF 不包含任何页面");
+  h->doc = rawDoc;
   h->pageCount = count;
 
   PdfDoc result;
