@@ -457,8 +457,8 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
       // Parsed from config.json
     } else {
       c.tableAlgorithms = {
-          {L"自研算法（推荐）", L"self", true},
-          {L"MinerU 算法（PP-OCR）", L"mineru", false},
+          {L"自研算法", L"self", false},
+          {L"MinerU 算法（PP-OCR，推荐）", L"mineru", true},
       };
     }
     if (!j.contains("aux") || !j["aux"].is_object()) return false;

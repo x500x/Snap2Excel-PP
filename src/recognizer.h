@@ -117,8 +117,9 @@ struct ModelDirs {
   // PDF rasterization, password, page selection, and cross-page merging options.
   PdfOptions pdf;
 
-  // Table recognition algorithm (defaults to SelfDeveloped for Golden Test parity).
-  TableAlgorithm tableAlgorithm = TableAlgorithm::SelfDeveloped;
+  // Table recognition algorithm (defaults to MinerU; select SelfDeveloped explicitly
+  // for the self-developed pipeline and Golden Test parity).
+  TableAlgorithm tableAlgorithm = TableAlgorithm::MinerU;
 
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).

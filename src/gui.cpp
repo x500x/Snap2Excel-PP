@@ -896,7 +896,7 @@ struct AppState {
   bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
   bool autoRecognize = false;             // start recognition automatically after loading an image
   tr::EnhanceOptions enhance;             // granular capture enhancements
-  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;  // 0=self, 1=MinerU
+  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::MinerU;  // 0=self, 1=MinerU (default)
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
   bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly

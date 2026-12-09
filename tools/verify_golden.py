@@ -68,7 +68,11 @@ def main():
     for image in images:
         batches.setdefault(tuple(IMAGE_ARGS.get(image.stem, [])), []).append(image)
     for extra, batch in batches.items():
+        # The checked-in references were accepted from the self-developed pipeline, so the
+        # gate always pins it explicitly now that MinerU is the product default. Images in
+        # IMAGE_ARGS may override this if a future reference is generated differently.
         run = subprocess.run([args.cli, *map(str, batch), "--models", args.models,
+                              "--algorithm", "self",
                               "--out-dir", str(actual_dir), *extra])
         if run.returncode != 0:
             print(f"recognition failed (exit {run.returncode})", flush=True)

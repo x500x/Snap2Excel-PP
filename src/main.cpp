@@ -45,7 +45,7 @@ struct Args {
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
-  std::string algorithm;        // self | mineru (default self)
+  std::string algorithm;        // self | mineru (default mineru)
   tr::PdfOptions pdf;           // PDF render/page/password/merge options
 };
 
