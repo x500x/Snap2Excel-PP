@@ -3316,13 +3316,34 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   if (tr::isPdfPathW(path)) {
     std::wstring pwd = (path == g->imagePath) ? g->pdfPassword : L"";
     if (pwd.empty() && !g->pdfOpts.password.empty()) pwd = utf8ToWide(g->pdfOpts.password);
-    tr::PdfDoc doc;
     bool wrongPwd = false;
     while (true) {
+      // Open + render the first page on a dedicated MTA worker thread. Windows.Data.Pdf
+      // must run in an MTA apartment: doing it synchronously on the STA UI thread and
+      // blocking inside its async wait deadlocks the GUI (window frozen on PDF load).
       tr::PdfOpenStatus st = tr::PdfOpenStatus::Error;
       std::wstring pdfWhy;
-      doc = tr::PdfDoc::open(wideToUtf8(path), wideToUtf8(pwd), &st, &pdfWhy);
-      if (st == tr::PdfOpenStatus::Ok && doc.isOpen()) break;
+      std::string pngBytes;
+      int pageCount = 0;
+      std::thread renderThread([&]() {
+        tr::PdfDoc doc = tr::PdfDoc::open(wideToUtf8(path), wideToUtf8(pwd), &st, &pdfWhy);
+        if (st == tr::PdfOpenStatus::Ok && doc.isOpen()) {
+          pageCount = doc.pageCount();
+          std::wstring renderWhy;
+          if (!doc.renderPageToPngBytes(0, 150, 2400, &pngBytes, &renderWhy)) {
+            st = tr::PdfOpenStatus::Error;
+            pdfWhy = renderWhy.empty() ? L"PDF 首页渲染失败" : renderWhy;
+            pngBytes.clear();
+          }
+        }
+      });
+      renderThread.join();
+      if (st == tr::PdfOpenStatus::Ok && !pngBytes.empty()) {
+        if (!loadPreviewBitmapFromMemory(pngBytes, err)) return false;
+        g->pdfPageCount = pageCount;
+        g->pdfPassword = std::move(pwd);
+        return true;
+      }
       if (st == tr::PdfOpenStatus::PasswordRequired) {
         if (!g->autoExportPath.empty()) {
           if (err) *err = L"PDF 已加密，请通过 --pdf-password 指定密码";
@@ -3340,17 +3361,6 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
       if (err) *err = pdfWhy.empty() ? L"无法打开 PDF 文档" : pdfWhy;
       return false;
     }
-
-    std::string pngBytes;
-    std::wstring renderWhy;
-    if (!doc.renderPageToPngBytes(0, 150, 2400, &pngBytes, &renderWhy)) {
-      if (err) *err = renderWhy.empty() ? L"PDF 首页渲染失败" : renderWhy;
-      return false;
-    }
-    if (!loadPreviewBitmapFromMemory(pngBytes, err)) return false;
-    g->pdfPageCount = doc.pageCount();
-    g->pdfPassword = std::move(pwd);
-    return true;
   }
 
   g->pdfPassword.clear();
