@@ -1,10 +1,12 @@
 #pragma once
-// Native Windows 10+ PDF loader and high-DPI page rasterizer built on Windows.Data.Pdf.
+// Native PDF loader and high-DPI page rasterizer built on the vendored PDFium library.
 //
-// Uses the OS-bundled WinRT PDF engine (Windows 10 1803+ / Windows 11, matching the app's
-// minimum system requirement) with zero third-party PDF libraries or extra runtime DLLs.
-// Supports both electronic/vector PDFs (online banking app exports) and scanned/image PDFs
-// (offline self-service terminal printouts), including password-protected statements.
+// Uses PDFium (third_party/pdfium, shipped as pdfium.dll) for both loading and rasterizing,
+// so recognition never touches Windows.Data.Pdf's Direct3D renderer. That matters on some
+// Intel iGPU drivers, where Windows.Data.Pdf's D3D device teardown spins forever during
+// process exit (the GUI would hang after close). Supports electronic/vector PDFs (online
+// banking app exports) and scanned/image PDFs (offline self-service terminal printouts),
+// including password-protected statements.
 namespace cv {
 class Mat;
 }

@@ -3414,9 +3414,8 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
     if (pwd.empty() && !g->pdfOpts.password.empty()) pwd = utf8ToWide(g->pdfOpts.password);
     bool wrongPwd = false;
     while (true) {
-      // Open + render the first page on a dedicated MTA worker thread. Windows.Data.Pdf
-      // must run in an MTA apartment: doing it synchronously on the STA UI thread and
-      // blocking inside its async wait deadlocks the GUI (window frozen on PDF load).
+      // Open + render the first page on a dedicated worker thread so a large PDF does not
+      // freeze the UI while PDFium rasterizes it.
       tr::PdfOpenStatus st = tr::PdfOpenStatus::Error;
       std::wstring pdfWhy;
       std::string pngBytes;
