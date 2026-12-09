@@ -221,6 +221,13 @@ constexpr int kUpdHitPrimary = 1;
 constexpr int kUpdHitSecondary = 2;
 constexpr int kUpdHitClose = 3;
 constexpr int kUpdHitLink = 4;
+
+constexpr int kInpHitNone = 0;
+constexpr int kInpHitPrimary = 1;
+constexpr int kInpHitSecondary = 2;
+constexpr int kInpHitClose = 3;
+constexpr int kInpHitEdit = 4;
+constexpr int kInpHitReveal = 5;
 constexpr int kSetHitEnhanceInvert = 9;
 constexpr int kSetHitEnhanceDeskew = 10;
 constexpr int kSetHitEnhanceRefine = 11;
@@ -504,6 +511,12 @@ struct Theme {
   D2D1_COLOR_F divider;
   D2D1_COLOR_F flyoutFill;
   D2D1_COLOR_F flyoutStroke;
+  D2D1_COLOR_F modalFill;
+  D2D1_COLOR_F modalCardFill;
+  D2D1_COLOR_F modalFooterFill;
+  D2D1_COLOR_F modalRailFill;
+  D2D1_COLOR_F modalScrim;
+  D2D1_COLOR_F segTrackFill;
 
   // Text
   D2D1_COLOR_F textPrimary;
@@ -603,6 +616,12 @@ Theme buildTheme(bool dark) {
     t.divider = rgba(0, 0, 0, 0.065f);
     t.flyoutFill = rgba(252, 252, 252, 0.98f);
     t.flyoutStroke = rgba(0, 0, 0, 0.12f);
+    t.modalFill = rgba(249, 249, 249, 0.99f);
+    t.modalCardFill = rgba(255, 255, 255, 0.92f);
+    t.modalFooterFill = rgba(243, 243, 243, 0.99f);
+    t.modalRailFill = rgba(243, 243, 243, 0.99f);
+    t.modalScrim = rgba(0, 0, 0, 0.26f);
+    t.segTrackFill = rgba(0, 0, 0, 0.045f);
 
     t.textPrimary = rgba(26, 26, 26, 0.94f);
     t.textSecondary = rgba(26, 26, 26, 0.62f);
@@ -648,6 +667,12 @@ Theme buildTheme(bool dark) {
     t.divider = rgba(255, 255, 255, 0.08f);
     t.flyoutFill = rgba(44, 44, 44, 0.98f);
     t.flyoutStroke = rgba(255, 255, 255, 0.11f);
+    t.modalFill = rgba(39, 39, 39, 0.99f);
+    t.modalCardFill = rgba(255, 255, 255, 0.055f);
+    t.modalFooterFill = rgba(32, 32, 32, 0.99f);
+    t.modalRailFill = rgba(32, 32, 32, 0.99f);
+    t.modalScrim = rgba(0, 0, 0, 0.45f);
+    t.segTrackFill = rgba(0, 0, 0, 0.28f);
 
     t.textPrimary = rgba(255, 255, 255, 0.95f);
     t.textSecondary = rgba(255, 255, 255, 0.72f);
@@ -976,6 +1001,37 @@ struct AppState {
   D2D1_RECT_F closeDialogExitBtn{};
   D2D1_RECT_F closeDialogCloseBtn{};
 
+  // Unified in-app Fluent input modal (PDF password / page jump).
+  struct InputModalState {
+    bool open = false;
+    bool done = false;
+    bool accepted = false;
+    bool masked = false;
+    bool revealable = false;
+    bool numericOnly = false;
+    bool hasRange = false;
+    int minInt = 1;
+    int maxInt = 1;
+    bool selectAll = false;
+    int caret = 0;
+    int hot = kInpHitNone;
+    int down = kInpHitNone;
+    IconKind headerIcon = IconKind::Document;
+    std::wstring title;
+    std::wstring message;
+    std::wstring placeholder;
+    std::wstring errorMsg;
+    std::wstring primaryLabel;
+    std::wstring secondaryLabel;
+    std::wstring text;
+    D2D1_RECT_F rect{};
+    D2D1_RECT_F closeBtn{};
+    D2D1_RECT_F editRect{};
+    D2D1_RECT_F revealRect{};
+    D2D1_RECT_F primaryBtn{};
+    D2D1_RECT_F secondaryBtn{};
+  } inputModal;
+
   // Independent result popup (its own top-level Fluent window, never the main window).
   bool resultPopupOpen = false;
   bool popupReturnToTray = false;
@@ -1196,6 +1252,8 @@ void startUpdateDownload();
 void cancelUpdateDownload();
 void openUpdateDialog();
 void closeUpdateDialog();
+void confirmInputModal();
+void cancelInputModal();
 void openReleaseNotesPage();
 void triggerRestartToUpdate();
 void requestExit();
@@ -2820,16 +2878,16 @@ void layoutModals() {
   const float W = g->clientDip.width, H = g->clientDip.height;
   if (W < 10.0f || H < 10.0f) return;
 
-  // Close-confirmation dialog (WinUI 3 ContentDialog proportions with recessed footer).
+  // Close-confirmation dialog (unified Fluent card-modal proportions).
   {
-    const float dlgW = std::min(452.0f, W - 40.0f);
-    const float dlgH = 218.0f;
-    const float footerH = 66.0f;
+    const float dlgW = std::min(448.0f, W - 40.0f);
+    const float dlgH = 212.0f;
+    const float footerH = 58.0f;
     const float dcx = W * 0.5f, dcy = H * 0.5f;
     D2D1_RECT_F& d = g->closeDialogRect;
     d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
     g->closeDialogCloseBtn =
-        D2D1::RectF(d.right - 40.0f, d.top + 14.0f, d.right - 12.0f, d.top + 42.0f);
+        D2D1::RectF(d.right - 40.0f, d.top + 12.0f, d.right - 12.0f, d.top + 40.0f);
     const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
     const float footerMidY = d.bottom - footerH * 0.5f;
     const float btnTop = footerMidY - bH * 0.5f;
@@ -2841,16 +2899,16 @@ void layoutModals() {
                                         btnRight - minW - bGap, btnBottom);
   }
 
-  // Update dialog (WinUI 3 ContentDialog proportions with recessed footer).
+  // Update dialog (unified Fluent card-modal proportions).
   {
     const float dlgW = std::min(484.0f, W - 40.0f);
-    const float dlgH = 294.0f;
-    const float footerH = 66.0f;
+    const float dlgH = 290.0f;
+    const float footerH = 58.0f;
     const float dcx = W * 0.5f, dcy = H * 0.5f;
     D2D1_RECT_F& d = g->updateDialogRect;
     d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
     g->updateDialogCloseBtn =
-        D2D1::RectF(d.right - 40.0f, d.top + 14.0f, d.right - 12.0f, d.top + 42.0f);
+        D2D1::RectF(d.right - 40.0f, d.top + 12.0f, d.right - 12.0f, d.top + 40.0f);
 
     const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
     const float footerMidY = d.bottom - footerH * 0.5f;
@@ -3002,6 +3060,33 @@ void layoutModals() {
     layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 166.0f, 216.0f);
     layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 270.0f, 228.0f);
     g->settingsAutoUpdateRect = D2D1::RectF(contentL, T + 340.0f, contentR, T + 396.0f);
+  }
+
+  // Unified in-app Fluent input modal (PDF password / page jump).
+  if (g->inputModal.open) {
+    auto& m = g->inputModal;
+    const float headerH = 52.0f;
+    const float footerH = 58.0f;
+    const float errH = m.errorMsg.empty() ? 0.0f : 22.0f;
+    const float dlgW = std::min(420.0f, W - 40.0f);
+    const float dlgH = headerH + 106.0f + errH + footerH;
+    const float dcx = W * 0.5f, dcy = H * 0.5f;
+    D2D1_RECT_F& d = m.rect;
+    d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
+    m.closeBtn = D2D1::RectF(d.right - 40.0f, d.top + 12.0f, d.right - 12.0f, d.top + 40.0f);
+    const float editTop = d.top + headerH + 54.0f;
+    m.editRect = D2D1::RectF(d.left + 22.0f, editTop, d.right - 22.0f, editTop + 34.0f);
+    m.revealRect = D2D1::RectF(m.editRect.right - 30.0f, m.editRect.top + 4.0f,
+                               m.editRect.right - 4.0f, m.editRect.bottom - 4.0f);
+    const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
+    const float footerMidY = d.bottom - footerH * 0.5f;
+    const float btnTop = footerMidY - bH * 0.5f;
+    const float btnBottom = footerMidY + bH * 0.5f;
+    const float btnRight = d.right - bPadR;
+    const float priW = 88.0f, secW = 80.0f;
+    m.primaryBtn = D2D1::RectF(btnRight - priW, btnTop, btnRight, btnBottom);
+    m.secondaryBtn =
+        D2D1::RectF(btnRight - priW - bGap - secW, btnTop, btnRight - priW - bGap, btnBottom);
   }
 }
 
@@ -3523,264 +3608,135 @@ void ensureWic() {
   }
 }
 
-// Lightweight Win32 modal dialog for encrypted PDF bank statements.
-bool promptPdfPasswordDialog(HWND owner, const std::wstring& fileName, bool wrongPassword,
-                             std::wstring* outPassword) {
-  if (!outPassword) return false;
-  struct DlgState {
-    HWND edit = nullptr;
-    bool accepted = false;
-    bool done = false;
-    std::wstring password;
-  } st;
+// Unified in-app Direct2D Fluent input modal (replaces legacy Win32 dialogs for PDF password
+// entry and PDF page jumping so every prompt shares the main window's theme & typography).
+void cancelInputModal() {
+  if (!g || !g->inputModal.open) return;
+  g->inputModal.accepted = false;
+  g->inputModal.done = true;
+}
 
-  static const wchar_t* kPwdClass = L"Snap2ExcelPdfPwdDlg";
-  static bool registered = false;
-  auto dlgProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
-    DlgState* s = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-      case WM_CREATE: {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return 0;
-      }
-      case WM_COMMAND: {
-        const int id = LOWORD(wp);
-        if (s && (id == IDOK || id == IDCANCEL)) {
-          if (id == IDOK && s->edit) {
-            const int len = GetWindowTextLengthW(s->edit);
-            std::wstring buf((size_t)std::max(0, len) + 1, L'\0');
-            GetWindowTextW(s->edit, buf.data(), len + 1);
-            buf.resize((size_t)std::max(0, len));
-            s->password = std::move(buf);
-            s->accepted = true;
-          }
-          s->done = true;
-          DestroyWindow(hwnd);
-          return 0;
-        }
-        break;
-      }
-      case WM_CLOSE:
-        if (s) s->done = true;
-        DestroyWindow(hwnd);
-        return 0;
+void confirmInputModal() {
+  if (!g || !g->inputModal.open) return;
+  auto& m = g->inputModal;
+  if (m.hasRange) {
+    const std::wstring trimmed = trimWide(m.text);
+    const int val = trimmed.empty() ? -1 : _wtoi(trimmed.c_str());
+    if (trimmed.empty() || val < m.minInt || val > m.maxInt) {
+      m.errorMsg = L"请输入 " + std::to_wstring(m.minInt) + L" 到 " + std::to_wstring(m.maxInt) +
+                   L" 之间的有效页码";
+      m.selectAll = !m.text.empty();
+      m.caret = (int)m.text.size();
+      layoutModals();
+      if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+      return;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-  };
+  }
+  m.accepted = true;
+  m.done = true;
+}
 
-  HINSTANCE hInst = GetModuleHandleW(nullptr);
-  if (!registered) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = dlgProc;
-    wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    wc.lpszClassName = kPwdClass;
-    RegisterClassExW(&wc);
-    registered = true;
+bool runInputModal(HWND owner, IconKind headerIcon, const std::wstring& title,
+                   const std::wstring& message, const std::wstring& placeholder,
+                   const std::wstring& initialText, const std::wstring& initialError,
+                   const std::wstring& primaryLabel, const std::wstring& secondaryLabel,
+                   bool masked, bool numericOnly, bool hasRange, int minInt, int maxInt,
+                   std::wstring* outText) {
+  if (!g || !g->hwnd || !outText) return false;
+  (void)owner;
+
+  closeResultPopup();
+  g->closeDialogOpen = false;
+  g->updateDialogOpen = false;
+  g->settingsOpen = false;
+  g->openCombo = -1;
+  if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size()) {
+    g->controls[g->focusEdit].focused = false;
+    g->focusEdit = -1;
   }
 
-  const UINT dpi = owner ? GetDpiForWindow(owner) : 96u;
-  auto sc = [dpi](int px) { return MulDiv(px, (int)dpi, 96); };
-  const int w = sc(380), h = sc(175);
-  RECT rcOwner{};
-  if (owner) GetWindowRect(owner, &rcOwner);
-  const int x = owner ? (rcOwner.left + ((rcOwner.right - rcOwner.left) - w) / 2) : CW_USEDEFAULT;
-  const int y = owner ? (rcOwner.top + ((rcOwner.bottom - rcOwner.top) - h) / 2) : CW_USEDEFAULT;
+  auto& m = g->inputModal;
+  m = {};
+  m.open = true;
+  m.done = false;
+  m.accepted = false;
+  m.masked = masked;
+  m.revealable = masked;
+  m.numericOnly = numericOnly;
+  m.hasRange = hasRange;
+  m.minInt = minInt;
+  m.maxInt = maxInt;
+  m.headerIcon = headerIcon;
+  m.title = title;
+  m.message = message;
+  m.placeholder = placeholder;
+  m.errorMsg = initialError;
+  m.primaryLabel = primaryLabel;
+  m.secondaryLabel = secondaryLabel;
+  m.text = initialText;
+  m.caret = (int)m.text.size();
+  m.selectAll = !m.text.empty();
 
-  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, kPwdClass,
-                             L"输入 PDF 打开密码",
-                             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, owner,
-                             nullptr, hInst, &st);
-  if (!dlg) return false;
+  if (!IsWindowVisible(g->hwnd)) ShowWindow(g->hwnd, SW_SHOW);
+  if (IsIconic(g->hwnd)) ShowWindow(g->hwnd, SW_RESTORE);
+  SetForegroundWindow(g->hwnd);
+  SetFocus(g->hwnd);
 
-  HFONT font = CreateFontW(-sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-  const std::wstring prompt =
-      wrongPassword
-          ? (L"密码错误，请重新输入「" + fileName + L"」的打开密码：")
-          : (L"「" + fileName + L"」已加密，请输入 PDF 打开密码：");
-  HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(), WS_CHILD | WS_VISIBLE, sc(18), sc(16),
-                             sc(332), sc(36), dlg, nullptr, hInst, nullptr);
-  st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
-                            sc(18), sc(58), sc(332), sc(28), dlg, nullptr, hInst, nullptr);
-  HWND btnOk = CreateWindowExW(0, L"BUTTON", L"确定",
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, sc(184),
-                               sc(100), sc(78), sc(28), dlg, reinterpret_cast<HMENU>(IDOK), hInst,
-                               nullptr);
-  HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, sc(272),
-                                   sc(100), sc(78), sc(28), dlg, reinterpret_cast<HMENU>(IDCANCEL),
-                                   hInst, nullptr);
-  if (font) {
-    SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-  }
-
-  if (owner) EnableWindow(owner, FALSE);
-  SetFocus(st.edit);
+  g->caretPhase = true;
+  SetTimer(g->hwnd, kCaretTimerId, 530, nullptr);
+  layoutModals();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
 
   MSG msg{};
-  while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-      SendMessageW(dlg, WM_COMMAND, IDOK, 0);
-      continue;
+  bool gotQuit = false;
+  WPARAM quitCode = 0;
+  while (m.open && !m.done && IsWindow(g->hwnd)) {
+    const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+    if (r <= 0) {
+      gotQuit = true;
+      quitCode = msg.wParam;
+      break;
     }
-    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-      SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
-      continue;
-    }
-    if (!IsDialogMessageW(dlg, &msg)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    }
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
   }
 
-  if (owner) {
-    EnableWindow(owner, TRUE);
-    SetForegroundWindow(owner);
+  const bool accepted = m.accepted;
+  std::wstring resultText = std::move(m.text);
+  m = {};
+  if (IsWindow(g->hwnd)) {
+    KillTimer(g->hwnd, kCaretTimerId);
+    InvalidateRect(g->hwnd, nullptr, FALSE);
   }
-  if (font) DeleteObject(font);
-  if (!st.accepted) return false;
-  *outPassword = std::move(st.password);
+  if (gotQuit) PostQuitMessage((int)quitCode);
+  if (!accepted) return false;
+  *outText = std::move(resultText);
   return true;
 }
 
-// Lightweight Win32 modal dialog to jump directly to a 1-based PDF preview page.
+bool promptPdfPasswordDialog(HWND owner, const std::wstring& fileName, bool wrongPassword,
+                             std::wstring* outPassword) {
+  if (!outPassword) return false;
+  const std::wstring message = L"「" + fileName + L"」已加密，请输入 PDF 打开密码：";
+  const std::wstring err = wrongPassword ? L"密码错误，请核对后重新输入" : L"";
+  return runInputModal(owner, IconKind::Document, L"输入 PDF 打开密码", message, L"请输入密码…",
+                       L"", err, L"确定", L"取消", true, false, false, 0, 0, outPassword);
+}
+
 bool promptPdfPageJumpDialog(HWND owner, int currentPage1Based, int pageCount,
                              int* outPage1Based) {
   if (!outPage1Based || pageCount <= 1) return false;
-  struct DlgState {
-    HWND edit = nullptr;
-    int pageCount = 1;
-    int result = 1;
-    bool accepted = false;
-    bool done = false;
-  } st;
-  st.pageCount = pageCount;
-  st.result = std::clamp(currentPage1Based, 1, pageCount);
-
-  static const wchar_t* kJumpClass = L"Snap2ExcelPdfPageJumpDlg";
-  static bool registered = false;
-  auto dlgProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
-    DlgState* s = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-      case WM_CREATE: {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return 0;
-      }
-      case WM_COMMAND: {
-        const int id = LOWORD(wp);
-        if (s && (id == IDOK || id == IDCANCEL)) {
-          if (id == IDOK && s->edit) {
-            wchar_t buf[32] = L"";
-            GetWindowTextW(s->edit, buf, 32);
-            const int val = _wtoi(buf);
-            if (val >= 1 && val <= s->pageCount) {
-              s->result = val;
-              s->accepted = true;
-            }
-          }
-          s->done = true;
-          DestroyWindow(hwnd);
-          return 0;
-        }
-        break;
-      }
-      case WM_CLOSE:
-        if (s) s->done = true;
-        DestroyWindow(hwnd);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-  };
-
-  HINSTANCE hInst = GetModuleHandleW(nullptr);
-  if (!registered) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = dlgProc;
-    wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    wc.lpszClassName = kJumpClass;
-    RegisterClassExW(&wc);
-    registered = true;
+  const int initPage = std::clamp(currentPage1Based, 1, pageCount);
+  const std::wstring message = L"请输入要跳转的页码（1 - " + std::to_wstring(pageCount) + L"）：";
+  std::wstring entered;
+  if (!runInputModal(owner, IconKind::Document, L"跳转到指定页码", message, L"输入页码…",
+                     std::to_wstring(initPage), L"", L"跳转", L"取消", false, true, true, 1,
+                     pageCount, &entered)) {
+    return false;
   }
-
-  const UINT dpi = owner ? GetDpiForWindow(owner) : 96u;
-  auto sc = [dpi](int px) { return MulDiv(px, (int)dpi, 96); };
-  const int w = sc(300), h = sc(155);
-  RECT rcOwner{};
-  if (owner) GetWindowRect(owner, &rcOwner);
-  const int x = owner ? (rcOwner.left + ((rcOwner.right - rcOwner.left) - w) / 2) : CW_USEDEFAULT;
-  const int y = owner ? (rcOwner.top + ((rcOwner.bottom - rcOwner.top) - h) / 2) : CW_USEDEFAULT;
-
-  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, kJumpClass,
-                             L"跳转到指定页码",
-                             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, owner,
-                             nullptr, hInst, &st);
-  if (!dlg) return false;
-
-  HFONT font = CreateFontW(-sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-  const std::wstring prompt = L"请输入页码（1 - " + std::to_wstring(pageCount) + L"）：";
-  const std::wstring initVal = std::to_wstring(st.result);
-  HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(), WS_CHILD | WS_VISIBLE, sc(18), sc(16),
-                             sc(252), sc(22), dlg, nullptr, hInst, nullptr);
-  st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initVal.c_str(),
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-                            sc(18), sc(44), sc(252), sc(28), dlg, nullptr, hInst, nullptr);
-  HWND btnOk = CreateWindowExW(0, L"BUTTON", L"跳转",
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, sc(110),
-                               sc(84), sc(76), sc(28), dlg, reinterpret_cast<HMENU>(IDOK), hInst,
-                               nullptr);
-  HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, sc(194),
-                                   sc(84), sc(76), sc(28), dlg, reinterpret_cast<HMENU>(IDCANCEL),
-                                   hInst, nullptr);
-  if (font) {
-    SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-  }
-
-  if (owner) EnableWindow(owner, FALSE);
-  SetFocus(st.edit);
-  SendMessageW(st.edit, EM_SETSEL, 0, -1);
-
-  MSG msg{};
-  while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-      SendMessageW(dlg, WM_COMMAND, IDOK, 0);
-      continue;
-    }
-    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-      SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
-      continue;
-    }
-    if (!IsDialogMessageW(dlg, &msg)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    }
-  }
-
-  if (owner) {
-    EnableWindow(owner, TRUE);
-    SetForegroundWindow(owner);
-  }
-  if (font) DeleteObject(font);
-  if (!st.accepted) return false;
-  *outPage1Based = st.result;
+  const int val = _wtoi(trimWide(entered).c_str());
+  if (val < 1 || val > pageCount) return false;
+  *outPage1Based = val;
   return true;
 }
 
@@ -5966,34 +5922,47 @@ void paintComboPopup() {
 }
 
 void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool closeHot,
-                       bool closeDown, float footerH = 0.0f) {
+                       bool closeDown, float footerH = 0.0f, float leftRailW = 0.0f,
+                       float headerH = 0.0f) {
   const bool dark = g->dark;
-  // Soft calibrated scrim so the Mica window & table remain subtly legible underneath.
+  // Soft calibrated scrim matching the main window's calm tonal balance.
   fillRound(D2D1::RectF(0, 0, g->clientDip.width, g->clientDip.height), 0.0f,
-            rgba(0, 0, 0, dark ? 0.52f : 0.34f));
+            g->theme.modalScrim);
 
-  // Directional Fluent elevation shadow (downward-biased, tapered opacity, plus crisp contact).
-  for (int k = 8; k >= 1; --k) {
-    float spread = (float)k * 1.45f;
-    float yOff = 2.0f + (float)k * 1.35f;
-    float alpha = (dark ? 0.032f : 0.018f) * (1.0f - (float)(k - 1) / 9.0f);
-    fillRound(D2D1::RectF(d.left - spread, d.top - spread * 0.45f + yOff, d.right + spread,
+  // Clean, restrained elevation shadow matching the main window's combo flyouts.
+  for (int k = 5; k >= 1; --k) {
+    float spread = (float)k * 1.5f;
+    float yOff = 1.5f + (float)k * 1.25f;
+    float alpha = (dark ? 0.036f : 0.018f) * (1.0f - (float)(k - 1) / 6.0f);
+    fillRound(D2D1::RectF(d.left - spread, d.top - spread * 0.4f + yOff, d.right + spread,
                           d.bottom + spread + yOff),
-              kRadiusModal + spread * 0.7f, rgba(0, 0, 0, alpha));
+              kRadiusModal + spread * 0.65f, rgba(0, 0, 0, alpha));
   }
   fillRound(D2D1::RectF(d.left - 0.5f, d.top + 1.0f, d.right + 0.5f, d.bottom + 1.5f),
-            kRadiusModal + 0.5f, rgba(0, 0, 0, dark ? 0.24f : 0.09f));
+            kRadiusModal + 0.5f, rgba(0, 0, 0, dark ? 0.20f : 0.07f));
 
-  // WinUI 3 ContentDialog two-tone layered surface (body + optional recessed footer strip).
-  D2D1_COLOR_F bodyFill = dark ? rgba(38, 38, 40, 0.99f) : rgba(252, 252, 252, 0.99f);
-  fillRound(d, kRadiusModal, bodyFill);
+  // Neutral modal card surface derived from the main page's exact palette.
+  fillRound(d, kRadiusModal, g->theme.modalFill);
+
+  const float footerTop =
+      (footerH > 0.0f && footerH < (d.bottom - d.top)) ? (d.bottom - footerH) : d.bottom;
+
+  if (leftRailW > 0.0f && leftRailW < (d.right - d.left)) {
+    const float railR = d.left + leftRailW;
+    g->dc->PushAxisAlignedClip(D2D1::RectF(d.left, d.top, railR, footerTop),
+                               D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    fillRound(d, kRadiusModal, g->theme.modalRailFill);
+    g->dc->PopAxisAlignedClip();
+
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(railR, d.top + 1.0f), D2D1::Point2F(railR, footerTop), g->brush,
+                    1.0f);
+  }
 
   if (footerH > 0.0f && footerH < (d.bottom - d.top)) {
-    const float footerTop = d.bottom - footerH;
-    D2D1_COLOR_F footerFill = dark ? rgba(29, 29, 31, 0.99f) : rgba(243, 243, 245, 0.99f);
     g->dc->PushAxisAlignedClip(D2D1::RectF(d.left, footerTop, d.right, d.bottom),
                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    fillRound(d, kRadiusModal, footerFill);
+    fillRound(d, kRadiusModal, g->theme.modalFooterFill);
     g->dc->PopAxisAlignedClip();
 
     setBrush(g->theme.divider);
@@ -6001,12 +5970,16 @@ void paintModalSurface(const D2D1_RECT_F& d, const D2D1_RECT_F& closeBtn, bool c
                     D2D1::Point2F(d.right - 1.0f, footerTop), g->brush, 1.0f);
   }
 
-  // Subtle top specular rim highlight for Win11 elevated glass fidelity.
-  setBrush(rgba(255, 255, 255, dark ? 0.075f : 0.85f));
+  if (headerH > 0.0f && d.top + headerH < footerTop) {
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(d.left + 1.0f, d.top + headerH),
+                    D2D1::Point2F(d.right - 1.0f, d.top + headerH), g->brush, 1.0f);
+  }
+
+  // Subtle top highlight & single crisp outer border.
+  setBrush(rgba(255, 255, 255, dark ? 0.05f : 0.60f));
   g->dc->DrawLine(D2D1::Point2F(d.left + kRadiusModal, d.top + 1.0f),
                   D2D1::Point2F(d.right - kRadiusModal, d.top + 1.0f), g->brush, 1.0f);
-
-  // Crisp outer stroke on top of both body and footer.
   strokeRound(d, kRadiusModal, 1.0f, g->theme.flyoutStroke);
 
   if (closeHot) {
@@ -6113,32 +6086,29 @@ std::vector<std::wstring> hotkeyTokens(UINT mods, UINT vk) {
 void paintCloseDialog() {
   if (!g->closeDialogOpen) return;
   const D2D1_RECT_F& dlg = g->closeDialogRect;
-  const float footerH = 66.0f;
+  const float headerH = 52.0f;
+  const float footerH = 58.0f;
 
   paintModalSurface(dlg, g->closeDialogCloseBtn, g->closeDialogHot == 3,
-                    g->closeDialogDown == 3 && g->closeDialogHot == 3, footerH);
+                    g->closeDialogDown == 3 && g->closeDialogHot == 3, footerH, 0.0f, headerH);
 
-  // Header badge + title matching the app's Fluent header motif.
-  const D2D1_RECT_F badge =
-      D2D1::RectF(dlg.left + 22.0f, dlg.top + 20.0f, dlg.left + 50.0f, dlg.top + 48.0f);
-  fillRound(badge, kRadiusCtrl, g->theme.accentSubtle);
-  strokeRound(badge, kRadiusCtrl, 1.0f, g->theme.cardStroke);
-  drawIcon(IconKind::TrayMinimize, (badge.left + badge.right) * 0.5f,
-           (badge.top + badge.bottom) * 0.5f, 14.0f, g->theme.accent);
-
+  // Clean card-style header matching the main page's panel headers.
+  drawIcon(IconKind::TrayMinimize, dlg.left + 30.0f, dlg.top + headerH * 0.5f, 15.0f,
+           g->theme.accent);
   drawText(L"关闭表格识别工具", g->fmtDialogTitle,
-           D2D1::RectF(badge.right + 12.0f, dlg.top + 20.0f, dlg.right - 48.0f, dlg.top + 48.0f),
+           D2D1::RectF(dlg.left + 46.0f, dlg.top, dlg.right - 48.0f, dlg.top + headerH),
            g->theme.textPrimary);
 
   drawText(L"关闭主窗口时，是否最小化到系统托盘在后台继续运行？", g->fmtBody,
-           D2D1::RectF(dlg.left + 22.0f, dlg.top + 62.0f, dlg.right - 22.0f, dlg.top + 84.0f),
+           D2D1::RectF(dlg.left + 22.0f, dlg.top + headerH + 14.0f, dlg.right - 22.0f,
+                       dlg.top + headerH + 36.0f),
            g->theme.textSecondary);
 
-  // Recessed inline hint card with native keycap badges (matches Settings modal style).
-  const D2D1_RECT_F hintCard =
-      D2D1::RectF(dlg.left + 22.0f, dlg.top + 96.0f, dlg.right - 22.0f, dlg.top + 132.0f);
-  fillRound(hintCard, kRadiusCtrl, g->theme.cardFillSecondary);
-  strokeRound(hintCard, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+  // Inline hint card using the main page's crisp card-on-surface contrast.
+  const D2D1_RECT_F hintCard = D2D1::RectF(dlg.left + 22.0f, dlg.top + headerH + 46.0f,
+                                           dlg.right - 22.0f, dlg.top + headerH + 84.0f);
+  fillRound(hintCard, kRadiusInfoBar, g->theme.modalCardFill);
+  strokeRound(hintCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
   const float hintMidY = (hintCard.top + hintCard.bottom) * 0.5f;
   if (isGlobalHotkeyActive()) {
     const std::wstring prefix = L"后台按";
@@ -6180,14 +6150,14 @@ void paintCloseDialog() {
 void paintUpdateDialog() {
   if (!g->updateDialogOpen) return;
   const D2D1_RECT_F& dlg = g->updateDialogRect;
-  const float footerH = 66.0f;
+  const float headerH = 52.0f;
+  const float footerH = 58.0f;
 
   paintModalSurface(dlg, g->updateDialogCloseBtn, g->updateDialogHot == kUpdHitClose,
                     g->updateDialogDown == kUpdHitClose && g->updateDialogHot == kUpdHitClose,
-                    footerH);
+                    footerH, 0.0f, headerH);
 
-  // Header badge + title
-  D2D1_COLOR_F badgeBg = g->theme.accentSubtle;
+  // Clean card-style header matching the main page's panel headers.
   D2D1_COLOR_F badgeFg = g->theme.accent;
   IconKind badgeIcon = IconKind::GitHubUpdate;
   const wchar_t* titleText = L"检查更新";
@@ -6202,19 +6172,16 @@ void paintUpdateDialog() {
       titleText = L"正在下载更新";
       break;
     case UpdateDialogPhase::Ready:
-      badgeBg = g->theme.successBg;
       badgeFg = g->theme.successAccent;
       badgeIcon = IconKind::Check;
       titleText = L"新版本已准备就绪";
       break;
     case UpdateDialogPhase::UpToDate:
-      badgeBg = g->theme.successBg;
       badgeFg = g->theme.successAccent;
       badgeIcon = IconKind::Check;
       titleText = L"当前已是最新版本";
       break;
     case UpdateDialogPhase::Error:
-      badgeBg = g->theme.errorBg;
       badgeFg = g->theme.errorAccent;
       badgeIcon = IconKind::Info;
       titleText = L"更新遇到问题";
@@ -6223,22 +6190,16 @@ void paintUpdateDialog() {
       break;
   }
 
-  const D2D1_RECT_F badge =
-      D2D1::RectF(dlg.left + 22.0f, dlg.top + 20.0f, dlg.left + 50.0f, dlg.top + 48.0f);
-  fillRound(badge, kRadiusCtrl, badgeBg);
-  strokeRound(badge, kRadiusCtrl, 1.0f, g->theme.cardStroke);
-  drawIcon(badgeIcon, (badge.left + badge.right) * 0.5f, (badge.top + badge.bottom) * 0.5f, 14.5f,
-           badgeFg);
-
+  drawIcon(badgeIcon, dlg.left + 30.0f, dlg.top + headerH * 0.5f, 15.0f, badgeFg);
   drawText(titleText, g->fmtDialogTitle,
-           D2D1::RectF(badge.right + 12.0f, dlg.top + 20.0f, dlg.right - 48.0f, dlg.top + 48.0f),
+           D2D1::RectF(dlg.left + 46.0f, dlg.top, dlg.right - 48.0f, dlg.top + headerH),
            g->theme.textPrimary);
 
-  // Recessed version banner card
-  const D2D1_RECT_F verCard =
-      D2D1::RectF(dlg.left + 22.0f, dlg.top + 62.0f, dlg.right - 22.0f, dlg.top + 118.0f);
-  fillRound(verCard, kRadiusCtrl, g->theme.cardFillSecondary);
-  strokeRound(verCard, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+  // Version summary card using the main page's crisp card-on-surface contrast.
+  const D2D1_RECT_F verCard = D2D1::RectF(dlg.left + 22.0f, dlg.top + headerH + 14.0f,
+                                          dlg.right - 22.0f, dlg.top + headerH + 70.0f);
+  fillRound(verCard, kRadiusInfoBar, g->theme.modalCardFill);
+  strokeRound(verCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
   const std::wstring targetVer =
       !g->stagedUpdateVersion.empty() ? g->stagedUpdateVersion
@@ -6586,15 +6547,9 @@ void paintResultPopup() {
                 g->theme.accent);
     }
 
-    // Left 32x32 rounded icon tile.
+    // Clean inline icon matching the main page's sidebar action controls.
     const float midY = (r.top + r.bottom) * 0.5f;
-    const D2D1_RECT_F iconBox =
-        D2D1::RectF(r.left + 13.0f, midY - 16.0f, r.left + 45.0f, midY + 16.0f);
-    fillRound(iconBox, kRadiusCtrl, selected ? g->theme.accentSubtle : g->theme.ctrlFill);
-    strokeRound(iconBox, kRadiusCtrl, 1.0f,
-                selected ? g->theme.accentSubtle : g->theme.ctrlStroke);
-    drawIcon(opt.icon, (iconBox.left + iconBox.right) * 0.5f,
-             (iconBox.top + iconBox.bottom) * 0.5f, 14.0f,
+    drawIcon(opt.icon, r.left + 24.0f, midY, 15.0f,
              (selected || hot) ? g->theme.accent : g->theme.textSecondary);
 
     // Right keycap badge ("1", "2", "3").
@@ -6603,7 +6558,7 @@ void paintResultPopup() {
     paintKeycapRow({opt.shortcutKey}, keyX, midY, r.right - 8.0f, selected, false);
 
     // Two-line label & description.
-    const float textL = iconBox.right + 11.0f;
+    const float textL = r.left + 44.0f;
     const float textR = keyX - 10.0f;
     drawText(opt.title, selected ? g->fmtBodyStrong : g->fmtBody,
              D2D1::RectF(textL, r.top + 7.0f, textR, midY + 1.0f), g->theme.textPrimary);
@@ -6634,19 +6589,8 @@ void paintSettings() {
   const float contentR = R - 24.0f;
 
   paintModalSurface(d, g->settingsCloseBtn, g->settingsHot == kSetHitClose,
-                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose, 60.0f);
-
-  // Subtle recessed left navigation rail surface (clipped to modal top-left corner).
-  {
-    D2D1_COLOR_F railFill = g->dark ? rgba(31, 31, 33, 0.99f) : rgba(246, 246, 248, 0.99f);
-    g->dc->PushAxisAlignedClip(D2D1::RectF(L, T, navR, footerTop),
-                               D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    fillRound(d, kRadiusModal, railFill);
-    g->dc->PopAxisAlignedClip();
-    strokeRound(d, kRadiusModal, 1.0f, g->theme.flyoutStroke);
-    setBrush(g->theme.divider);
-    g->dc->DrawLine(D2D1::Point2F(navR, T + 1.0f), D2D1::Point2F(navR, footerTop), g->brush, 1.0f);
-  }
+                    g->settingsDown == kSetHitClose && g->settingsHot == kSetHitClose, 60.0f,
+                    navR - L);
 
   // Left navigation header & items (WinUI 3 NavigationView style).
   drawText(L"设置", g->fmtDialogTitle, D2D1::RectF(L + 22.0f, T + 16.0f, navR - 12.0f, T + 44.0f),
@@ -6687,51 +6631,51 @@ void paintSettings() {
              D2D1::RectF(nr.left + 36.0f, nr.top, nr.right - 8.0f, nr.bottom), fg);
   }
 
-  // Reusable WinUI 3 SettingsCard toggle row helper.
+  // Reusable SettingsCard toggle row matching the main page's card & toggle geometry.
   auto paintToggleCard = [&](const D2D1_RECT_F& r, int hitId, const wchar_t* title,
                              const wchar_t* subtitle, bool value) {
     const bool hot = (g->settingsHot == hitId);
     const bool down = hot && (g->settingsDown == hitId);
-    fillRound(r, kRadiusCtrl + 2.0f,
+    fillRound(r, kRadiusInfoBar,
               down ? g->theme.ctrlPressed
-                   : (hot ? g->theme.ctrlHover : g->theme.cardFillSecondary));
-    strokeRound(r, kRadiusCtrl + 2.0f, 1.0f, g->theme.cardStroke);
+                   : (hot ? g->theme.ctrlHover : g->theme.modalCardFill));
+    strokeRound(r, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
+    const float swW = kToggleSwitchW;
+    const float swH = kToggleSwitchH;
     const float swR = r.right - 14.0f;
-    const float swL = swR - 40.0f;
+    const float swL = swR - swW;
     const float swMidY = (r.top + r.bottom) * 0.5f;
-    const D2D1_RECT_F swTrack = D2D1::RectF(swL, swMidY - 10.0f, swR, swMidY + 10.0f);
+    const D2D1_RECT_F swTrack =
+        D2D1::RectF(swL, swMidY - swH * 0.5f, swR, swMidY + swH * 0.5f);
 
     drawText(title, g->fmtBodyStrong,
-             D2D1::RectF(r.left + 14.0f, r.top + 8.0f, swL - 54.0f, r.top + 28.0f),
+             D2D1::RectF(r.left + 14.0f, r.top + 8.0f, swL - 16.0f, r.top + 28.0f),
              g->theme.textPrimary);
     drawText(subtitle, g->fmtCaption,
-             D2D1::RectF(r.left + 14.0f, r.top + 29.0f, swL - 54.0f, r.bottom - 6.0f),
+             D2D1::RectF(r.left + 14.0f, r.top + 29.0f, swL - 16.0f, r.bottom - 6.0f),
              g->theme.textTertiary);
-    drawText(value ? L"已开启" : L"已关闭", g->fmtCaption,
-             D2D1::RectF(swL - 50.0f, r.top, swL - 8.0f, r.bottom),
-             value ? g->theme.accent : g->theme.textTertiary);
 
     if (value) {
-      fillRound(swTrack, 10.0f,
+      fillRound(swTrack, swH * 0.5f,
                 down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent));
       setBrush(g->theme.textOnAccent);
-      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swR - 10.0f, swMidY), 6.0f, 6.0f), g->brush);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swR - 9.0f, swMidY), 5.5f, 5.5f), g->brush);
     } else {
-      fillRound(swTrack, 10.0f,
+      fillRound(swTrack, swH * 0.5f,
                 down ? g->theme.ctrlPressed : (hot ? g->theme.ctrlHover : g->theme.ctrlFill));
-      strokeRound(swTrack, 10.0f, 1.0f, g->theme.ctrlStroke);
+      strokeRound(swTrack, swH * 0.5f, 1.0f, g->theme.ctrlStroke);
       setBrush(hot ? g->theme.textPrimary : g->theme.textSecondary);
-      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 10.0f, swMidY), 6.0f, 6.0f), g->brush);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 9.0f, swMidY), 5.5f, 5.5f), g->brush);
     }
   };
 
-  // Reusable WinUI 3 SettingsCard with 3-way segmented pill control.
+  // Reusable SettingsCard with 3-way segmented control matching the main page's chip motif.
   auto paintSegmentedCard = [&](const D2D1_RECT_F& card, const D2D1_RECT_F segs[3], int hitBase,
                                 const wchar_t* title, const wchar_t* subtitle,
                                 const wchar_t* labels[3], int selectedIdx) {
-    fillRound(card, kRadiusCtrl + 2.0f, g->theme.cardFillSecondary);
-    strokeRound(card, kRadiusCtrl + 2.0f, 1.0f, g->theme.cardStroke);
+    fillRound(card, kRadiusInfoBar, g->theme.modalCardFill);
+    strokeRound(card, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
     const float trackL = segs[0].left - 3.0f;
     const float trackR = segs[2].right + 3.0f;
@@ -6745,7 +6689,7 @@ void paintSettings() {
              D2D1::RectF(card.left + 14.0f, card.top + 32.0f, trackL - 12.0f, card.bottom - 8.0f),
              g->theme.textTertiary);
 
-    fillRound(track, kRadiusCtrl, g->dark ? rgba(20, 20, 22, 0.55f) : rgba(0, 0, 0, 0.045f));
+    fillRound(track, kRadiusCtrl, g->theme.segTrackFill);
     strokeRound(track, kRadiusCtrl, 1.0f, g->theme.cardStroke);
 
     for (int k = 0; k < 3; ++k) {
@@ -6753,9 +6697,12 @@ void paintSettings() {
       const bool hot = (g->settingsHot == hitBase + k);
       const bool down = hot && (g->settingsDown == hitBase + k);
       if (sel) {
-        fillRound(segs[k], kRadiusCtrl - 1.5f,
-                  down ? g->theme.accentPressed : (hot ? g->theme.accentHover : g->theme.accent));
-        drawText(labels[k], g->fmtCaptionWrapCenter, segs[k], g->theme.textOnAccent);
+        D2D1_COLOR_F bg = down ? g->theme.accentPressed : g->theme.accentSubtle;
+        fillRound(segs[k], kRadiusCtrl - 1.5f, bg);
+        strokeRound(segs[k], kRadiusCtrl - 1.5f, 1.0f,
+                    down ? g->theme.accentPressed : g->theme.accent);
+        drawText(labels[k], g->fmtCaptionWrapCenter, segs[k],
+                 down ? g->theme.textOnAccent : g->theme.accent);
       } else {
         if (hot) {
           fillRound(segs[k], kRadiusCtrl - 1.5f,
@@ -7014,8 +6961,104 @@ void paintSettings() {
                    g->settingsDown == kSetHitDone && g->settingsHot == kSetHitDone);
 }
 
+void paintInputModal() {
+  if (!g->inputModal.open) return;
+  const auto& m = g->inputModal;
+  const D2D1_RECT_F& dlg = m.rect;
+  const float headerH = 52.0f;
+  const float footerH = 58.0f;
+
+  paintModalSurface(dlg, m.closeBtn, m.hot == kInpHitClose,
+                    m.down == kInpHitClose && m.hot == kInpHitClose, footerH, 0.0f, headerH);
+
+  // Clean card-style header matching the main page's panel headers.
+  drawIcon(m.headerIcon, dlg.left + 30.0f, dlg.top + headerH * 0.5f, 15.0f, g->theme.accent);
+  drawText(m.title, g->fmtDialogTitle,
+           D2D1::RectF(dlg.left + 46.0f, dlg.top, dlg.right - 48.0f, dlg.top + headerH),
+           g->theme.textPrimary);
+
+  // Prompt message
+  drawText(m.message, g->fmtCellWrap,
+           D2D1::RectF(dlg.left + 22.0f, dlg.top + headerH + 12.0f, dlg.right - 22.0f,
+                       m.editRect.top - 8.0f),
+           g->theme.textSecondary);
+
+  // Fluent Edit field (mirrors main page's CtrlKind::Edit styling verbatim)
+  const D2D1_RECT_F& er = m.editRect;
+  const bool hasError = !m.errorMsg.empty();
+  fillRound(er, kRadiusCtrl, g->theme.ctrlFill);
+  strokeRound(er, kRadiusCtrl, 1.25f, hasError ? g->theme.errorAccent : g->theme.accent);
+
+  const bool hasReveal = m.revealable && !m.text.empty();
+  const float eyeW = hasReveal ? 30.0f : 0.0f;
+  const float pad = 10.0f;
+  const std::wstring shown = m.masked ? std::wstring(m.text.size(), L'\x25CF') : m.text;
+  const size_t caret = std::min<size_t>((size_t)std::max(0, m.caret), shown.size());
+  const float caretX = textWidth(shown.substr(0, caret), g->fmtBody);
+  const float textW = textWidth(shown, g->fmtBody);
+  const float viewW = std::max(1.0f, (er.right - er.left) - 2.0f * pad - eyeW);
+  const float offset =
+      textW > viewW ? std::clamp(caretX - viewW + 10.0f, 0.0f, textW - viewW) : 0.0f;
+
+  g->dc->PushAxisAlignedClip(D2D1::RectF(er.left, er.top, er.right - eyeW, er.bottom),
+                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  if (m.text.empty()) {
+    drawText(m.placeholder, g->fmtBody,
+             D2D1::RectF(er.left + pad, er.top, er.right - pad - eyeW, er.bottom),
+             g->theme.textTertiary);
+  } else {
+    if (m.selectAll) {
+      const float selR = std::min(er.right - pad - eyeW, er.left + pad - offset + textW + 2.0f);
+      fillRound(D2D1::RectF(er.left + pad - 2.0f, er.top + 6.0f, selR, er.bottom - 6.0f), 3.0f,
+                g->theme.accentSubtle);
+    }
+    drawText(shown, g->fmtBody,
+             D2D1::RectF(er.left + pad - offset, er.top, er.left + pad - offset + textW + 2.0f,
+                         er.bottom),
+             g->theme.textPrimary);
+  }
+  if (g->caretPhase && !m.selectAll) {
+    const float x = er.left + pad + caretX - offset;
+    const float caretPad = std::min(8.0f, (er.bottom - er.top) * 0.22f);
+    setBrush(g->theme.accent);
+    g->dc->DrawLine(D2D1::Point2F(x, er.top + caretPad), D2D1::Point2F(x, er.bottom - caretPad),
+                    g->brush, 1.0f);
+  }
+  g->dc->PopAxisAlignedClip();
+
+  if (hasReveal) {
+    const bool eyeHot = (m.hot == kInpHitReveal);
+    if (eyeHot) {
+      fillRound(m.revealRect, 4.0f,
+                m.down == kInpHitReveal ? g->theme.subtlePressed : g->theme.subtleHover);
+    }
+    drawIcon(m.masked ? IconKind::Eye : IconKind::EyeOff,
+             (m.revealRect.left + m.revealRect.right) * 0.5f,
+             (m.revealRect.top + m.revealRect.bottom) * 0.5f, 15.0f,
+             eyeHot ? g->theme.textPrimary : g->theme.textSecondary);
+  }
+
+  if (hasError) {
+    drawText(m.errorMsg, g->fmtCaption,
+             D2D1::RectF(dlg.left + 22.0f, er.bottom + 6.0f, dlg.right - 22.0f, er.bottom + 24.0f),
+             g->theme.errorAccent);
+  }
+
+  // Footer hint & action buttons
+  drawText(L"Esc 取消 · Enter 确认", g->fmtCaption,
+           D2D1::RectF(dlg.left + 22.0f, dlg.bottom - footerH, m.secondaryBtn.left - 12.0f,
+                       dlg.bottom),
+           g->theme.textTertiary);
+  paintModalButton(m.secondaryBtn, m.secondaryLabel.c_str(), false, m.hot == kInpHitSecondary,
+                   m.down == kInpHitSecondary && m.hot == kInpHitSecondary);
+  paintModalButton(m.primaryBtn, m.primaryLabel.c_str(), true, m.hot == kInpHitPrimary,
+                   m.down == kInpHitPrimary && m.hot == kInpHitPrimary);
+}
+
 void paintTooltip() {
-  if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->openCombo >= 0) return;
+  if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open ||
+      g->openCombo >= 0)
+    return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
   const Ctrl& c = g->controls[g->hotCtrl];
   if (!c.visible || c.tooltip.empty()) return;
@@ -7072,6 +7115,7 @@ void paint() {
   paintCloseDialog();
   paintUpdateDialog();
   paintSettings();
+  paintInputModal();
 
   HRESULT hr = g->dc->EndDraw();
   g->dc->SetTarget(nullptr);
@@ -7125,6 +7169,17 @@ int hitCloseDialogButton(float x, float y) {
   if (ptInRect(g->closeDialogExitBtn, x, y)) return 2;
   if (ptInRect(g->closeDialogMinBtn, x, y)) return 1;
   return 0;
+}
+
+int hitInputModalElement(float x, float y) {
+  if (!g->inputModal.open) return kInpHitNone;
+  const auto& m = g->inputModal;
+  if (ptInRect(m.closeBtn, x, y)) return kInpHitClose;
+  if (ptInRect(m.primaryBtn, x, y)) return kInpHitPrimary;
+  if (ptInRect(m.secondaryBtn, x, y)) return kInpHitSecondary;
+  if (m.revealable && !m.text.empty() && ptInRect(m.revealRect, x, y)) return kInpHitReveal;
+  if (ptInRect(m.editRect, x, y)) return kInpHitEdit;
+  return kInpHitNone;
 }
 
 int hitUpdateDialogElement(float x, float y) {
@@ -7263,11 +7318,27 @@ void applyBackdrop() {
   g->micaActive = SUCCEEDED(hr);
 }
 
+void applyWin32DarkMenuTheme(bool dark) {
+  HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+  if (!ux) ux = LoadLibraryW(L"uxtheme.dll");
+  if (!ux) return;
+  using SetPreferredAppModeFn = int(WINAPI*)(int);
+  using FlushMenuThemesFn = void(WINAPI*)();
+  auto setMode =
+      reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
+  auto flushMenus =
+      reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(ux, MAKEINTRESOURCEA(136)));
+  // PreferredAppMode: 2 = ForceDark, 3 = ForceLight (Windows 10 1903+ / Windows 11).
+  if (setMode) setMode(dark ? 2 : 3);
+  if (flushMenus) flushMenus();
+}
+
 void applyTheme(bool followSystem) {
   if (followSystem && !g->manualThemeOverride) {
     g->dark = systemUsesDarkMode();
   }
   g->theme = buildTheme(g->dark);
+  applyWin32DarkMenuTheme(g->dark);
   applyBackdrop();
   syncControlStates();
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -8005,6 +8076,7 @@ void showTrayBalloon(const std::wstring& title, const std::wstring& msg) {
 }
 
 void showTrayMenu() {
+  applyWin32DarkMenuTheme(g->dark);
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
@@ -8955,6 +9027,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLOSE:
       // Never destroy directly: if a modal is open close it first, else follow closeAction.
+      if (g->inputModal.open) {
+        cancelInputModal();
+        return 0;
+      }
       if (g->settingsOpen) {
         closeSettings();
         return 0;
@@ -9094,7 +9170,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen)
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
         return HTCLIENT;  // modal: no drag / resize
 
       if (!IsZoomed(hwnd)) {
@@ -9198,6 +9274,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
+      if (g->inputModal.open) {
+        int h = hitInputModalElement(dp.x, dp.y);
+        if (h != g->inputModal.hot) {
+          g->inputModal.hot = h;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (g->closeDialogOpen) {
         int h = hitCloseDialogButton(dp.x, dp.y);
         if (h != g->closeDialogHot) {
@@ -9344,6 +9428,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSELEAVE: {
       g->trackingMouse = false;
       bool dirty = false;
+      if (g->inputModal.open && g->inputModal.hot != kInpHitNone) {
+        g->inputModal.hot = kInpHitNone;
+        dirty = true;
+      }
       if (g->hotCtrl >= 0 && g->hotCtrl < (int)g->controls.size()) {
         g->controls[g->hotCtrl].hot = false;
         g->hotCtrl = -1;
@@ -9380,6 +9468,44 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       D2D1_POINT_2F dp = clientPxToDip(pt);
       SetCapture(hwnd);
 
+      if (g->inputModal.open) {
+        auto& m = g->inputModal;
+        int b = hitInputModalElement(dp.x, dp.y);
+        if (b == kInpHitEdit) {
+          m.selectAll = false;
+          const std::wstring shown = m.masked ? std::wstring(m.text.size(), L'\x25CF') : m.text;
+          const float eyeW = (m.revealable && !m.text.empty()) ? 30.0f : 0.0f;
+          const float pad = 10.0f;
+          const size_t curCaret = std::min<size_t>((size_t)std::max(0, m.caret), shown.size());
+          const float curCaretX = textWidth(shown.substr(0, curCaret), g->fmtBody);
+          const float textW = textWidth(shown, g->fmtBody);
+          const float viewW = std::max(1.0f, (m.editRect.right - m.editRect.left) - 2.0f * pad - eyeW);
+          const float scrollOff =
+              textW > viewW ? std::clamp(curCaretX - viewW + 10.0f, 0.0f, textW - viewW) : 0.0f;
+          const float relX = dp.x - (m.editRect.left + pad) + scrollOff;
+          int bestPos = (int)shown.size();
+          float bestDist = 1e9f;
+          for (int k = 0; k <= (int)shown.size(); ++k) {
+            float d = std::fabs(textWidth(shown.substr(0, (size_t)k), g->fmtBody) - relX);
+            if (d < bestDist) {
+              bestDist = d;
+              bestPos = k;
+            }
+          }
+          m.caret = bestPos;
+          g->caretPhase = true;
+          m.down = kInpHitEdit;
+          m.hot = kInpHitEdit;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (b != kInpHitNone) {
+          m.down = b;
+          m.hot = b;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (!ptInRect(m.rect, dp.x, dp.y)) {
+          cancelInputModal();
+        }
+        return 0;
+      }
       if (g->closeDialogOpen) {
         int b = hitCloseDialogButton(dp.x, dp.y);
         if (b) {
@@ -9547,6 +9673,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONDBLCLK: {
+      if (g->inputModal.open) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        if (ptInRect(g->inputModal.editRect, dp.x, dp.y) && !g->inputModal.text.empty()) {
+          g->inputModal.selectAll = true;
+          g->inputModal.caret = (int)g->inputModal.text.size();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -9578,6 +9714,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONUP: {
+      if (g->inputModal.open) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        auto& m = g->inputModal;
+        int b = hitInputModalElement(dp.x, dp.y);
+        int down = m.down;
+        m.down = kInpHitNone;
+        ReleaseCapture();
+        if (b != kInpHitNone && b == down) {
+          if (b == kInpHitClose || b == kInpHitSecondary) {
+            cancelInputModal();
+          } else if (b == kInpHitPrimary) {
+            confirmInputModal();
+          } else if (b == kInpHitReveal) {
+            m.masked = !m.masked;
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g->closeDialogOpen) {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -9759,7 +9915,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_MOUSEWHEEL: {
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen) return 0;
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+        return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -9795,6 +9952,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_CHAR: {
+      if (g->inputModal.open) {
+        auto& m = g->inputModal;
+        wchar_t ch = (wchar_t)wParam;
+        bool acceptChar = m.numericOnly ? (ch >= L'0' && ch <= L'9')
+                                        : (ch >= 0x20 && ch != 0x7F);
+        if (acceptChar) {
+          if (m.selectAll) {
+            m.text.clear();
+            m.caret = 0;
+            m.selectAll = false;
+          }
+          m.text.insert((size_t)std::clamp(m.caret, 0, (int)m.text.size()), 1, ch);
+          m.caret = std::min((int)m.text.size(), m.caret + 1);
+          if (!m.errorMsg.empty()) {
+            m.errorMsg.clear();
+            layoutModals();
+          }
+          g->caretPhase = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
           g->controls[g->focusEdit].enabled) {
         Ctrl& e = g->controls[g->focusEdit];
@@ -9851,6 +10030,94 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_SYSKEYDOWN:
     case WM_KEYDOWN: {
+      if (g->inputModal.open) {
+        auto& m = g->inputModal;
+        bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wParam == VK_ESCAPE) {
+          cancelInputModal();
+          return 0;
+        }
+        if (wParam == VK_RETURN) {
+          confirmInputModal();
+          return 0;
+        }
+        if (msg == WM_SYSKEYDOWN) return 0;
+        bool edited = false;
+        if (wParam == VK_BACK) {
+          if (m.selectAll) {
+            m.text.clear();
+            m.caret = 0;
+            m.selectAll = false;
+            edited = true;
+          } else if (m.caret > 0) {
+            m.text.erase((size_t)(m.caret - 1), 1);
+            m.caret--;
+            edited = true;
+          }
+        } else if (wParam == VK_DELETE) {
+          if (m.selectAll) {
+            m.text.clear();
+            m.caret = 0;
+            m.selectAll = false;
+            edited = true;
+          } else if (m.caret < (int)m.text.size()) {
+            m.text.erase((size_t)m.caret, 1);
+            edited = true;
+          }
+        } else if (wParam == VK_LEFT) {
+          m.selectAll = false;
+          if (m.caret > 0) m.caret--;
+        } else if (wParam == VK_RIGHT) {
+          m.selectAll = false;
+          if (m.caret < (int)m.text.size()) m.caret++;
+        } else if (wParam == VK_HOME) {
+          m.selectAll = false;
+          m.caret = 0;
+        } else if (wParam == VK_END) {
+          m.selectAll = false;
+          m.caret = (int)m.text.size();
+        } else if (ctrlDown && wParam == 'A') {
+          m.selectAll = !m.text.empty();
+          m.caret = (int)m.text.size();
+        } else if (ctrlDown && wParam == 'C') {
+          if (!m.masked && !m.text.empty()) copyTextToClipboard(m.text);
+        } else if (ctrlDown && wParam == 'V') {
+          std::wstring clip;
+          if (OpenClipboard(hwnd)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+              if (auto* p = (const wchar_t*)GlobalLock(h)) {
+                clip = p;
+                GlobalUnlock(h);
+              }
+            }
+            CloseClipboard();
+          }
+          if (!clip.empty()) {
+            if (m.selectAll) {
+              m.text.clear();
+              m.caret = 0;
+              m.selectAll = false;
+            }
+            for (wchar_t ch : clip) {
+              bool ok = m.numericOnly ? (ch >= L'0' && ch <= L'9')
+                                      : (ch >= 0x20 && ch != 0x7F);
+              if (ok) {
+                m.text.insert((size_t)std::clamp(m.caret, 0, (int)m.text.size()), 1, ch);
+                m.caret++;
+                edited = true;
+              }
+            }
+          }
+        }
+        if (edited && !m.errorMsg.empty()) {
+          m.errorMsg.clear();
+          layoutModals();
+        }
+        m.caret = std::clamp(m.caret, 0, (int)m.text.size());
+        g->caretPhase = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g->closeDialogOpen) {
         if (wParam == VK_ESCAPE) {
           g->closeDialogOpen = false;
@@ -10140,6 +10407,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_SETCURSOR: {
+      if (g->inputModal.open) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        int h = hitInputModalElement(dp.x, dp.y);
+        LPCWSTR cur = (h == kInpHitEdit)
+                          ? IDC_IBEAM
+                          : (h != kInpHitNone ? IDC_HAND : IDC_ARROW);
+        SetCursor(LoadCursorW(nullptr, cur));
+        return TRUE;
+      }
       if (g->closeDialogOpen) {
         POINT pt{};
         GetCursorPos(&pt);
@@ -10377,7 +10656,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // Show the update dialog immediately on manual check, or on startup check when the
         // main window is visible and the user is not in another modal or active recognition.
         const bool canAutoPrompt = IsWindowVisible(hwnd) && !IsIconic(hwnd) && !g->settingsOpen &&
-                                   !g->closeDialogOpen && !g->resultPopupOpen && !g->busy;
+                                   !g->closeDialogOpen && !g->inputModal.open &&
+                                   !g->resultPopupOpen && !g->busy;
         if (manual || g->updateDialogOpen || canAutoPrompt) {
           openUpdateDialog();
         }
