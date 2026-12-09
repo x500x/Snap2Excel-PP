@@ -79,11 +79,15 @@ if (HAS_NATIVE_LLAMA)
   target_link_libraries(table_rec_core PUBLIC llama mtmd ggml)
 endif()
 
-# Command-line tool. resources/app.rc gives the console exe the same icon as the GUI
-# (Windows uses the exe's embedded icon for its console window, taskbar and Explorer).
-add_executable(table_rec src/main.cpp resources/app.rc)
+# Command-line tool. resources/app.rc gives the console exe the same icon and embedded
+# models.json manifest as the GUI, enabling on-demand MinerU VLM / Paddle model downloads.
+add_executable(table_rec
+  src/main.cpp src/model_fetch.cpp src/mirror_fetch.cpp
+  third_party/miniz/miniz.c third_party/microtar/microtar.c
+  resources/app.rc)
 set_target_properties(table_rec PROPERTIES OUTPUT_NAME "Snap2Excel-PP-cli")
-target_link_libraries(table_rec PRIVATE table_rec_core)
+target_compile_definitions(table_rec PRIVATE NOMINMAX)
+target_link_libraries(table_rec PRIVATE table_rec_core crypt32)
 
 # Win32 + Direct2D GUI. app.rc embeds resources/app.ico (icon) and resources/models.json
 # (the on-demand model downloader manifest).

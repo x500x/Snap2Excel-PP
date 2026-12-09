@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "url_template": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/{name}_infer.tar",
   "models": [
     {
@@ -144,5 +144,63 @@
       "sha256": "6f0a78b0444fb0e50f7762a78c15ca38df6402b814558ef00dbcb1f5fc2a5a3d",
       "default": true
     }
-  ]
+  ],
+  "vlm": {
+    "dir": "MinerU2.5-Pro-1.2B",
+    "sources": [
+      {
+        "id": "modelscope",
+        "display": "ModelScope（中国大陆优先）",
+        "files": [
+          {
+            "name": "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
+            "display": "MinerU2.5-Pro 主模型 (Q8_0)",
+            "size": 531066496,
+            "sha256": "3f3523429c880d675c0330cb3de78240452bc40a961d037e24f91ab8488f03e7",
+            "urls": [
+              "https://www.modelscope.cn/api/v1/models/jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"
+            ]
+          },
+          {
+            "name": "mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
+            "display": "MinerU2.5-Pro 视觉投影 (mmproj Q8_0)",
+            "size": 709409600,
+            "sha256": "b6c08ab50352677f7396af45ee60682f353f55488e26911d8154bfc37514d3f8",
+            "urls": [
+              "https://www.modelscope.cn/api/v1/models/jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
+              "https://hf-mirror.com/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf",
+              "https://huggingface.co/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "hf-mirror",
+        "display": "HF-Mirror / Hugging Face（备用）",
+        "files": [
+          {
+            "name": "MinerU2.5-Pro-2605-1.2B.Q4_K_M.gguf",
+            "display": "MinerU2.5-Pro 主模型 (Q4_K_M)",
+            "size": 397806688,
+            "sha256": "0ac4be81e1c51084422861f3c9aba48a57246c044169d0e3e6ec2d61d8f0145d",
+            "urls": [
+              "https://hf-mirror.com/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.Q4_K_M.gguf",
+              "https://huggingface.co/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.Q4_K_M.gguf"
+            ]
+          },
+          {
+            "name": "MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf",
+            "display": "MinerU2.5-Pro 视觉投影 (mmproj Q8_0)",
+            "size": 709409600,
+            "sha256": "b6c08ab50352677f7396af45ee60682f353f55488e26911d8154bfc37514d3f8",
+            "urls": [
+              "https://hf-mirror.com/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf",
+              "https://huggingface.co/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf",
+              "https://www.modelscope.cn/api/v1/models/jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }

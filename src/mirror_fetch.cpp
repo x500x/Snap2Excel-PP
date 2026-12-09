@@ -212,6 +212,88 @@ bool queryHeaderString(HINTERNET request, DWORD level, LPCWSTR name, std::wstrin
   return true;
 }
 
+bool resolveRedirectUrl(const std::wstring& baseUrl, const std::wstring& location,
+                        std::wstring& outUrl) {
+  if (location.empty()) return false;
+  if (location.rfind(L"https://", 0) == 0) {
+    outUrl = location;
+    return true;
+  }
+  if (location.rfind(L"http://", 0) == 0) {
+    // Disallow HTTPS -> HTTP downgrade.
+    if (baseUrl.rfind(L"https://", 0) == 0) return false;
+    outUrl = location;
+    return true;
+  }
+  URL_COMPONENTS base{};
+  base.dwStructSize = sizeof(base);
+  base.dwSchemeLength = base.dwHostNameLength = base.dwUrlPathLength =
+      base.dwExtraInfoLength = (DWORD)-1;
+  if (!WinHttpCrackUrl(baseUrl.c_str(), (DWORD)baseUrl.size(), 0, &base)) return false;
+  const std::wstring scheme(base.lpszScheme, base.dwSchemeLength);
+  const std::wstring host(base.lpszHostName, base.dwHostNameLength);
+  const bool defaultPort = (base.nScheme == INTERNET_SCHEME_HTTPS && base.nPort == 443) ||
+                           (base.nScheme == INTERNET_SCHEME_HTTP && base.nPort == 80);
+  const std::wstring origin =
+      scheme + L"://" + host + (defaultPort ? L"" : (L":" + std::to_wstring(base.nPort)));
+  if (location.rfind(L"//", 0) == 0) {
+    outUrl = scheme + L":" + location;
+    return true;
+  }
+  if (location[0] == L'/') {
+    outUrl = origin + location;
+    return true;
+  }
+  std::wstring basePath(base.lpszUrlPath, base.dwUrlPathLength);
+  const size_t slash = basePath.find_last_of(L'/');
+  const std::wstring dir = slash == std::wstring::npos ? L"/" : basePath.substr(0, slash + 1);
+  outUrl = origin + dir + location;
+  return true;
+}
+
+// Open, send, and receive a GET request, manually following HTTP 308 (Permanent Redirect)
+// in addition to WinHTTP's built-in 301/302/307 handling. Mirrors like hf-mirror.com emit
+// 308, which older Windows 10 WinHTTP builds do not follow automatically.
+bool sendGetFollowRedirects(HttpRequest& handles, const std::wstring& initialUrl,
+                            TimeoutMode mode, const std::wstring& extraHeaders,
+                            DWORD& outStatus, std::wstring& error) {
+  std::wstring currentUrl = initialUrl;
+  outStatus = 0;
+  for (int hop = 0; hop < 6; ++hop) {
+    HttpRequest attempt;
+    if (!openRequest(attempt, currentUrl, mode, error)) return false;
+    if (!extraHeaders.empty()) {
+      WinHttpAddRequestHeaders(attempt.request, extraHeaders.c_str(), (DWORD)-1L,
+                               WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+    if (!WinHttpSendRequest(attempt.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(attempt.request, nullptr)) {
+      error = L"下载请求失败（网络错误）";
+      return false;
+    }
+    const DWORD status = queryStatus(attempt.request);
+    if (status == 308 || status == 307 || status == 302 || status == 301) {
+      std::wstring location;
+      std::wstring nextUrl;
+      if (queryHeaderString(attempt.request, WINHTTP_QUERY_LOCATION,
+                            WINHTTP_HEADER_NAME_BY_INDEX, location) &&
+          resolveRedirectUrl(currentUrl, location, nextUrl)) {
+        currentUrl = std::move(nextUrl);
+        continue;
+      }
+    }
+    handles.session = attempt.session;
+    handles.connect = attempt.connect;
+    handles.request = attempt.request;
+    attempt.session = attempt.connect = attempt.request = nullptr;
+    outStatus = status;
+    return true;
+  }
+  error = L"重定向次数过多";
+  return false;
+}
+
 long long queryContentLength(HINTERNET request) {
   std::wstring text;
   if (!queryHeaderString(request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
@@ -265,25 +347,20 @@ bool httpDownloadDirect(const std::wstring& url, const std::wstring& destPath,
                         const std::atomic<bool>* cancel,
                         const std::function<void(int)>& onPct, std::wstring& error,
                         bool quick, bool resumable) {
-  HttpRequest handles;
-  if (!openRequest(handles, url, quick ? TimeoutMode::Quick : TimeoutMode::Bulk, error))
-    return false;
-
   long long resumeFrom = 0;
   if (resumable) {
     long long size = 0;
     if (fileSizeOf(destPath, size)) resumeFrom = size;
   }
+  std::wstring rangeHeader;
   if (resumeFrom > 0) {
-    const std::wstring range = L"Range: bytes=" + std::to_wstring(resumeFrom) + L"-\r\n";
-    WinHttpAddRequestHeaders(handles.request, range.c_str(), (DWORD)-1L,
-                             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    rangeHeader = L"Range: bytes=" + std::to_wstring(resumeFrom) + L"-\r\n";
   }
 
-  const bool sent = WinHttpSendRequest(handles.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                    WinHttpReceiveResponse(handles.request, nullptr);
-  const DWORD status = sent ? queryStatus(handles.request) : 0;
+  HttpRequest handles;
+  DWORD status = 0;
+  const bool sent = sendGetFollowRedirects(
+      handles, url, quick ? TimeoutMode::Quick : TimeoutMode::Bulk, rangeHeader, status, error);
   const bool partial = resumeFrom > 0 && status == 206;
   if (sent && status == 416) {
     // The partial file is already at least as long as the remote one. Report success and
@@ -581,26 +658,18 @@ ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* stop,
     result.error = L"已取消";
     return result;
   }
+  const std::wstring range =
+      L"Range: bytes=0-" + std::to_wstring(probeLength - 1) + L"\r\n";
   HttpRequest handles;
-  if (!openRequest(handles, url, TimeoutMode::Probe, result.error)) return result;
+  DWORD status = 0;
+  const Clock::time_point start = Clock::now();
+  if (!sendGetFollowRedirects(handles, url, TimeoutMode::Probe, range, status, result.error)) {
+    return result;
+  }
   if (stop && stop->load()) {
     result.error = L"已取消";
     return result;
   }
-
-  const std::wstring range =
-      L"Range: bytes=0-" + std::to_wstring(probeLength - 1) + L"\r\n";
-  WinHttpAddRequestHeaders(handles.request, range.c_str(), (DWORD)-1L,
-                           WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-  const Clock::time_point start = Clock::now();
-  if (!WinHttpSendRequest(handles.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-      !WinHttpReceiveResponse(handles.request, nullptr)) {
-    result.error = L"下载请求失败（网络错误）";
-    return result;
-  }
-
-  const DWORD status = queryStatus(handles.request);
   if (status == 206) {
     result.ranged = true;
     std::wstring contentRange;
@@ -727,20 +796,13 @@ bool fetchRange(const std::wstring& url, long long begin, long long end,
   const long long from = begin + existing;
   if (from > end) return true;
 
-  HttpRequest handles;
-  if (!openRequest(handles, url, TimeoutMode::Bulk, error)) return false;
   const std::wstring range =
       L"Range: bytes=" + std::to_wstring(from) + L"-" + std::to_wstring(end) + L"\r\n";
-  WinHttpAddRequestHeaders(handles.request, range.c_str(), (DWORD)-1L,
-                           WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-  if (!WinHttpSendRequest(handles.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-      !WinHttpReceiveResponse(handles.request, nullptr)) {
-    error = L"下载请求失败（网络错误）";
+  HttpRequest handles;
+  DWORD status = 0;
+  if (!sendGetFollowRedirects(handles, url, TimeoutMode::Bulk, range, status, error)) {
     return false;
   }
-
-  const DWORD status = queryStatus(handles.request);
   if (status == 416) {
     // Already at the end of the range. Anything else means the server rejected it.
     return existing == end - begin + 1;
@@ -1035,18 +1097,16 @@ bool downloadSegmented(const std::wstring& destPath, long long total,
   return true;
 }
 
-}  // namespace
-
-bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPath,
-                             const std::atomic<bool>* cancel,
-                             const std::function<void(int)>& onPct, std::wstring& error,
-                             bool quick, bool resumable) {
+bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
+                                   const std::wstring& destPath,
+                                   const std::atomic<bool>* cancel,
+                                   const std::function<void(int)>& onPct, std::wstring& error,
+                                   bool resumable) {
   error.clear();
-  if (!isGithubDownloadUrl(url))
-    return httpDownloadDirect(url, destPath, cancel, onPct, error, quick, resumable);
-
-  const std::vector<Candidate> candidates = candidatesFor(url);
-  if (quick) return downloadTrusted(candidates, destPath, cancel, error);
+  if (candidates.empty()) {
+    error = L"未配置下载地址";
+    return false;
+  }
   if (onPct) onPct(-1);
 
   // Probe every candidate with a real slice of the target file. Each probe measures
@@ -1180,6 +1240,59 @@ bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPa
       return false;
     }
     lastError = directError;
+  }
+  error = lastError.empty() ? L"下载失败" : lastError;
+  return false;
+}
+
+}  // namespace
+
+bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPath,
+                             const std::atomic<bool>* cancel,
+                             const std::function<void(int)>& onPct, std::wstring& error,
+                             bool quick, bool resumable) {
+  error.clear();
+  if (!isGithubDownloadUrl(url))
+    return httpDownloadDirect(url, destPath, cancel, onPct, error, quick, resumable);
+
+  const std::vector<Candidate> candidates = candidatesFor(url);
+  if (quick) return downloadTrusted(candidates, destPath, cancel, error);
+  return downloadAcceleratedCandidates(candidates, destPath, cancel, onPct, error, resumable);
+}
+
+bool httpDownloadFromCandidates(const std::vector<std::wstring>& urls,
+                                const std::wstring& destPath,
+                                const std::atomic<bool>* cancel,
+                                const std::function<void(int)>& onPct, std::wstring& error,
+                                bool resumable) {
+  error.clear();
+  std::vector<Candidate> candidates;
+  candidates.reserve(urls.size());
+  for (const auto& u : urls) {
+    if (!u.empty()) candidates.push_back({u});
+  }
+  if (candidates.empty()) {
+    error = L"未配置下载地址";
+    return false;
+  }
+  if (downloadAcceleratedCandidates(candidates, destPath, cancel, onPct, error, resumable))
+    return true;
+  if (cancel && cancel->load()) return false;
+
+  // On slow/high-latency links the 3-second 256 KiB probe may time out even though a
+  // normal bulk stream would succeed. Try each candidate directly in priority order.
+  std::wstring lastError = error;
+  for (const Candidate& c : candidates) {
+    std::wstring directError;
+    if (httpDownloadDirect(c.url, destPath, cancel, onPct, directError, false, resumable)) {
+      removePartFiles(destPath);
+      return true;
+    }
+    if (cancel && cancel->load()) {
+      error = L"已取消";
+      return false;
+    }
+    if (!directError.empty()) lastError = directError;
   }
   error = lastError.empty() ? L"下载失败" : lastError;
   return false;

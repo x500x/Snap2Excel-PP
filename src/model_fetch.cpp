@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // Archive extraction is done in-process: model packages are uncompressed ustar tars and
@@ -374,7 +375,9 @@ std::wstring joinPath(const std::wstring& a, const std::string& b) {
 }
 
 std::string readResourceText(int id) {
-  HRSRC hrs = FindResourceW(nullptr, MAKEINTRESOURCEW((WORD)id), RT_RCDATA);
+  // RT_RCDATA is the integer resource type 10; spell it wide so this compiles in both the
+  // Unicode GUI and the narrow CLI translation unit.
+  HRSRC hrs = FindResourceW(nullptr, MAKEINTRESOURCEW((WORD)id), MAKEINTRESOURCEW(10));
   if (!hrs) return {};
   DWORD size = SizeofResource(nullptr, hrs);
   HGLOBAL hg = LoadResource(nullptr, hrs);
@@ -569,6 +572,37 @@ bool parseModelCatalogJson(const std::string& text, ModelCatalog& out) {
       s.sha256 = m.value("sha256", std::string());
       if (s.id.empty()) return false;
       c.models.push_back(std::move(s));
+    }
+    if (j.contains("vlm") && j["vlm"].is_object()) {
+      const auto& vj = j["vlm"];
+      VlmCatalog vlm;
+      vlm.dir = vj.value("dir", std::string("MinerU2.5-Pro-1.2B"));
+      if (vlm.dir.empty()) vlm.dir = "MinerU2.5-Pro-1.2B";
+      if (vj.contains("sources") && vj["sources"].is_array()) {
+        for (const auto& sj : vj["sources"]) {
+          if (!sj.is_object() || !sj.contains("files") || !sj["files"].is_array()) continue;
+          VlmSourceSpec src;
+          src.id = sj.value("id", std::string());
+          src.display = sj.value("display", src.id);
+          for (const auto& fj : sj["files"]) {
+            if (!fj.is_object()) continue;
+            VlmFileSpec f;
+            f.name = fj.value("name", std::string());
+            f.display = fj.value("display", f.name);
+            f.size = fj.value("size", (long long)0);
+            f.sha256 = normalizeSha256Hex(fj.value("sha256", std::string()));
+            if (fj.contains("urls") && fj["urls"].is_array()) {
+              for (const auto& uj : fj["urls"]) {
+                if (uj.is_string() && !uj.get<std::string>().empty())
+                  f.urls.push_back(uj.get<std::string>());
+              }
+            }
+            if (!f.name.empty() && !f.urls.empty()) src.files.push_back(std::move(f));
+          }
+          if (!src.files.empty()) vlm.sources.push_back(std::move(src));
+        }
+      }
+      if (!vlm.sources.empty()) c.vlm = std::move(vlm);
     }
     out = std::move(c);
     return true;
@@ -1097,6 +1131,174 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
     }
   }
   return true;
+}
+
+bool isVlmModelId(const ModelCatalog& cat, const std::string& id) {
+  if (id.empty()) return false;
+  if (!cat.vlm.dir.empty() && iequalsAscii(id, cat.vlm.dir)) return true;
+  return iequalsAscii(id, "MinerU2.5-Pro-1.2B") || iequalsAscii(id, "mineru-vlm");
+}
+
+namespace {
+
+void cleanupDownloadArtifacts(const std::wstring& path) {
+  DeleteFileW(path.c_str());
+  DeleteFileW((path + L".parts").c_str());
+  DeleteFileW((path + L".assembling").c_str());
+  const size_t slash = path.find_last_of(L"\\/");
+  const std::wstring dir = slash == std::wstring::npos ? L"." : path.substr(0, slash);
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((path + L".part*").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+}
+
+std::vector<std::wstring> buildVlmCandidateUrls(const std::vector<std::string>& rawUrls) {
+  std::vector<std::wstring> out;
+  auto addUnique = [&out](const std::wstring& u) {
+    if (u.empty()) return;
+    if (std::find(out.begin(), out.end(), u) == out.end()) out.push_back(u);
+  };
+
+  std::string hfEndpoint;
+  if (const char* env = std::getenv("HF_ENDPOINT")) {
+    hfEndpoint = env;
+    while (!hfEndpoint.empty() && (hfEndpoint.back() == '/' || hfEndpoint.back() == ' '))
+      hfEndpoint.pop_back();
+  }
+  const std::string kHfPrefix = "https://huggingface.co/";
+  if (!hfEndpoint.empty()) {
+    for (const std::string& u : rawUrls) {
+      if (u.rfind(kHfPrefix, 0) == 0) {
+        addUnique(widen(hfEndpoint + "/" + u.substr(kHfPrefix.size())));
+      }
+    }
+  }
+  for (const std::string& u : rawUrls) addUnique(widen(u));
+  return out;
+}
+
+bool vlmFileVerified(const std::wstring& path, const VlmFileSpec& spec) {
+  long long sz = 0;
+  if (!fileSizeOf(path, sz) || sz <= 0) return false;
+  if (spec.size > 0 && sz != spec.size) return false;
+  if (!spec.sha256.empty()) {
+    bool ok = false;
+    const std::string h = sha256Hex(path, ok);
+    if (!ok || !iequalsAscii(h, spec.sha256)) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ensureVlmModels(const VlmCatalog& vlm, const std::wstring& modelsDir,
+                     const FetchProgress& progress, const std::atomic<bool>* cancel,
+                     std::wstring& error) {
+  error.clear();
+  if (vlm.sources.empty()) {
+    error = L"内置模型清单未配置 MinerU VLM 下载源";
+    return false;
+  }
+  CreateDirectoryW(modelsDir.c_str(), nullptr);
+  const std::wstring targetDir = joinPath(modelsDir, vlm.dir.empty() ? "MinerU2.5-Pro-1.2B" : vlm.dir);
+  CreateDirectoryW(targetDir.c_str(), nullptr);
+
+  std::wstring lastError;
+  for (size_t si = 0; si < vlm.sources.size(); ++si) {
+    if (cancel && cancel->load()) {
+      error = L"已取消";
+      return false;
+    }
+    const VlmSourceSpec& source = vlm.sources[si];
+    const size_t totalFiles = source.files.size();
+    bool sourceOk = true;
+
+    for (size_t fi = 0; fi < totalFiles; ++fi) {
+      if (cancel && cancel->load()) {
+        error = L"已取消";
+        return false;
+      }
+      const VlmFileSpec& file = source.files[fi];
+      const std::wstring finalPath = joinPath(targetDir, file.name);
+      const std::wstring stagePath = finalPath + L".download";
+      const std::wstring rawLabel = widen(file.display.empty() ? file.name : file.display);
+      const std::wstring label =
+          totalFiles > 1
+              ? (L"(" + std::to_wstring(fi + 1) + L"/" + std::to_wstring(totalFiles) + L") " +
+                 rawLabel)
+              : rawLabel;
+
+      // Reuse already-installed verified file.
+      if (vlmFileVerified(finalPath, file)) continue;
+
+      const std::vector<std::wstring> candidateUrls = buildVlmCandidateUrls(file.urls);
+      bool fileOk = false;
+      bool retriedFromZero = false;
+      for (;;) {
+        if (cancel && cancel->load()) {
+          error = L"已取消";
+          return false;
+        }
+        if (progress) progress(-1, L"正在连接国内节点下载 " + label + L"…");
+        std::wstring dlError;
+        const bool ok = httpDownloadFromCandidates(
+            candidateUrls, stagePath, cancel,
+            [&progress, &label](int pct) {
+              if (progress && pct >= 0) progress(pct, L"正在下载 " + label);
+            },
+            dlError, /*resumable=*/true);
+        if (!ok) {
+          if (cancel && cancel->load()) {
+            error = L"已取消";
+            return false;
+          }
+          lastError = dlError.empty() ? (L"下载失败：" + label) : dlError;
+          break;
+        }
+
+        if (progress) progress(-1, L"正在校验 " + label + L" …");
+        long long got = 0;
+        const bool sizeOk =
+            file.size <= 0 || (fileSizeOf(stagePath, got) && got == file.size);
+        bool hashOk = true;
+        if (sizeOk && !file.sha256.empty()) {
+          bool hashed = false;
+          const std::string h = sha256Hex(stagePath, hashed);
+          hashOk = hashed && iequalsAscii(h, file.sha256);
+        }
+        if (sizeOk && hashOk) {
+          if (!MoveFileExW(stagePath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            lastError = L"保存模型文件失败（磁盘/权限？）：" + label;
+            break;
+          }
+          fileOk = true;
+          break;
+        }
+
+        cleanupDownloadArtifacts(stagePath);
+        if (retriedFromZero) {
+          lastError = std::wstring(sizeOk ? L"模型 SHA-256 校验失败：" : L"模型大小校验失败：") + label;
+          break;
+        }
+        retriedFromZero = true;
+      }
+
+      if (!fileOk) {
+        sourceOk = false;
+        break;
+      }
+    }
+
+    if (sourceOk) return true;
+  }
+
+  error = lastError.empty() ? L"MinerU VLM 模型自动下载失败" : lastError;
+  return false;
 }
 
 }  // namespace tr

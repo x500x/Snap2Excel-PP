@@ -28,6 +28,8 @@
 #include <string>
 #include <vector>
 
+#include "mineru_vlm.h"
+#include "model_fetch.h"
 #include "recognizer.h"
 #include "win_path.h"
 #include "xlsx.h"
@@ -49,6 +51,7 @@ struct Args {
   std::string vlmDevice;        // auto | gpu | cpu (default auto)
   tr::VlmOptions vlm;           // MinerU2.5-Pro VLM options (Standard / Advanced)
   tr::PdfOptions pdf;           // PDF render/page/password/merge options
+  bool autoDownload = true;     // auto-download missing MinerU VLM / Paddle models on demand
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -87,6 +90,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--pdf-no-merge") a.pdf.mergePages = false;
     else if (s == "--pdf-keep-noise") a.pdf.stripPageNoise = false;
     else if (s == "--pdf-force-ocr") a.pdf.textLayer = false;
+    else if (s == "--no-auto-download") a.autoDownload = false;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -167,10 +171,18 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  std::string algoLower = args.algorithm;
+  for (char& c : algoLower) c = (char)std::tolower((unsigned char)c);
+  const bool isVlmAlgo = (algoLower == "standard" || algoLower == "mineru-standard" ||
+                          algoLower == "advanced" || algoLower == "mineru-advanced");
   const bool hasExplicitVlm =
       !args.vlm.serverUrl.empty() ||
       (std::getenv("SNAP2EXCEL_VLM_URL") && *std::getenv("SNAP2EXCEL_VLM_URL")) ||
       (!args.vlm.modelPath.empty() && !args.vlm.mmprojPath.empty());
+  if (args.models.empty() && args.tencent.empty() && !hasExplicitVlm && isVlmAlgo &&
+      args.autoDownload) {
+    args.models = tr::narrowUtf8(tr::exeDir() + L"\\models");
+  }
   if (args.images.empty() || (args.models.empty() && args.tencent.empty() && !hasExplicitVlm)) {
     std::fprintf(stderr,
                  "usage: Snap2Excel-PP-cli <image-or-pdf>... --models <dir> "
@@ -182,7 +194,7 @@ int main(int argc, char** argv) {
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
-                 "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr]\n");
+                 "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download]\n");
     return 2;
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {
@@ -293,9 +305,62 @@ int main(int argc, char** argv) {
     if (const char* region = std::getenv("TENCENTCLOUD_REGION")) dirs.tencentRegion = region;
   }
 
+  // Optional on-demand model provisioner (enabled by default; disable with --no-auto-download).
+  // Automatically downloads missing MinerU2.5-Pro VLM GGUF weights (China-first ModelScope ->
+  // HF-Mirror -> Hugging Face) or cell detectors when needed.
+  tr::Recognizer::ProvisionFn provision;
+  if (args.autoDownload && !dirs.useTencentOcr && !dirs.modelsRoot.empty()) {
+    tr::ModelCatalog catalog;
+    const bool haveCatalog = tr::loadModelCatalog(catalog);
+    const std::wstring modelsDirW = tr::widenUtf8(dirs.modelsRoot);
+    auto cliProgress = [](int pct, const std::wstring& stage) {
+      const std::string stageUtf8 = tr::narrowUtf8(stage);
+      if (pct >= 0) {
+        std::fprintf(stderr, "\r[下载] %3d%% %s   ", pct, stageUtf8.c_str());
+        if (pct >= 100) std::fprintf(stderr, "\n");
+      } else {
+        std::fprintf(stderr, "\n[下载] %s\n", stageUtf8.c_str());
+      }
+      std::fflush(stderr);
+    };
+    provision = [catalog, haveCatalog, modelsDirW, dirs, cliProgress](
+                    const std::string& modelDir, std::string& error) -> bool {
+      const size_t slash = modelDir.find_last_of("/\\");
+      const std::string id =
+          slash == std::string::npos ? modelDir : modelDir.substr(slash + 1);
+      if (tr::isVlmModelId(catalog, id)) {
+        tr::VlmOptions vlmProbe = dirs.vlm;
+        std::string probeErr;
+        if (tr::mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmProbe, probeErr)) return true;
+        if (!tr::mineru::checkVlmRuntime(dirs.modelsRoot, dirs.vlm, error)) return false;
+        if (!haveCatalog || catalog.vlm.sources.empty()) {
+          error = "内置模型清单未配置 MinerU VLM 下载源";
+          return false;
+        }
+        std::wstring werr;
+        if (!tr::ensureVlmModels(catalog.vlm, modelsDirW, cliProgress, nullptr, werr)) {
+          error = tr::narrowUtf8(werr);
+          return false;
+        }
+        return true;
+      }
+      if (tr::modelDirReady(modelsDirW, id)) return true;
+      if (!haveCatalog) {
+        error = "内置模型清单读取失败";
+        return false;
+      }
+      std::wstring werr;
+      if (!tr::ensureModels(catalog, modelsDirW, {id}, cliProgress, nullptr, werr)) {
+        error = tr::narrowUtf8(werr);
+        return false;
+      }
+      return true;
+    };
+  }
+
   // Batch mode keeps every stage's predictor loaded so the model-load time is paid once
   // for the whole run. A single image keeps the low-memory per-stage behavior.
-  tr::Recognizer recognizer(dirs, nullptr, multi);
+  tr::Recognizer recognizer(dirs, provision, multi);
   int rc = 0;
   size_t ok = 0, failed = 0;
   std::set<std::string> usedOut;

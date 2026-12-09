@@ -1098,6 +1098,20 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   const std::string tag = (dirs.tableAlgorithm == TableAlgorithm::MinerUAdvanced)
                               ? "mineru_vlm_advanced"
                               : "mineru_vlm_standard";
+  // Provision MinerU2.5-Pro VLM weights lazily on first actual VLM use, so electronic PDFs
+  // handled via the native text layer in MinerU Standard never trigger a 1.2 GB download.
+  if (provision && dirs.vlm.serverUrl.empty()) {
+    const char* envUrl = std::getenv("SNAP2EXCEL_VLM_URL");
+    if (!envUrl || !*envUrl) {
+      std::string err;
+      if (!provision("MinerU2.5-Pro-1.2B", err)) {
+        if (cancel && cancel->load()) throw Cancelled();
+        throw std::runtime_error(err.empty() ? "MinerU VLM 模型不可用" : err);
+      }
+      if (progress) progress(5, L"正在加载 MinerU VLM 模型…");
+    }
+  }
+
   // The VLM (llama.cpp) is a compute-bound matrix-multiply workload that scales with
   // core count, unlike the memory-bandwidth-bound det/cls/struct/cell branches. It runs
   // standalone (no CV branch contending), so give it every physical (P-)core by default

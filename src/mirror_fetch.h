@@ -1,19 +1,20 @@
 #pragma once
-// GitHub mirror-accelerated downloads.
+// GitHub & multi-source mirror-accelerated downloads.
 //
-// GitHub release assets are frequently unreachable or slow from mainland China. This
-// module downloads a GitHub URL through a list of public prefix proxies (the same ones
-// used by sheep-programmer/mobilegh and Ray-lea/Argus) and picks the fastest by measuring
-// real segments of the target file, so no separate speed-test file is needed.
+// GitHub release assets and Hugging Face GGUF weights are frequently unreachable or slow
+// from mainland China. This module downloads URLs through domestic mirrors / public prefix
+// proxies and picks the fastest by measuring real segments of the target file, so no
+// separate speed-test file is needed.
 //
-// Trust model: a prefix proxy is a third party and may serve arbitrary bytes. Large
-// binaries are therefore verified by the caller against a SHA-256 that came from a
+// Trust model: a third-party mirror/proxy may serve arbitrary bytes. Large binaries and
+// model weights are therefore verified by the caller against a SHA-256 that came from a
 // trusted source. Small manifests (config.json / models.json / update.json) have no such
 // anchor, so they are fetched from github.com directly; only when that fails are mirrors
 // used, and then only when at least two independent mirrors return byte-identical data.
 #include <atomic>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace tr {
 
@@ -37,5 +38,17 @@ bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPa
                              const std::atomic<bool>* cancel,
                              const std::function<void(int)>& onPct, std::wstring& error,
                              bool quick = false, bool resumable = false);
+
+// Download a large binary file from an explicit list of byte-identical candidate URLs
+// (for example ModelScope + HF-Mirror + Hugging Face for a GGUF weight). Probes all
+// candidates with a 256 KiB Range request to measure throughput and verify Range support,
+// then downloads in 4-thread segmented HTTP ranges with automatic mirror failover and
+// `.partNNN` resume support (falling back to single-stream download if no candidate
+// honours Range).
+bool httpDownloadFromCandidates(const std::vector<std::wstring>& urls,
+                                const std::wstring& destPath,
+                                const std::atomic<bool>* cancel,
+                                const std::function<void(int)>& onPct, std::wstring& error,
+                                bool resumable = true);
 
 }  // namespace tr

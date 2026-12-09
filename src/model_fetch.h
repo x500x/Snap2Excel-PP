@@ -1,10 +1,11 @@
 #pragma once
-// GUI configuration + on-demand model downloading.
+// GUI/CLI configuration + on-demand model downloading.
 //
 // Two embedded resources provide defaults: resources/config.json (dropdown choices,
-// OCR sources, aux model roles) and resources/models.json (per-model URL/size/sha256).
-// Either may be overridden by a newer copy placed next to the exe, which the GUI refreshes
-// at startup from the repo's latest GitHub Release.
+// OCR sources, aux model roles) and resources/models.json (per-model URL/size/sha256,
+// plus MinerU2.5-Pro VLM GGUF multi-source mirrors). Either may be overridden by a newer
+// copy placed next to the exe, which the GUI refreshes from the repo's latest GitHub
+// Release.
 #include <atomic>
 #include <functional>
 #include <string>
@@ -20,10 +21,32 @@ struct ModelSpec {
   std::string sha256;   // archive sha256 hex (empty = not recorded)
 };
 
+// One directly-downloaded file inside a MinerU VLM source pack (e.g. GGUF decoder or mmproj).
+struct VlmFileSpec {
+  std::string name;               // target filename under models/<vlm.dir>/
+  std::string display;            // human-readable label for progress display
+  long long size = 0;             // exact byte size (0 = unknown)
+  std::string sha256;             // 64-char hex SHA-256 (empty = not recorded)
+  std::vector<std::string> urls;  // byte-identical mirror URLs in priority order
+};
+
+// One coherent VLM source pack (all files in `files` belong to the same quantization build).
+struct VlmSourceSpec {
+  std::string id;       // e.g. "modelscope", "hf-mirror"
+  std::string display;  // human-readable source name
+  std::vector<VlmFileSpec> files;
+};
+
+struct VlmCatalog {
+  std::string dir = "MinerU2.5-Pro-1.2B";  // subfolder under modelsDir
+  std::vector<VlmSourceSpec> sources;      // tried in priority order (China-first)
+};
+
 struct ModelCatalog {
   int version = 0;          // manifest version (for update comparison)
   std::string urlTemplate;  // contains {name}
   std::vector<ModelSpec> models;
+  VlmCatalog vlm;           // optional MinerU2.5-Pro VLM GGUF catalog
 };
 
 // A dropdown item: `label` is shown, `dir` is the folder / source value it maps to.
@@ -50,6 +73,9 @@ bool loadModelCatalog(ModelCatalog& out);
 
 const ModelSpec* findModelSpec(const ModelCatalog& cat, const std::string& id);
 
+// True when `id` identifies the MinerU VLM model bundle (e.g. "MinerU2.5-Pro-1.2B").
+bool isVlmModelId(const ModelCatalog& cat, const std::string& id);
+
 // Directory containing the running exe (no trailing slash).
 std::wstring exeDir();
 
@@ -65,6 +91,14 @@ using FetchProgress = std::function<void(int percent, const std::wstring& stage)
 bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
                   const std::vector<std::string>& ids, const FetchProgress& progress,
                   const std::atomic<bool>* cancel, std::wstring& error);
+
+// Ensure MinerU2.5-Pro VLM GGUF weights (decoder + mmproj) are present under
+// `modelsDir\<vlm.dir>`, downloading with 4-thread segmented multi-source mirrors
+// (China-first: ModelScope -> HF-Mirror -> Hugging Face, plus optional HF_ENDPOINT) and
+// verifying size + SHA-256 before atomically moving into place.
+bool ensureVlmModels(const VlmCatalog& vlm, const std::wstring& modelsDir,
+                     const FetchProgress& progress, const std::atomic<bool>* cancel,
+                     std::wstring& error);
 
 // Check the repo's latest GitHub Release for config.json / models.json assets newer than
 // the given versions and save them next to the exe. `error` receives a short Chinese

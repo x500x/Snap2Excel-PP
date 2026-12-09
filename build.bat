@@ -45,10 +45,13 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc.pdb ^
-  /c src\main.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
+  /c src\main.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
 cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /I"src" /I"third_party" ^
   /Fo:build\clipper.obj /c third_party\clipper.cpp
+cl /nologo /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ZLIB_APIS ^
+  /I"third_party\miniz" /I"third_party\microtar" ^
+  /Fo:build\ /c third_party\miniz\miniz.c third_party\microtar\microtar.c
 rem CLI exe icon: same resources/app.rc as the GUI (resources/app.ico).
 rc /nologo /I resources /fo build\app.res resources\app.rc
 rem paddle_inference.dll is delay-loaded so a broken local runtime (no AVX, missing
@@ -56,14 +59,15 @@ rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the firs
 rem recognition with a readable message instead of killing the process in the loader
 rem (0xc0000142) before main() runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
-  build\main.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\main.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\miniz.obj build\microtar.obj ^
   build\app.res ^
   /link /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll %LLAMA_LFLAGS% delayimp.lib /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^
   /LIBPATH:"third_party\pdfium\lib" ^
   paddle_inference.lib common.lib phi.lib ^
   opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib opencv_flann500.lib opencv_features500.lib opencv_core500.lib ^
-  libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib bcrypt.lib ^
+  libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib bcrypt.lib crypt32.lib ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib runtimeobject.lib shcore.lib ^
   pdfium.dll.lib %LLAMA_LIBS%
 

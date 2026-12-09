@@ -51,6 +51,7 @@
 #include <thread>
 #include <vector>
 
+#include "mineru_vlm.h"
 #include "model_fetch.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
@@ -4450,6 +4451,7 @@ void startRecognition() {
   // table type, which is only known after classification — so it is downloaded later,
   // once recognised, and only the wired or wireless variant that is actually used.
   std::vector<std::string> missingModels;
+  bool missingVlmUpfront = false;
   if (!dirs.useTencentOcr && !useVlm) {
     std::vector<std::string> required = {structId, g_config.auxTableCls};
     if (!dirs.useCloudOcr) {
@@ -4458,6 +4460,22 @@ void startRecognition() {
     }
     for (const auto& id : required)
       if (!tr::modelDirReady(g->modelsDir, id)) missingModels.push_back(id);
+  } else if (useVlm && dirs.vlm.serverUrl.empty()) {
+    const char* envUrl = std::getenv("SNAP2EXCEL_VLM_URL");
+    if (!envUrl || !*envUrl) {
+      const bool inputIsPdf =
+          g->imagePath.size() >= 4 &&
+          _wcsicmp(g->imagePath.c_str() + g->imagePath.size() - 4, L".pdf") == 0;
+      const bool willUseVlmUpfront =
+          dirs.tableAlgorithm == tr::TableAlgorithm::MinerUAdvanced || !inputIsPdf ||
+          !dirs.pdf.textLayer;
+      if (willUseVlmUpfront) {
+        tr::VlmOptions vlmProbe = dirs.vlm;
+        std::string probeErr;
+        if (!tr::mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmProbe, probeErr))
+          missingVlmUpfront = true;
+      }
+    }
   }
 
   std::string image8 = wideToUtf8(g->imagePath);
@@ -4469,13 +4487,13 @@ void startRecognition() {
     g->focusEdit = -1;
     KillTimer(g->hwnd, kCaretTimerId);
   }
-  g->progressPhase =
-      missingModels.empty() ? ProgressPhase::Recognition : ProgressPhase::ModelDownload;
+  const bool expectDownload = !missingModels.empty() || missingVlmUpfront;
+  g->progressPhase = expectDownload ? ProgressPhase::ModelDownload : ProgressPhase::Recognition;
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
   g->indeterminate = true;
   g->ringPhase = 0.0f;
-  g->progressStage = missingModels.empty() ? L"正在准备识别…" : L"正在检查缺失模型…";
+  g->progressStage = expectDownload ? L"正在检查缺失模型…" : L"正在准备识别…";
   g->openCombo = -1;
   clearInfoBar();
   syncControlStates();
@@ -4524,12 +4542,32 @@ void startRecognition() {
         }
       }
 
-      // The cell detector is fetched on demand, after classification, for the table type
-      // this image actually uses (wired or wireless) — never both.
-      auto provision = [catalog, haveCatalog, modelsDir, downloadProgress](
-                           const std::string& cellDir, std::string& error) -> bool {
-        const size_t slash = cellDir.find_last_of("/\\");
-        const std::string id = slash == std::string::npos ? cellDir : cellDir.substr(slash + 1);
+      // On-demand model provisioner:
+      //  * Cell detector: fetched after classification for whichever variant (wired or
+      //    wireless) this image actually uses.
+      //  * MinerU2.5-Pro VLM: fetched lazily on first actual VLM inference (so electronic
+      //    PDFs handled via the text layer in MinerU Standard skip the 1.2 GB download).
+      auto provision = [catalog, haveCatalog, modelsDir, dirs, downloadProgress](
+                           const std::string& modelDir, std::string& error) -> bool {
+        const size_t slash = modelDir.find_last_of("/\\");
+        const std::string id =
+            slash == std::string::npos ? modelDir : modelDir.substr(slash + 1);
+        if (tr::isVlmModelId(catalog, id)) {
+          tr::VlmOptions vlmProbe = dirs.vlm;
+          std::string probeErr;
+          if (tr::mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmProbe, probeErr)) return true;
+          if (!tr::mineru::checkVlmRuntime(dirs.modelsRoot, dirs.vlm, error)) return false;
+          if (!haveCatalog || catalog.vlm.sources.empty()) {
+            error = "内置模型清单未配置 MinerU VLM 下载源";
+            return false;
+          }
+          std::wstring werr;
+          if (!tr::ensureVlmModels(catalog.vlm, modelsDir, downloadProgress, &g->cancel, werr)) {
+            error = wideToUtf8(werr);
+            return false;
+          }
+          return true;
+        }
         if (tr::modelDirReady(modelsDir, id)) return true;
         if (!haveCatalog) {
           error = "内置模型清单读取失败";

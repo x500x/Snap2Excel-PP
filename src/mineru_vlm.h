@@ -61,6 +61,11 @@ TableResult buildTableResultFromVlmHtml(const std::string& html, int imgW, int i
 // Returns true on success; on failure sets a descriptive UTF-8 `error`.
 bool resolveVlmModelFiles(const std::string& modelsRoot, VlmOptions& opts, std::string& error);
 
+// Preflight check for the llama.cpp VLM runtime (native DLLs, llama-server.exe,
+// llama-mtmd-cli.exe, or an explicit remote serverUrl / SNAP2EXCEL_VLM_URL).
+// Returns true when usable; otherwise sets a descriptive UTF-8 `error`.
+bool checkVlmRuntime(const std::string& modelsRoot, const VlmOptions& opts, std::string& error);
+
 // ---------------------------------------------------------------------------
 // Reusable MinerU2.5-Pro VLM inference engine (CPU + GPU)
 // ---------------------------------------------------------------------------

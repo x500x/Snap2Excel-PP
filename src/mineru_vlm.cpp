@@ -839,6 +839,42 @@ bool resolveVlmModelFiles(const std::string& modelsRoot, VlmOptions& opts, std::
 #endif
 }
 
+bool checkVlmRuntime(const std::string& modelsRoot, const VlmOptions& opts, std::string& error) {
+  if (!opts.serverUrl.empty()) return true;
+  if (const char* env = std::getenv("SNAP2EXCEL_VLM_URL")) {
+    if (*env) return true;
+  }
+#ifdef SNAP2EXCEL_ENABLE_LLAMA
+  (void)modelsRoot;
+#ifdef _WIN32
+  const std::string exeDir = getExeDirUtf8();
+  const auto hasNativeDll = [&](const char* name) {
+    if (!opts.llamaBinDir.empty() && fileExistsUtf8(joinPath(opts.llamaBinDir, name))) return true;
+    if (!exeDir.empty() && fileExistsUtf8(joinPath(exeDir, name))) return true;
+    if (!exeDir.empty() && fileExistsUtf8(joinPath(joinPath(exeDir, "llama"), name))) return true;
+    return false;
+  };
+  if (!hasNativeDll("llama.dll") || !hasNativeDll("mtmd.dll")) {
+    error = "程序目录缺少 llama.cpp 运行时组件（llama.dll / mtmd.dll）。"
+            "请完整解压发布包，或运行 \"python tools/fetch_llama.py --backend vulkan\" 后重试。";
+    return false;
+  }
+#endif
+  return true;
+#elif defined(_WIN32)
+  if (!findExecutable("llama-server.exe", opts.llamaBinDir, modelsRoot).empty()) return true;
+  if (!findExecutable("llama-mtmd-cli.exe", opts.llamaBinDir, modelsRoot).empty()) return true;
+  error = "未找到 llama.cpp 运行时（llama-server.exe 或 llama-mtmd-cli.exe）。请运行 "
+          "\"python tools/fetch_llama.py --backend vulkan\"（或 cpu / cuda）下载运行时，"
+          "或通过 --llama-dir / --vlm-url 指定。";
+  return false;
+#else
+  (void)modelsRoot;
+  error = "当前构建未启用 llama.cpp VLM 后端。";
+  return false;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // VlmEngine::Impl — CPU + GPU multi-backend llama.cpp inference
 // ---------------------------------------------------------------------------
