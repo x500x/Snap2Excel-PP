@@ -134,7 +134,7 @@ struct ShortcutMeta {
 
 constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
     {L"识别剪贴板图片", L"HotkeyMods", L"HotkeyVk", MOD_CONTROL | MOD_WIN, 'V', true},
-    {L"打开图片", L"ScOpenMods", L"ScOpenVk", MOD_CONTROL, 'O', false},
+    {L"打开文件", L"ScOpenMods", L"ScOpenVk", MOD_CONTROL, 'O', false},
     {L"粘贴剪贴板截图", L"ScPasteMods", L"ScPasteVk", MOD_CONTROL, 'V', false},
     {L"开始识别", L"ScRunMods", L"ScRunVk", 0, VK_F5, false},
     {L"取消识别 / 关闭弹层", L"ScCancelMods", L"ScCancelVk", 0, VK_ESCAPE, false},
@@ -163,13 +163,18 @@ constexpr const wchar_t* kModelCachePolicyValue = L"ModelCachePolicy";
 constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
 constexpr const wchar_t* kTableAlgorithmValue = L"TableAlgorithm";
 constexpr const wchar_t* kVlmDeviceValue = L"VlmDevice";
+constexpr const wchar_t* kPdfTextLayerValue = L"PdfTextLayer";
+constexpr const wchar_t* kPdfMergePagesValue = L"PdfMergePages";
+constexpr const wchar_t* kPdfStripPageNoiseValue = L"PdfStripPageNoise";
+constexpr const wchar_t* kPdfDpiValue = L"PdfDpi";
 
 enum SettingsTab {
   kSettingsTabRecognition = 0,
   kSettingsTabEnhance = 1,
-  kSettingsTabShortcuts = 2,
-  kSettingsTabGeneral = 3,
-  kSettingsTabCount = 4,
+  kSettingsTabPdf = 2,
+  kSettingsTabShortcuts = 3,
+  kSettingsTabGeneral = 4,
+  kSettingsTabCount = 5,
 };
 
 enum CloseActionMode {
@@ -223,10 +228,14 @@ constexpr int kSetHitEnhanceColorRules = 12;
 constexpr int kSetHitAutoRecognize = 13;
 constexpr int kSetHitEnhanceWatermark = 14;
 constexpr int kSetHitAutoCopyTsvBackground = 15;
-constexpr int kSetHitTabBase = 50;          // 50..53: left nav tabs
+constexpr int kSetHitPdfTextLayer = 16;
+constexpr int kSetHitPdfMergePages = 17;
+constexpr int kSetHitPdfStripNoise = 18;
+constexpr int kSetHitTabBase = 50;          // 50..54: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
 constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
+constexpr int kSetHitPdfDpiBase = 90;       // 90..92: 3-way segmented control (150/200/300 DPI)
 
 struct EnhanceItemMeta {
   const wchar_t* shortLabel;
@@ -325,6 +334,11 @@ constexpr int kCtrlComboVlmDevice = 146;   // VLM execution device selector (Aut
 constexpr int kCtrlPdfPrev = 147;          // previous PDF preview page
 constexpr int kCtrlPdfNext = 148;          // next PDF preview page
 constexpr int kCtrlPdfPageJump = 149;      // current/total PDF page button -> jump dialog
+constexpr int kCtrlPdfRangeEdit = 150;     // PDF page-range edit box (e.g. "1-3,5")
+constexpr int kCtrlPdfRangeCurrent = 151;  // 1-click toggle for current preview page
+constexpr int kCtrlPdfChipTextLayer = 152; // PDF native text-layer preference chip
+constexpr int kCtrlPdfChipMerge = 153;     // PDF cross-page merge chip
+constexpr int kCtrlPdfChipStripNoise = 154;// PDF strip page-number/footer noise chip
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -443,6 +457,26 @@ bool saveSecret(const wchar_t* valueName, const std::string& secret) {
 
 std::string loadCloudToken() { return loadSecret(kTokenValue); }
 bool saveCloudToken(const std::string& token) { return saveSecret(kTokenValue, token); }
+
+std::wstring trimWide(const std::wstring& s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) ++a;
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) --b;
+  return s.substr(a, b - a);
+}
+
+int pdfDpiToSegIndex(int dpi) {
+  if (dpi <= 175) return 0;
+  if (dpi >= 250) return 2;
+  return 1;
+}
+
+int segIndexToPdfDpi(int idx) {
+  if (idx == 0) return 150;
+  if (idx == 2) return 300;
+  return 200;
+}
 
 std::wstring fileNameFromPath(const std::wstring& path) {
   size_t pos = path.find_last_of(L"\\/");
@@ -702,6 +736,7 @@ enum class IconKind {
   Spreadsheet,
   Sliders,
   Keyboard,
+  Document,
 };
 
 struct ExportOptionMeta {
@@ -769,6 +804,8 @@ struct Layout {
   D2D1_RECT_F infoBar{};
   D2D1_RECT_F previewCard{};
   D2D1_RECT_F previewHeader{};
+  D2D1_RECT_F previewPdfBar{};
+  D2D1_RECT_F previewPdfRangeLabel{};
   D2D1_RECT_F previewCanvas{};
   D2D1_RECT_F previewClickZone{};
   D2D1_RECT_F previewZoomDock{};
@@ -983,7 +1020,13 @@ struct AppState {
   D2D1_RECT_F settingsEnhanceWatermarkRect{};
   D2D1_RECT_F settingsEnhanceRefineRect{};
   D2D1_RECT_F settingsEnhanceColorRulesRect{};
-  // Tab 2: 快捷键
+  // Tab 2: PDF 文档
+  D2D1_RECT_F settingsPdfTextLayerRect{};
+  D2D1_RECT_F settingsPdfMergeRect{};
+  D2D1_RECT_F settingsPdfStripNoiseRect{};
+  D2D1_RECT_F settingsPdfDpiCardRect{};
+  D2D1_RECT_F settingsPdfDpiSegRects[3]{};
+  // Tab 3: 快捷键
   D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
   D2D1_RECT_F settingsClearRects[kShortcutCount]{};
   // Tab 3: 常规
@@ -1140,7 +1183,7 @@ const std::vector<ModelChoice> g_vlmDeviceChoices = {
 // Forward declarations
 void layoutUI();
 void layoutModals();
-void loadImageFromPath(const std::wstring& path);
+void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange = false);
 void startRecognition();
 void ensureAnimTimer();
 void setInfoBar(InfoSeverity sev, const std::wstring& msg);
@@ -1911,6 +1954,28 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       g->brush, sw, st);
       break;
     }
+    case IconKind::Document: {
+      // Clean Fluent document page outline with folded corner and text lines.
+      const float xL = cx - h * 0.66f;
+      const float xR = cx + h * 0.66f;
+      const float yT = cy - h * 0.82f;
+      const float yB = cy + h * 0.82f;
+      const float fold = h * 0.42f;
+      g->dc->DrawLine(D2D1::Point2F(xL, yT), D2D1::Point2F(xR - fold, yT), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xR - fold, yT), D2D1::Point2F(xR, yT + fold), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xR, yT + fold), D2D1::Point2F(xR, yB), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xR, yB), D2D1::Point2F(xL, yB), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xL, yB), D2D1::Point2F(xL, yT), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xR - fold, yT), D2D1::Point2F(xR - fold, yT + fold), g->brush,
+                      sw * 0.85f, st);
+      g->dc->DrawLine(D2D1::Point2F(xR - fold, yT + fold), D2D1::Point2F(xR, yT + fold), g->brush,
+                      sw * 0.85f, st);
+      g->dc->DrawLine(D2D1::Point2F(xL + h * 0.28f, cy + h * 0.04f),
+                      D2D1::Point2F(xR - h * 0.28f, cy + h * 0.04f), g->brush, sw * 0.9f, st);
+      g->dc->DrawLine(D2D1::Point2F(xL + h * 0.28f, cy + h * 0.38f),
+                      D2D1::Point2F(xR - h * 0.42f, cy + h * 0.38f), g->brush, sw * 0.9f, st);
+      break;
+    }
     default:
       break;
   }
@@ -2084,10 +2149,10 @@ void initControls() {
   setTip(kCtrlThemeToggle, L"切换深色/浅色主题");
   setTip(kCtrlInfoClose, L"关闭提示");
   setTip(kCtrlInfoCopy, L"复制错误信息");
-  addBtn(kCtrlOpenImage, L"打开图片", BtnVariant::Subtle, IconKind::OpenFolder);
+  addBtn(kCtrlOpenImage, L"打开文件", BtnVariant::Subtle, IconKind::OpenFolder);
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Subtle, IconKind::Clipboard);
   addBtn(kCtrlClearImage, L"", BtnVariant::Subtle, IconKind::Close);
-  setTip(kCtrlClearImage, L"清空当前图片与识别结果");
+  setTip(kCtrlClearImage, L"清空当前文件与识别结果");
   addCombo(kCtrlComboAlgorithm, L"识别算法", g_config.tableAlgorithms);
   if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
     const std::wstring target = algorithmToDir(g->tableAlgorithm);
@@ -2157,6 +2222,14 @@ void initControls() {
   setTip(kCtrlPdfPrev, L"上一页 (PageUp / Shift+滚轮)");
   setTip(kCtrlPdfPageJump, L"点击跳转到指定页码");
   setTip(kCtrlPdfNext, L"下一页 (PageDown / Shift+滚轮)");
+  addEdit(kCtrlPdfRangeEdit, L"", L"", L"全部 (如 1-3,5)", false, false);
+  setTip(kCtrlPdfRangeEdit, L"指定要识别的 PDF 页码范围，如 1-3,5；留空则识别全部页面");
+  addChip(kCtrlPdfRangeCurrent, L"仅当前页", L"一键仅识别当前预览页，再次点击恢复全部页面");
+  addChip(kCtrlPdfChipTextLayer, L"文本层",
+          L"电子版 PDF 优先直接提取原生文本层；关闭则强制渲染后 OCR");
+  addChip(kCtrlPdfChipMerge, L"跨页合并", L"自动拼接连续页面上的同结构表格并去除重复表头");
+  addChip(kCtrlPdfChipStripNoise, L"去页眉脚",
+          L"跨页合并时过滤页码、打印时间等页眉页脚噪点行");
   addBtn(kCtrlTableZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlTableZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlTableZoom100, L"100%", BtnVariant::Subtle, IconKind::None);
@@ -2190,7 +2263,7 @@ void syncControlStates() {
     return L" (" + hotkeyToString(g->shortcuts[sid].mods, g->shortcuts[sid].vk) + L")";
   };
   if (Ctrl* openBtn = findCtrl(kCtrlOpenImage)) {
-    openBtn->tooltip = L"打开图片文件" + shortcutSuffix(kScOpenImage);
+    openBtn->tooltip = L"打开图片或 PDF 文件" + shortcutSuffix(kScOpenImage);
   }
   if (Ctrl* pasteBtn = findCtrl(kCtrlPasteImage)) {
     pasteBtn->tooltip = L"粘贴剪贴板截图" + shortcutSuffix(kScPasteImage);
@@ -2235,6 +2308,7 @@ void syncControlStates() {
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoom100, hasImg, hasImg);
   setState(kCtrlZoomIn, hasImg, hasImg);
+  const bool hasPdf = hasImg && g->pdfPageCount > 0;
   const bool multiPdf = hasImg && g->pdfPageCount > 1;
   setState(kCtrlPdfPrev, multiPdf && g->pdfCurrentPage > 0, multiPdf);
   setState(kCtrlPdfPageJump, multiPdf, multiPdf);
@@ -2242,6 +2316,38 @@ void syncControlStates() {
   if (Ctrl* pageBtn = findCtrl(kCtrlPdfPageJump); pageBtn && multiPdf) {
     pageBtn->label =
         std::to_wstring(g->pdfCurrentPage + 1) + L" / " + std::to_wstring(g->pdfPageCount);
+  }
+  setState(kCtrlPdfRangeEdit, !g->busy && multiPdf, multiPdf);
+  setState(kCtrlPdfRangeCurrent, !g->busy && multiPdf, multiPdf);
+  if (Ctrl* curBtn = findCtrl(kCtrlPdfRangeCurrent)) {
+    const std::wstring curStr = std::to_wstring(g->pdfCurrentPage + 1);
+    std::wstring rangeStr;
+    if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) rangeStr = trimWide(rangeEdit->text);
+    curBtn->checked = multiPdf && (rangeStr == curStr);
+  }
+  const tr::TableAlgorithm curAlgo = currentTableAlgorithm();
+  const bool algoSupportsTextLayer =
+      !tencent && curAlgo != tr::TableAlgorithm::MinerU &&
+      curAlgo != tr::TableAlgorithm::MinerUAdvanced;
+  setState(kCtrlPdfChipTextLayer, !g->busy && hasPdf && !tencent, hasPdf);
+  if (Ctrl* tl = findCtrl(kCtrlPdfChipTextLayer)) {
+    tl->checked = g->pdfOpts.textLayer;
+    if (tencent) {
+      tl->tooltip = L"腾讯云模式由云端直接处理，不使用本地 PDF 文本层";
+    } else if (!algoSupportsTextLayer) {
+      tl->tooltip =
+          L"当前算法始终走渲染识别；切换为「自研」或「MinerU 标准版」时优先提取电子 PDF 文本层";
+    } else {
+      tl->tooltip = L"电子版 PDF 优先直接提取原生文本层；关闭则强制渲染后 OCR";
+    }
+  }
+  setState(kCtrlPdfChipMerge, !g->busy && multiPdf, multiPdf);
+  if (Ctrl* mg = findCtrl(kCtrlPdfChipMerge)) {
+    mg->checked = g->pdfOpts.mergePages;
+  }
+  setState(kCtrlPdfChipStripNoise, !g->busy && multiPdf && g->pdfOpts.mergePages, multiPdf);
+  if (Ctrl* sn = findCtrl(kCtrlPdfChipStripNoise)) {
+    sn->checked = g->pdfOpts.stripPageNoise && g->pdfOpts.mergePages;
   }
   setState(kCtrlTableZoomOut, !g->busy && hasGrid, hasGrid);
   setState(kCtrlTableZoomFit, !g->busy && hasGrid, hasGrid);
@@ -2450,13 +2556,90 @@ void layoutUI() {
   float previewW = (rw - splitterW) * g->splitRatio;
   previewW = std::clamp(previewW, minMidW, std::max(minMidW, rw - splitterW - minRightW));
 
-  // Column 2 (Middle): Image Preview Card
+  // Column 2 (Middle): Document / Image Preview Card
   const float midL = rx;
   const float midR = rx + previewW;
   const bool hasImg = !g->imagePath.empty();
+  const bool hasPdf = hasImg && g->pdfPageCount > 0;
+  const bool multiPdf = hasImg && g->pdfPageCount > 1;
   g->layout.previewCard = D2D1::RectF(midL, ry, midR, botY);
   g->layout.previewHeader = D2D1::RectF(midL, ry, midR, ry + cardHdrH);
-  g->layout.previewCanvas = D2D1::RectF(midL + 1.0f, ry + cardHdrH, midR - 1.0f, botY - 1.0f);
+  float pdfBarH = 0.0f;
+  g->layout.previewPdfRangeLabel = D2D1::RectF(0, 0, 0, 0);
+  if (hasPdf) {
+    const float barL = midL + 12.0f;
+    const float barR = midR - 12.0f;
+    const float barT = ry + cardHdrH;
+    if (!multiPdf) {
+      pdfBarH = 36.0f;
+      g->layout.previewPdfRangeLabel = D2D1::RectF(barL, barT, barL + 84.0f, barT + pdfBarH);
+      const float chipY = barT + (pdfBarH - 24.0f) * 0.5f;
+      if (Ctrl* c = findCtrl(kCtrlPdfChipTextLayer)) {
+        c->rect = D2D1::RectF(barR - 64.0f, chipY, barR, chipY + 24.0f);
+      }
+    } else if (previewW >= 460.0f) {
+      pdfBarH = 40.0f;
+      const float midBarY = barT + pdfBarH * 0.5f;
+      const float pdfChipGap = 5.0f;
+      const float wStrip = 64.0f;
+      const float wMerge = 64.0f;
+      const float wText = 54.0f;
+      float rxChip = barR;
+      if (Ctrl* c = findCtrl(kCtrlPdfChipStripNoise)) {
+        c->rect = D2D1::RectF(rxChip - wStrip, midBarY - 12.0f, rxChip, midBarY + 12.0f);
+        rxChip -= (wStrip + pdfChipGap);
+      }
+      if (Ctrl* c = findCtrl(kCtrlPdfChipMerge)) {
+        c->rect = D2D1::RectF(rxChip - wMerge, midBarY - 12.0f, rxChip, midBarY + 12.0f);
+        rxChip -= (wMerge + pdfChipGap);
+      }
+      if (Ctrl* c = findCtrl(kCtrlPdfChipTextLayer)) {
+        c->rect = D2D1::RectF(rxChip - wText, midBarY - 12.0f, rxChip, midBarY + 12.0f);
+        rxChip -= (wText + 10.0f);
+      }
+      g->layout.previewPdfRangeLabel = D2D1::RectF(barL, barT, barL + 30.0f, barT + pdfBarH);
+      const float editL = barL + 32.0f;
+      const float curBtnW = 62.0f;
+      const float editW = std::clamp(rxChip - editL - curBtnW - 6.0f, 82.0f, 136.0f);
+      if (Ctrl* c = findCtrl(kCtrlPdfRangeEdit)) {
+        c->rect = D2D1::RectF(editL, midBarY - 13.0f, editL + editW, midBarY + 13.0f);
+      }
+      if (Ctrl* c = findCtrl(kCtrlPdfRangeCurrent)) {
+        c->rect = D2D1::RectF(editL + editW + 6.0f, midBarY - 12.0f, editL + editW + 6.0f + curBtnW,
+                              midBarY + 12.0f);
+      }
+    } else {
+      pdfBarH = 70.0f;
+      const float row1T = barT + 6.0f;
+      const float row1B = row1T + 26.0f;
+      g->layout.previewPdfRangeLabel = D2D1::RectF(barL, row1T, barL + 30.0f, row1B);
+      const float curBtnW = 62.0f;
+      const float editL = barL + 32.0f;
+      const float editR = std::max(editL + 48.0f, barR - curBtnW - 6.0f);
+      if (Ctrl* c = findCtrl(kCtrlPdfRangeEdit)) {
+        c->rect = D2D1::RectF(editL, row1T, editR, row1B);
+      }
+      if (Ctrl* c = findCtrl(kCtrlPdfRangeCurrent)) {
+        c->rect = D2D1::RectF(editR + 6.0f, row1T + 1.0f, barR, row1B - 1.0f);
+      }
+      const float row2T = row1B + 8.0f;
+      const float row2B = row2T + 24.0f;
+      const float pdfChipGap = 5.0f;
+      const float chipW = std::max(40.0f, (barR - barL - 2.0f * pdfChipGap) / 3.0f);
+      const int chipIds[3] = {kCtrlPdfChipTextLayer, kCtrlPdfChipMerge, kCtrlPdfChipStripNoise};
+      for (int k = 0; k < 3; ++k) {
+        if (Ctrl* c = findCtrl(chipIds[k])) {
+          const float x0 = barL + (float)k * (chipW + pdfChipGap);
+          c->rect = D2D1::RectF(x0, row2T, x0 + chipW, row2B);
+        }
+      }
+    }
+    g->layout.previewPdfBar = D2D1::RectF(midL + 1.0f, barT, midR - 1.0f, barT + pdfBarH);
+  } else {
+    g->layout.previewPdfBar = D2D1::RectF(0, 0, 0, 0);
+  }
+  g->layout.previewCanvas =
+      D2D1::RectF(midL + 1.0f, ry + cardHdrH + pdfBarH, midR - 1.0f, botY - 1.0f);
   g->layout.previewActionDividerX = 0.0f;
   {
     // Centered empty-state drop card housing primary image-input actions.
@@ -2485,7 +2668,7 @@ void layoutUI() {
     const float by2 = by1 + 34.0f;
     if (Ctrl* c = findCtrl(kCtrlOpenImage)) {
       c->variant = BtnVariant::Accent;
-      c->label = (btnW >= 88.0f) ? L"打开图片" : L"打开";
+      c->label = (btnW >= 88.0f) ? L"打开文件" : L"打开";
       c->rect = D2D1::RectF(btnL, by1, btnL + btnW, by2);
     }
     if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
@@ -2515,7 +2698,7 @@ void layoutUI() {
     }
     if (Ctrl* c = findCtrl(kCtrlOpenImage)) {
       c->variant = BtnVariant::Subtle;
-      c->label = fullLbl ? L"打开图片" : (shortLbl ? L"打开" : L"");
+      c->label = fullLbl ? L"打开文件" : (shortLbl ? L"打开" : L"");
       c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
     }
 
@@ -2772,7 +2955,12 @@ void layoutModals() {
     g->settingsEnhanceRefineRect = D2D1::RectF(contentL, T + 372.0f, contentR, T + 428.0f);
     g->settingsEnhanceColorRulesRect = D2D1::RectF(contentL, T + 434.0f, contentR, T + 490.0f);
 
-    // Tab 2: 快捷键
+    // Tab 2: PDF 文档
+    g->settingsPdfTextLayerRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
+    g->settingsPdfMergeRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
+    g->settingsPdfStripNoiseRect = D2D1::RectF(contentL, T + 224.0f, contentR, T + 280.0f);
+
+    // Tab 3: 快捷键
     const float fieldL = contentL + 196.0f;
     const float fieldR = contentR;
     const float gTop = T + 94.0f;
@@ -2809,6 +2997,7 @@ void layoutModals() {
         segs[k] = D2D1::RectF(x0, segTop + 2.0f, x0 + segW, segBot - 2.0f);
       }
     };
+    layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, T + 318.0f, 228.0f);
     layoutSegCard(g->settingsCloseCardRect, g->settingsCloseSegRects, T + 96.0f, 246.0f);
     layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 166.0f, 216.0f);
     layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 270.0f, 228.0f);
@@ -3853,12 +4042,20 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   return ok;
 }
 
-void loadImageFromPath(const std::wstring& path) {
+void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
   std::wstring err;
   if (!loadPreviewBitmap(path, &err)) {
-    setInfoBar(InfoSeverity::Error, L"无法加载图片文件：" + fileNameFromPath(path) + L"（" +
+    setInfoBar(InfoSeverity::Error, L"无法加载文件：" + fileNameFromPath(path) + L"（" +
                                         (err.empty() ? L"未知原因" : err) + L"）");
     return;
+  }
+  if (!keepPdfPageRange) {
+    g->pdfOpts.pageRange.clear();
+  }
+  initControls();
+  if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
+    rangeEdit->text = utf8ToWide(g->pdfOpts.pageRange);
+    rangeEdit->caret = (int)rangeEdit->text.size();
   }
   g->imagePath = path;
   g->previewFitMode = true;
@@ -3910,6 +4107,11 @@ void clearImage() {
   g->pdfPageCount = 0;
   g->pdfCurrentPage = 0;
   g->pdfPassword.clear();
+  g->pdfOpts.pageRange.clear();
+  if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
+    rangeEdit->text.clear();
+    rangeEdit->caret = 0;
+  }
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
@@ -3955,6 +4157,10 @@ void activateTable(int idx) {
   g->scrollX = g->scrollY = 0.0f;
   g->hoverRow = g->hoverCol = -1;
   g->selRow = g->selCol = -1;
+  if (g->pdfPageCount > 1 && t.pageStart >= 1 && t.pageStart <= g->pdfPageCount &&
+      (t.pageStart - 1) != g->pdfCurrentPage) {
+    navigatePdfPage(t.pageStart - 1);
+  }
   syncControlStates();
   layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -4204,6 +4410,22 @@ void startRecognition() {
   std::string structId, detId, recId;
   tr::ModelDirs dirs;
   dirs.modelsRoot = base8;
+  if (g->pdfPageCount > 1) {
+    if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
+      g->pdfOpts.pageRange = wideToUtf8(trimWide(rangeEdit->text));
+    }
+    if (!g->pdfOpts.pageRange.empty()) {
+      std::vector<int> parsedPages;
+      std::string rangeErr;
+      if (!tr::parsePdfPageRange(g->pdfOpts.pageRange, g->pdfPageCount, &parsedPages, &rangeErr)) {
+        setInfoBar(InfoSeverity::Error,
+                   L"PDF 页码范围无效：" + utf8ToWide(rangeErr) + L"（示例：1-3,5）");
+        return;
+      }
+    }
+  } else {
+    g->pdfOpts.pageRange.clear();
+  }
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
   dirs.tableAlgorithm = currentTableAlgorithm();
@@ -4665,12 +4887,26 @@ void paintPreviewCard() {
     const float metaLeft = hdr.left + 84.0f;
     const float availMetaW = metaRight - metaLeft;
     if (availMetaW >= 34.0f) {
-      std::wstring fullMeta = std::to_wstring(g->imgPixelW) + L" × " +
-                              std::to_wstring(g->imgPixelH) + L" · " +
-                              std::to_wstring(zoomPct) + L"%";
       std::wstring shortMeta = std::to_wstring(zoomPct) + L"%";
-      const std::wstring& shown =
-          (textWidth(fullMeta, g->fmtCaption) <= availMetaW) ? fullMeta : shortMeta;
+      std::wstring shown;
+      if (g->pdfPageCount > 0) {
+        const std::wstring encPrefix = g->pdfPassword.empty() ? L"" : L"已加密 · ";
+        const std::wstring fullMeta = encPrefix + fileNameFromPath(g->imagePath) + L" · 共 " +
+                                      std::to_wstring(g->pdfPageCount) + L" 页 · " + shortMeta;
+        const std::wstring midMeta =
+            encPrefix + L"共 " + std::to_wstring(g->pdfPageCount) + L" 页 · " + shortMeta;
+        if (textWidth(fullMeta, g->fmtCaption) <= availMetaW) {
+          shown = fullMeta;
+        } else if (textWidth(midMeta, g->fmtCaption) <= availMetaW) {
+          shown = midMeta;
+        } else {
+          shown = shortMeta;
+        }
+      } else {
+        std::wstring fullMeta = std::to_wstring(g->imgPixelW) + L" × " +
+                                std::to_wstring(g->imgPixelH) + L" · " + shortMeta;
+        shown = (textWidth(fullMeta, g->fmtCaption) <= availMetaW) ? fullMeta : shortMeta;
+      }
       if (textWidth(shown, g->fmtCaption) <= availMetaW) {
         drawText(shown, g->fmtCaption, D2D1::RectF(metaLeft, hdr.top, metaRight, hdr.bottom),
                  g->theme.textTertiary);
@@ -4686,6 +4922,20 @@ void paintPreviewCard() {
   setBrush(g->theme.divider);
   g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
                   D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
+
+  // Contextual PDF options toolbar docked right beneath previewHeader when a PDF is loaded.
+  if (g->layout.previewPdfBar.bottom > g->layout.previewPdfBar.top) {
+    const D2D1_RECT_F& pb = g->layout.previewPdfBar;
+    setBrush(g->theme.cardFillSecondary);
+    g->dc->FillRectangle(pb, g->brush);
+    if (g->layout.previewPdfRangeLabel.right > g->layout.previewPdfRangeLabel.left) {
+      drawText(g->pdfPageCount > 1 ? L"页码" : L"单页 PDF", g->fmtCaption,
+               g->layout.previewPdfRangeLabel, g->theme.textSecondary);
+    }
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, pb.bottom),
+                    D2D1::Point2F(card.right - 1.0f, pb.bottom), g->brush, 1.0f);
+  }
 
   if (Ctrl* fitBtn = findCtrl(kCtrlZoomFit)) {
     fitBtn->label = L"适应";
@@ -4766,10 +5016,10 @@ void paintPreviewCard() {
               g->theme.accentSubtle);
     drawIcon(IconKind::OpenFolder, cx, cy - 61.0f, 19.0f, g->theme.accent);
 
-    drawText(L"拖入表格图片，或选择来源", g->fmtBodyCenter,
+    drawText(L"拖入图片或 PDF，或选择来源", g->fmtBodyCenter,
              D2D1::RectF(dz.left + 12.0f, cy - 30.0f, dz.right - 12.0f, cy - 8.0f),
              g->theme.textPrimary);
-    drawText(L"支持 PNG · JPG · BMP · WebP 等", g->fmtCaptionWrapCenter,
+    drawText(L"支持 PNG · JPG · BMP · WebP · PDF", g->fmtCaptionWrapCenter,
              D2D1::RectF(dz.left + 12.0f, cy - 6.0f, dz.right - 12.0f, cy + 12.0f),
              g->theme.textTertiary);
 
@@ -4800,7 +5050,7 @@ void paintPreviewCard() {
     float cy = (card.top + card.bottom) * 0.5f;
     D2D1_RECT_F badge = D2D1::RectF(cx - 88.0f, cy - 20.0f, cx + 88.0f, cy + 20.0f);
     fillRound(badge, 20.0f, g->theme.accent);
-    drawText(L"释放以导入图片", g->fmtBodyCenter, badge, g->theme.textOnAccent);
+    drawText(L"释放以导入文件", g->fmtBodyCenter, badge, g->theme.textOnAccent);
   }
 }
 
@@ -5110,6 +5360,25 @@ void paintTableCard() {
       fillRound(badge, 10.0f, g->theme.accentSubtle);
       drawText(badgeText, g->fmtMicro, badge, g->theme.accent);
       nextX = badge.right + 8.0f;
+    }
+
+    if (g->activeTable >= 0 && g->activeTable < (int)g->tables.size()) {
+      const tr::TableResult& curTbl = g->tables[(size_t)g->activeTable];
+      if (curTbl.pageStart > 0) {
+        std::wstring pageBadge =
+            (curTbl.pageEnd > curTbl.pageStart)
+                ? (L"第 " + std::to_wstring(curTbl.pageStart) + L"–" +
+                   std::to_wstring(curTbl.pageEnd) + L" 页")
+                : (L"第 " + std::to_wstring(curTbl.pageStart) + L" 页");
+        float pw = textWidth(pageBadge, g->fmtMicro) + 14.0f;
+        if (nextX + pw <= toolbarLeft) {
+          D2D1_RECT_F pBadge = D2D1::RectF(nextX, midY - 10.0f, nextX + pw, midY + 10.0f);
+          fillRound(pBadge, 10.0f, g->theme.ctrlFill);
+          strokeRound(pBadge, 10.0f, 1.0f, g->theme.ctrlStroke);
+          drawText(pageBadge, g->fmtMicro, pBadge, g->theme.textSecondary);
+          nextX = pBadge.right + 8.0f;
+        }
+      }
     }
 
     if (g->selRow >= 0 && g->selCol >= 0 && g->selRow < (int)rows && g->selCol < (int)cols) {
@@ -5472,9 +5741,11 @@ void paintControls() {
     }
 
     if (c.kind == CtrlKind::Edit) {
-      drawText(c.captionLabel, g->fmtCaption,
-               D2D1::RectF(r.left + 2.0f, r.top - 20.0f, r.right, r.top - 2.0f),
-               g->theme.textSecondary);
+      if (!c.captionLabel.empty()) {
+        drawText(c.captionLabel, g->fmtCaption,
+                 D2D1::RectF(r.left + 2.0f, r.top - 20.0f, r.right, r.top - 2.0f),
+                 g->theme.textSecondary);
+      }
       D2D1_COLOR_F fill = !c.enabled
                               ? g->theme.ctrlDisabled
                               : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim);
@@ -5510,8 +5781,9 @@ void paintControls() {
       }
       if (c.focused && g->caretPhase) {
         const float x = r.left + pad + caretX - offset;
+        const float caretPad = std::min(8.0f, (r.bottom - r.top) * 0.22f);
         setBrush(g->theme.accent);
-        g->dc->DrawLine(D2D1::Point2F(x, r.top + 8.0f), D2D1::Point2F(x, r.bottom - 8.0f),
+        g->dc->DrawLine(D2D1::Point2F(x, r.top + caretPad), D2D1::Point2F(x, r.bottom - caretPad),
                         g->brush, 1.0f);
       }
       g->dc->PopAxisAlignedClip();
@@ -6387,6 +6659,7 @@ void paintSettings() {
   constexpr NavItemMeta kNavItems[kSettingsTabCount] = {
       {L"识别与导出", IconKind::Spreadsheet},
       {L"图像增强", IconKind::Sliders},
+      {L"PDF 文档", IconKind::Document},
       {L"快捷键", IconKind::Keyboard},
       {L"常规", IconKind::Settings},
   };
@@ -6504,14 +6777,14 @@ void paintSettings() {
     drawText(L"识别选项", g->fmtSection,
              D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
     paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"窗口内识别后自动复制 (TSV)",
-                    L"在主窗口点开始识别、或导入图片后自动识别时，完成后把表格复制到剪贴板",
+                    L"在主窗口点开始识别、或导入文件后自动识别时，完成后把表格复制到剪贴板",
                     g->autoCopyTsv);
     paintToggleCard(g->settingsAutoCopyBackgroundRect, kSetHitAutoCopyTsvBackground,
                     L"后台识别后自动复制 (TSV)",
                     L"全局快捷键或托盘发起识别时，完成后自动复制并弹出托盘通知；关闭则弹出导出窗口",
                     g->autoCopyTsvBackground);
-    paintToggleCard(g->settingsAutoRecognizeRect, kSetHitAutoRecognize, L"导入图片后自动识别",
-                    L"粘贴截图、拖入或打开图片后立即开始识别，无需再点开始识别",
+    paintToggleCard(g->settingsAutoRecognizeRect, kSetHitAutoRecognize, L"导入文件后自动识别",
+                    L"粘贴截图、拖入或打开图片或 PDF 后立即开始识别，无需再点开始识别",
                     g->autoRecognize);
 
     drawText(L"XLSX 导出", g->fmtSection,
@@ -6551,6 +6824,32 @@ void paintSettings() {
     paintToggleCard(g->settingsEnhanceColorRulesRect, kSetHitEnhanceColorRules, L"彩色表格线检测",
                     L"额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建",
                     g->enhance.colorRules);
+  } else if (g->settingsTab == kSettingsTabPdf) {
+    drawText(L"PDF 文档", g->fmtDialogTitle,
+             D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
+    drawText(L"配置 PDF 文本提取、跨页合并与渲染分辨率；页码范围与常用开关也可在 PDF 预览栏直接调整。",
+             g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
+             g->theme.textTertiary);
+
+    drawText(L"提取与合并", g->fmtSection,
+             D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
+    paintToggleCard(g->settingsPdfTextLayerRect, kSetHitPdfTextLayer, L"优先使用电子 PDF 文本层",
+                    L"电子版 PDF 直接提取原生文本层（还原全角符号与换行）；关闭则强制渲染后 OCR",
+                    g->pdfOpts.textLayer);
+    paintToggleCard(g->settingsPdfMergeRect, kSetHitPdfMergePages, L"自动跨页合并续表",
+                    L"识别多页 PDF 时自动拼接连续页面上的同结构表格并去除重复表头",
+                    g->pdfOpts.mergePages);
+    paintToggleCard(g->settingsPdfStripNoiseRect, kSetHitPdfStripNoise, L"合并时过滤页眉页脚噪点",
+                    L"跨页合并时自动过滤页码、打印时间戳等非表格页眉页脚行",
+                    g->pdfOpts.stripPageNoise);
+
+    drawText(L"渲染质量", g->fmtSection,
+             D2D1::RectF(contentL, T + 294.0f, contentR, T + 314.0f), g->theme.textPrimary);
+    const wchar_t* dpiLabels[3] = {L"150 DPI", L"200 DPI", L"300 DPI"};
+    paintSegmentedCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, kSetHitPdfDpiBase,
+                       L"扫描件渲染分辨率",
+                       L"影响扫描版或强制 OCR 时的识别清晰度与耗时；200 DPI 适合常规 A4 账单",
+                       dpiLabels, pdfDpiToSegIndex(g->pdfOpts.dpi));
   } else if (g->settingsTab == kSettingsTabShortcuts) {
     drawText(L"快捷键", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -6873,6 +7172,13 @@ int hitSettingsElement(float x, float y) {
     if (ptInRect(g->settingsEnhanceWatermarkRect, x, y)) return kSetHitEnhanceWatermark;
     if (ptInRect(g->settingsEnhanceRefineRect, x, y)) return kSetHitEnhanceRefine;
     if (ptInRect(g->settingsEnhanceColorRulesRect, x, y)) return kSetHitEnhanceColorRules;
+  } else if (g->settingsTab == kSettingsTabPdf) {
+    if (ptInRect(g->settingsPdfTextLayerRect, x, y)) return kSetHitPdfTextLayer;
+    if (ptInRect(g->settingsPdfMergeRect, x, y)) return kSetHitPdfMergePages;
+    if (ptInRect(g->settingsPdfStripNoiseRect, x, y)) return kSetHitPdfStripNoise;
+    for (int k = 0; k < 3; ++k) {
+      if (ptInRect(g->settingsPdfDpiSegRects[k], x, y)) return kSetHitPdfDpiBase + k;
+    }
   } else if (g->settingsTab == kSettingsTabShortcuts) {
     for (int i = 0; i < kShortcutCount; ++i) {
       if (!g->shortcuts[i].empty() && g->capturingSlot != i &&
@@ -7102,6 +7408,7 @@ void loadHotkeySettings() {
   g->autoCopyTsvBackground = false;
   g->autoRecognize = false;
   g->enhance = tr::EnhanceOptions{};
+  g->pdfOpts = tr::PdfOptions{};
   g->xlsxSmartTypes = false;
   g->xlsxVisualStyle = false;
   g->closeAction = kCloseAsk;
@@ -7191,6 +7498,10 @@ void loadHotkeySettings() {
   if (readDword(kVlmDeviceValue, v) && v <= 2) {
     g->vlmDevice = static_cast<tr::VlmDevice>(v);
   }
+  if (readDword(kPdfTextLayerValue, v)) g->pdfOpts.textLayer = (v != 0);
+  if (readDword(kPdfMergePagesValue, v)) g->pdfOpts.mergePages = (v != 0);
+  if (readDword(kPdfStripPageNoiseValue, v)) g->pdfOpts.stripPageNoise = (v != 0);
+  if (readDword(kPdfDpiValue, v) && v >= 72 && v <= 400) g->pdfOpts.dpi = (int)v;
   RegCloseKey(key);
 }
 
@@ -7223,6 +7534,10 @@ void saveHotkeySettings() {
   writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
   writeDword(kTableAlgorithmValue, static_cast<DWORD>(g->tableAlgorithm));
   writeDword(kVlmDeviceValue, static_cast<DWORD>(g->vlmDevice));
+  writeDword(kPdfTextLayerValue, g->pdfOpts.textLayer ? 1 : 0);
+  writeDword(kPdfMergePagesValue, g->pdfOpts.mergePages ? 1 : 0);
+  writeDword(kPdfStripPageNoiseValue, g->pdfOpts.stripPageNoise ? 1 : 0);
+  writeDword(kPdfDpiValue, (DWORD)std::clamp(g->pdfOpts.dpi, 72, 400));
   // Remove legacy toggle values so the granular settings are the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegDeleteValueW(key, kLegacyEnhanceValue);
@@ -7377,6 +7692,13 @@ void resetCurrentSettingsTab() {
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabEnhance) {
     g->enhance = tr::EnhanceOptions{};
+    saveHotkeySettings();
+    syncControlStates();
+  } else if (g->settingsTab == kSettingsTabPdf) {
+    g->pdfOpts.textLayer = true;
+    g->pdfOpts.mergePages = true;
+    g->pdfOpts.stripPageNoise = true;
+    g->pdfOpts.dpi = 200;
     saveHotkeySettings();
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabGeneral) {
@@ -8379,6 +8701,36 @@ void onCommand(int id) {
       }
       break;
     }
+    case kCtrlPdfRangeCurrent: {
+      if (g->pdfPageCount > 1) {
+        const std::wstring curStr = std::to_wstring(g->pdfCurrentPage + 1);
+        Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit);
+        const std::wstring curText = rangeEdit ? trimWide(rangeEdit->text) : L"";
+        const std::wstring nextText = (curText == curStr) ? L"" : curStr;
+        if (rangeEdit) {
+          rangeEdit->text = nextText;
+          rangeEdit->caret = (int)rangeEdit->text.size();
+        }
+        g->pdfOpts.pageRange = wideToUtf8(nextText);
+        syncControlStates();
+      }
+      break;
+    }
+    case kCtrlPdfChipTextLayer:
+      g->pdfOpts.textLayer = !g->pdfOpts.textLayer;
+      saveHotkeySettings();
+      syncControlStates();
+      break;
+    case kCtrlPdfChipMerge:
+      g->pdfOpts.mergePages = !g->pdfOpts.mergePages;
+      saveHotkeySettings();
+      syncControlStates();
+      break;
+    case kCtrlPdfChipStripNoise:
+      g->pdfOpts.stripPageNoise = !g->pdfOpts.stripPageNoise;
+      saveHotkeySettings();
+      syncControlStates();
+      break;
     case kCtrlTableZoomIn: {
       const D2D1_RECT_F& body = g->layout.tableBody;
       const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
@@ -9315,6 +9667,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             toggleEnhanceOption(g->enhance.colorRules);
           } else if (b == kSetHitEnhanceWatermark) {
             toggleEnhanceOption(g->enhance.removeWatermark);
+          } else if (b == kSetHitPdfTextLayer) {
+            g->pdfOpts.textLayer = !g->pdfOpts.textLayer;
+            saveHotkeySettings();
+            syncControlStates();
+          } else if (b == kSetHitPdfMergePages) {
+            g->pdfOpts.mergePages = !g->pdfOpts.mergePages;
+            saveHotkeySettings();
+            syncControlStates();
+          } else if (b == kSetHitPdfStripNoise) {
+            g->pdfOpts.stripPageNoise = !g->pdfOpts.stripPageNoise;
+            saveHotkeySettings();
+            syncControlStates();
+          } else if (b >= kSetHitPdfDpiBase && b < kSetHitPdfDpiBase + 3) {
+            g->pdfOpts.dpi = segIndexToPdfDpi(b - kSetHitPdfDpiBase);
+            saveHotkeySettings();
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
           } else if (b == kSetHitAutoCopyTsvBackground) {
@@ -9432,6 +9799,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           g->controls[g->focusEdit].enabled) {
         Ctrl& e = g->controls[g->focusEdit];
         wchar_t ch = (wchar_t)wParam;
+        if (e.id == kCtrlPdfRangeEdit) {
+          if (ch == L'，' || ch == L'、') ch = L',';
+          else if (ch == L'—' || ch == L'–' || ch == L'～' || ch == L'~') ch = L'-';
+          if ((ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L',' || ch == L' ') {
+            e.text.insert(e.caret, 1, ch);
+            e.caret++;
+            g->pdfOpts.pageRange = wideToUtf8(trimWide(e.text));
+            syncControlStates();
+            g->caretPhase = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
+        }
         if (ch >= 0x20 && ch < 0x7F) {
           e.text.insert(e.caret, 1, ch);
           e.caret++;
@@ -9556,11 +9936,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (wParam == VK_END) {
           e.caret = (int)e.text.size();
         } else if (wParam == VK_RETURN) {
-          onCommand(e.id == kCtrlTencentIdEdit || e.id == kCtrlTencentKeyEdit
-                        ? kCtrlTencentSave
-                        : kCtrlCloudTokenSave);
+          if (e.id == kCtrlPdfRangeEdit) {
+            g->pdfOpts.pageRange = wideToUtf8(trimWide(e.text));
+            e.focused = false;
+            g->focusEdit = -1;
+            KillTimer(hwnd, kCaretTimerId);
+            syncControlStates();
+          } else {
+            onCommand(e.id == kCtrlTencentIdEdit || e.id == kCtrlTencentKeyEdit
+                          ? kCtrlTencentSave
+                          : kCtrlCloudTokenSave);
+          }
         } else if (wParam == VK_ESCAPE) {
-          if (e.id == kCtrlTencentIdEdit || e.id == kCtrlTencentKeyEdit) {
+          if (e.id == kCtrlPdfRangeEdit) {
+            e.text = utf8ToWide(g->pdfOpts.pageRange);
+          } else if (e.id == kCtrlTencentIdEdit || e.id == kCtrlTencentKeyEdit) {
             const bool isId = e.id == kCtrlTencentIdEdit;
             e.text = utf8ToWide(loadSecret(isId ? kTencentIdValue : kTencentKeyValue));
             if (e.text.empty()) {
@@ -9579,6 +9969,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           e.focused = false;
           g->focusEdit = -1;
           KillTimer(hwnd, kCaretTimerId);
+          if (e.id == kCtrlPdfRangeEdit) syncControlStates();
         } else if (ctrlDown && wParam == 'V') {
           std::wstring clip;
           if (OpenClipboard(hwnd)) {
@@ -9603,6 +9994,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           handled = false;
         }
         if (handled) {
+          if (e.id == kCtrlPdfRangeEdit &&
+              (wParam == VK_BACK || wParam == VK_DELETE || (ctrlDown && wParam == 'V'))) {
+            g->pdfOpts.pageRange = wideToUtf8(trimWide(e.text));
+            syncControlStates();
+          }
           e.caret = std::clamp(e.caret, 0, (int)e.text.size());
           g->caretPhase = true;
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -10243,7 +10639,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
       if (d >= 72 && d <= 400) g->pdfOpts.dpi = d;
     }
     if (argValue(lpCmdLine, L"--pdf-no-merge") == L"1") g->pdfOpts.mergePages = false;
-    loadImageFromPath(imageArg);
+    loadImageFromPath(imageArg, !pdfPagesArg.empty());
     std::wstring cloudArg = argValue(lpCmdLine, L"--cloud");
     if (!cloudArg.empty()) {
       initControls();
