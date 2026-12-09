@@ -767,13 +767,40 @@ inline std::string ocrNormalizeCell(const std::string& in) {
       u.push_back((char)c);
     }
   }
-  // A leading space before a sub-field label becomes a line break (as in the source
-  // layout): "...月付） 附言：..." -> "...月付）\n附言：...".
-  replaceAll(u, " \xE9\x99\x84\xE8\xA8\x80", "\n\xE9\x99\x84\xE8\xA8\x80");  // 附言
-  replaceAll(u, " \xE5\xA4\x87\xE6\xB3\xA8", "\n\xE5\xA4\x87\xE6\xB3\xA8");  // 备注
-  replaceAll(u, " \xE6\x88\xB7\xE5\x8F\xB7", "\n\xE6\x88\xB7\xE5\x8F\xB7");  // 户号
-  replaceAll(u, " \xE8\xB4\xA6\xE5\x8F\xB7", "\n\xE8\xB4\xA6\xE5\x8F\xB7");  // 账号
-  return u;
+  // A sub-field label starts a new line in the source layout: "...月付）附言：..."
+  // -> "...月付）\n附言：...". Insert a line break before 附言/备注/户号/账号 (dropping
+  // any space that precedes it) unless it is already at the start of a line.
+  {
+    auto nlBefore = [&](std::string& s, const std::string& label) {
+      size_t p = 0;
+      while (p < s.size()) {
+        size_t q = s.find(label, p);
+        if (q == std::string::npos) break;
+        if (q > 0 && s[q - 1] == ' ') { s.erase(q - 1, 1); --q; }
+        if (q > 0 && s[q - 1] != '\n') { s.insert(q, "\n"); p = q + 1 + label.size(); }
+        else p = q + label.size();
+      }
+    };
+    nlBefore(u, "\xE9\x99\x84\xE8\xA8\x80\xEF\xBC\x9A");  // 附言：
+    nlBefore(u, "\xE5\xA4\x87\xE6\xB3\xA8\xEF\xBC\x9A");  // 备注：
+    nlBefore(u, "\xE6\x88\xB7\xE5\x8F\xB7\xEF\xBC\x9A");  // 户号：
+    nlBefore(u, "\xE8\xB4\xA6\xE5\x8F\xB7\xEF\xBC\x9A");  // 账号：
+  }
+
+  // Drop a spurious space that sits between two CJK characters ("有限公 司" ->
+  // "有限公司"), while keeping spaces adjacent to ASCII (e.g. "尾号 4321", "5**** 8899").
+  std::string v;
+  v.reserve(u.size());
+  for (size_t i = 0; i < u.size(); ++i) {
+    const unsigned char c = (unsigned char)u[i];
+    if (c == ' ' && i > 0 && i + 1 < u.size()) {
+      const unsigned char p = (unsigned char)u[i - 1];
+      const unsigned char nx = (unsigned char)u[i + 1];
+      if (p >= 0x80 && p <= 0xBF && nx >= 0xE0 && nx <= 0xEF) continue;  // between CJK
+    }
+    v.push_back((char)c);
+  }
+  return v;
 }
 
 }  // namespace pdf_merge_detail
@@ -862,6 +889,15 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
 
   for (auto& r : g) {
     for (auto& c : r) c = ocrNormalizeCell(c);
+  }
+
+  // Repair rows shifted right by one: a stray empty leading cell pushed the date
+  // into column 2. Shift such a row left (keeping the width) so columns realign.
+  for (auto& r : g) {
+    if (r.size() > 1 && ocrNonEmptyCount({r[0]}) == 0 && ocrIsDateCell(r[1])) {
+      r.erase(r.begin());
+      r.push_back(std::string());
+    }
   }
 
   t->spans.clear();
