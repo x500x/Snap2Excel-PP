@@ -249,12 +249,7 @@ class OcrPipeline {
       // pixels, so only detection needs the extra detail. Ordinary screenshots stay
       // on the PaddleX default; the cap keeps the det activation memory bounded.
       const int longSide = std::max(bgr.rows, bgr.cols);
-      if (runOpt.isPdfPage) {
-        if (longSide > 1200) {
-          const int targetLim = std::max(highResDetLimit_, runOpt.pdfDetLimit);
-          det_->config().limitSideLen = std::min(longSide, targetLim);
-        }
-      } else if (longSide > 1600) {
+      if (longSide > 1600) {
         det_->config().limitSideLen = highResDetLimit_;
       }
       det_->config().thresh = 0.3;

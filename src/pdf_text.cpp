@@ -14,7 +14,6 @@
 #pragma warning(pop)
 
 #include "pdf_merge.h"  // parsePdfPageRange
-#include "pdfium_lock.h"
 #include "win_path.h"
 
 namespace tr {
@@ -280,7 +279,10 @@ std::string joinFrags(const std::vector<std::pair<double, std::string>>& frags) 
   return out;
 }
 
-
+void ensurePdfium() {
+  static std::once_flag once;
+  std::call_once(once, [] { FPDF_InitLibrary(); });
+}
 
 }  // namespace
 
@@ -299,8 +301,7 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
   if (!readFileBytes(utf8Path, bytes, &ioWhy)) return fail(ioWhy.c_str());
   if (bytes.empty()) return fail(L"PDF 文件为空");
 
-  std::lock_guard<std::mutex> pdfLock(pdfiumMutex());
-  ensurePdfiumInit();
+  ensurePdfium();
   FPDF_DOCUMENT doc = FPDF_LoadMemDocument(bytes.data(), (int)bytes.size(),
                                            password.empty() ? nullptr : password.c_str());
   if (!doc) return fail(L"PDFium 无法打开文档");
