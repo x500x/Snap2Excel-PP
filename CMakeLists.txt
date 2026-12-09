@@ -11,6 +11,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PADDLE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/paddle")
 set(OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opencv5_install")
 set(PDFIUM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium")
+set(LLAMA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama")
+set(HAS_NATIVE_LLAMA OFF)
+if (EXISTS "${LLAMA_ROOT}/include/llama.h" AND EXISTS "${LLAMA_ROOT}/include/mtmd.h" AND
+    EXISTS "${LLAMA_ROOT}/lib/llama.lib" AND EXISTS "${LLAMA_ROOT}/lib/mtmd.lib")
+  set(HAS_NATIVE_LLAMA ON)
+  message(STATUS "Enabling native in-process llama.cpp VLM backend from ${LLAMA_ROOT}")
+endif()
 
 # resources/app.rc embeds resources/app.manifest (UTF-8 active code page). Point the
 # resource compiler at the resources dir so it can find the manifest, and link the exes
@@ -28,6 +35,7 @@ endif()
 add_library(table_rec_core STATIC
   src/recognizer.cpp
   src/mineru_table.cpp
+  src/mineru_vlm.cpp
   src/cloud_ocr.cpp
   src/tencent_ocr.cpp
   src/pdf_render.cpp
@@ -51,7 +59,7 @@ target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
 # /W4 /WX makes the highest warning level fatal for our code. It is applied per source
 # so vendored translation units can stay at /W0 without cl's "overriding /W4 with /W0"
 # command-line warning. /utf-8 is also per source: clipper.cpp is Latin-1, not UTF-8.
-set_source_files_properties(src/main.cpp src/recognizer.cpp src/mineru_table.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp
+set_source_files_properties(src/main.cpp src/recognizer.cpp src/mineru_table.cpp src/mineru_vlm.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp
   PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
 set_source_files_properties(third_party/clipper.cpp PROPERTIES COMPILE_OPTIONS "/W0")
 
@@ -63,6 +71,13 @@ target_link_libraries(table_rec_core PUBLIC
   opencv_flann500 opencv_features500 opencv_core500
   winhttp windowscodecs ole32 bcrypt runtimeobject shcore
   libjpeg-turbo libpng zlib libclapack pdfium.dll)
+
+if (HAS_NATIVE_LLAMA)
+  target_compile_definitions(table_rec_core PUBLIC SNAP2EXCEL_ENABLE_LLAMA=1)
+  target_include_directories(table_rec_core PUBLIC "${LLAMA_ROOT}/include")
+  target_link_directories(table_rec_core PUBLIC "${LLAMA_ROOT}/lib")
+  target_link_libraries(table_rec_core PUBLIC llama mtmd ggml)
+endif()
 
 # Command-line tool. resources/app.rc gives the console exe the same icon as the GUI
 # (Windows uses the exe's embedded icon for its console window, taskbar and Explorer).
@@ -102,8 +117,11 @@ target_link_libraries(table_rec_gui PRIVATE
 if (MSVC)
   target_link_libraries(table_rec PRIVATE delayimp)
   target_link_libraries(table_rec_gui PRIVATE delayimp)
-  set_target_properties(table_rec table_rec_gui PROPERTIES
-    LINK_FLAGS "/MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll")
+  set(_delay_flags "/MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll")
+  if (HAS_NATIVE_LLAMA)
+    set(_delay_flags "${_delay_flags} /DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll")
+  endif()
+  set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "${_delay_flags}")
 endif()
 
 # mkldnn.dll imports VCOMP140.DLL (the MSVC OpenMP runtime) from the VC++ Redistributable,
@@ -146,4 +164,10 @@ add_custom_target(copy_runtime_dlls ALL
     "${PDFIUM_ROOT}/bin/pdfium.dll" "${CMAKE_BINARY_DIR}/pdfium.dll"
   ${_copy_vcomp_cmd}
   DEPENDS table_rec table_rec_gui
-  COMMENT "Copying Paddle runtime DLLs")
+  COMMENT "Copying runtime DLLs")
+
+if (EXISTS "${LLAMA_ROOT}/bin")
+  add_custom_command(TARGET copy_runtime_dlls POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${LLAMA_ROOT}/bin" "${CMAKE_BINARY_DIR}/llama"
+    COMMENT "Copying llama.cpp VLM runtime binaries")
+endif()

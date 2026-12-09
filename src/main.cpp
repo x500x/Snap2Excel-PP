@@ -45,7 +45,9 @@ struct Args {
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
-  std::string algorithm;        // self | mineru (default mineru)
+  std::string algorithm;        // self | mineru | standard | advanced (default mineru)
+  std::string vlmDevice;        // auto | gpu | cpu (default auto)
+  tr::VlmOptions vlm;           // MinerU2.5-Pro VLM options (Standard / Advanced)
   tr::PdfOptions pdf;           // PDF render/page/password/merge options
 };
 
@@ -70,6 +72,15 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
     else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
     else if (s == "--mineru") a.algorithm = "mineru";
+    else if (s == "--mineru-standard") a.algorithm = "mineru-standard";
+    else if (s == "--mineru-advanced") a.algorithm = "mineru-advanced";
+    else if (s == "--vlm-device" && i + 1 < argc) a.vlmDevice = argv[++i];
+    else if (s == "--vlm-model" && i + 1 < argc) a.vlm.modelPath = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--vlm-mmproj" && i + 1 < argc) a.vlm.mmprojPath = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--vlm-gpu-layers" && i + 1 < argc) a.vlm.gpuLayers = std::atoi(argv[++i]);
+    else if (s == "--vlm-threads" && i + 1 < argc) a.vlm.threads = std::atoi(argv[++i]);
+    else if (s == "--vlm-url" && i + 1 < argc) a.vlm.serverUrl = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--llama-dir" && i + 1 < argc) a.vlm.llamaBinDir = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-pages" && i + 1 < argc) a.pdf.pageRange = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-password" && i + 1 < argc) a.pdf.password = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-dpi" && i + 1 < argc) a.pdf.dpi = std::atoi(argv[++i]);
@@ -156,11 +167,18 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (args.images.empty() || (args.models.empty() && args.tencent.empty())) {
+  const bool hasExplicitVlm =
+      !args.vlm.serverUrl.empty() ||
+      (std::getenv("SNAP2EXCEL_VLM_URL") && *std::getenv("SNAP2EXCEL_VLM_URL")) ||
+      (!args.vlm.modelPath.empty() && !args.vlm.mmprojPath.empty());
+  if (args.images.empty() || (args.models.empty() && args.tencent.empty() && !hasExplicitVlm)) {
     std::fprintf(stderr,
                  "usage: Snap2Excel-PP-cli <image-or-pdf>... --models <dir> "
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
-                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] [--algorithm self|mineru] [--styled] "
+                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
+                 "[--algorithm self|mineru|standard|advanced] [--styled] "
+                 "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
+                 "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
@@ -210,14 +228,32 @@ int main(int argc, char** argv) {
     for (char& c : algo) c = (char)std::tolower((unsigned char)c);
     if (algo == "self" || algo == "default" || algo == "native") {
       dirs.tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
-    } else if (algo == "mineru" || algo == "mineru-ppocr") {
+    } else if (algo == "mineru" || algo == "mineru-basic" || algo == "basic" ||
+               algo == "mineru-ppocr") {
       dirs.tableAlgorithm = tr::TableAlgorithm::MinerU;
+    } else if (algo == "standard" || algo == "mineru-standard") {
+      dirs.tableAlgorithm = tr::TableAlgorithm::MinerUStandard;
+    } else if (algo == "advanced" || algo == "mineru-advanced") {
+      dirs.tableAlgorithm = tr::TableAlgorithm::MinerUAdvanced;
     } else {
-      std::fprintf(stderr, "--algorithm 只能取 self 或 mineru\n");
+      std::fprintf(stderr, "--algorithm 只能取 self、mineru、standard 或 advanced\n");
+      return 2;
+    }
+  }
+  dirs.vlm = args.vlm;
+  if (!args.vlmDevice.empty()) {
+    std::string dev = args.vlmDevice;
+    for (char& c : dev) c = (char)std::tolower((unsigned char)c);
+    if (dev == "auto") dirs.vlm.device = tr::VlmDevice::Auto;
+    else if (dev == "gpu" || dev == "cuda" || dev == "vulkan") dirs.vlm.device = tr::VlmDevice::Gpu;
+    else if (dev == "cpu") dirs.vlm.device = tr::VlmDevice::Cpu;
+    else {
+      std::fprintf(stderr, "--vlm-device 只能取 auto、gpu 或 cpu\n");
       return 2;
     }
   }
   if (!args.models.empty()) {
+    dirs.modelsRoot = args.models;
     dirs.structure = joinPath(args.models, "SLANet_plus");
     dirs.det = joinPath(args.models, "PP-OCRv6_medium_det");
     dirs.rec = joinPath(args.models, "PP-OCRv6_small_rec");

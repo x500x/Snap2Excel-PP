@@ -23,11 +23,52 @@ enum class GridSensitivity {
 };
 
 // Table recognition algorithm backend:
-//   SelfDeveloped: Snap2Excel-PP native pipeline (PP-OCR + SLANet + RT-DETR cell det + CV wired grid)
-//   MinerU:        C++ port of MinerU's PP-OCR table pipeline (SLANet_plus TableMatch + wired TableRecover)
+//   SelfDeveloped:  Snap2Excel-PP native pipeline (PP-OCR + SLANet + RT-DETR cell det + CV wired grid)
+//   MinerU:         MinerU basic C++ port (PP-OCR + SLANet_plus TableMatch + wired TableRecover)
+//   MinerUStandard: MinerU standard — electronic PDFs prefer native text-layer tables; images,
+//                   scanned PDFs, and complex tables use MinerU2.5-Pro-1.2B VLM (CPU + GPU)
+//   MinerUAdvanced: MinerU advanced — thoroughly uses MinerU2.5-Pro-1.2B VLM end-to-end for
+//                   all images and PDF pages (CPU + GPU)
 enum class TableAlgorithm {
   SelfDeveloped = 0,
   MinerU = 1,
+  MinerUStandard = 2,
+  MinerUAdvanced = 3,
+};
+
+inline bool isMinerUVlmAlgorithm(TableAlgorithm a) {
+  return a == TableAlgorithm::MinerUStandard || a == TableAlgorithm::MinerUAdvanced;
+}
+
+// Execution device preference for MinerU2.5-Pro VLM (llama.cpp):
+//   Auto: prefer GPU (CUDA / Vulkan) when available, automatically fall back to CPU
+//   Gpu:  require GPU offload (CUDA / Vulkan)
+//   Cpu:  force CPU-only execution (n_gpu_layers = 0, no mmproj GPU offload)
+enum class VlmDevice {
+  Auto = 0,
+  Gpu = 1,
+  Cpu = 2,
+};
+
+// Configuration for MinerU2.5-Pro-1.2B VLM inference (Standard / Advanced).
+struct VlmOptions {
+  std::string modelPath;    // optional explicit GGUF decoder path; empty = auto-discover
+  std::string mmprojPath;   // optional explicit GGUF vision projector path; empty = auto-discover
+  VlmDevice device = VlmDevice::Auto;
+  int gpuLayers = -1;       // -1 = all layers on GPU (when GPU active), 0 = CPU only
+  int threads = 0;          // 0 = auto from HardwareProfile P-core budget
+  int nCtx = 8192;          // context window size (image tokens + generated OTSL/HTML tokens)
+  int maxNewTokens = 4096;  // maximum generated tokens per table
+  std::string serverUrl;    // optional OpenAI-compatible VLM endpoint (llama-server/vLLM/LMDeploy)
+  std::string llamaBinDir;  // optional folder containing llama-server.exe / llama-mtmd-cli.exe
+
+  bool operator==(const VlmOptions& o) const {
+    return modelPath == o.modelPath && mmprojPath == o.mmprojPath && device == o.device &&
+           gpuLayers == o.gpuLayers && threads == o.threads && nCtx == o.nCtx &&
+           maxNewTokens == o.maxNewTokens && serverUrl == o.serverUrl &&
+           llamaBinDir == o.llamaBinDir;
+  }
+  bool operator!=(const VlmOptions& o) const { return !(*this == o); }
 };
 
 // Granular opt-in capture enhancements. Every flag defaults to false so ordinary
@@ -83,6 +124,7 @@ struct PdfOptions {
 
 // Resolved model directories (each contains inference.json / .pdiparams / .yml).
 struct ModelDirs {
+  std::string modelsRoot;  // base models folder (used for VLM GGUF auto-discovery)
   std::string structure;   // SLANet family
   std::string det;         // PP-OCRv6_*_det
   std::string rec;         // PP-OCRv6_*_rec
@@ -117,20 +159,24 @@ struct ModelDirs {
   // PDF rasterization, password, page selection, and cross-page merging options.
   PdfOptions pdf;
 
-  // Table recognition algorithm (defaults to MinerU; select SelfDeveloped explicitly
-  // for the self-developed pipeline and Golden Test parity).
+  // Table recognition algorithm (defaults to MinerU basic; select SelfDeveloped explicitly
+  // for the self-developed pipeline and Golden Test parity, or MinerUStandard / MinerUAdvanced
+  // for MinerU2.5-Pro VLM).
   TableAlgorithm tableAlgorithm = TableAlgorithm::MinerU;
+
+  // MinerU2.5-Pro VLM inference options (used by MinerUStandard and MinerUAdvanced).
+  VlmOptions vlm;
 
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
-    return structure == o.structure && det == o.det && rec == o.rec &&
-           tableCls == o.tableCls && wiredCell == o.wiredCell &&
+    return modelsRoot == o.modelsRoot && structure == o.structure && det == o.det &&
+           rec == o.rec && tableCls == o.tableCls && wiredCell == o.wiredCell &&
            wirelessCell == o.wirelessCell && useCloudOcr == o.useCloudOcr &&
            cloudToken == o.cloudToken && cloudModel == o.cloudModel &&
            useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
            tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&
-           tencentRegion == o.tencentRegion;
+           tencentRegion == o.tencentRegion && vlm == o.vlm;
   }
 
   bool operator==(const ModelDirs& o) const {
@@ -149,7 +195,7 @@ struct TableResult {
   std::vector<double> colPx;
   std::vector<double> rowPx;
   std::string html;                            // pred_html before empty-row stripping
-  std::string tableCls;                        // "wired_table" / "wireless_table"
+  std::string tableCls;                        // "wired_table" / "wireless_table" / "mineru_vlm_*"
   std::string sheetName;                       // optional worksheet name (e.g. PDF page range)
   int pageStart = 0;                           // 1-based first PDF page (0 for images)
   int pageEnd = 0;                             // 1-based last PDF page (0 for images)
@@ -178,11 +224,11 @@ class Recognizer {
 
   // Runs the full pipeline on one image. `cancel` may be null. Throws Cancelled or
   // std::runtime_error. Returns one entry per detected table (local pipeline yields one;
-  // the Tencent backend can yield several), each with cell text as a rectangular grid.
+  // the Tencent and VLM backends can yield several), each with cell text as a rectangular grid.
   std::vector<TableResult> run(const std::string& imagePath, const ProgressFn& progress,
                                const std::atomic<bool>* cancel) const;
 
-  // Frees every predictor held by a reuseModels instance (det/rec/cls/structure/cell).
+  // Frees every predictor held by a reuseModels instance (det/rec/cls/structure/cell/vlm).
   // Safe to call between runs; the next run() reloads them. No-op otherwise.
   void releaseModels() const;
 
@@ -199,6 +245,9 @@ class Recognizer {
 
   // Updates the table recognition algorithm in place without reloading neural models.
   void setTableAlgorithm(TableAlgorithm algorithm);
+
+  // Updates VLM options; releases the cached VLM engine if device/model/endpoint changed.
+  void setVlmOptions(const VlmOptions& vlm);
 
   // The directory set this recognizer was constructed with.
   const ModelDirs& dirs() const;

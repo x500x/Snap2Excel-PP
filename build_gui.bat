@@ -42,32 +42,46 @@ cl /nologo /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ZLIB_APIS ^
   /I"third_party\miniz" /I"third_party\microtar" ^
   /Fo:build\ /c third_party\miniz\miniz.c third_party\microtar\microtar.c
 rem GUI entry point is wWinMain, so the linker uses the WINDOWS subsystem.
-cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE ^
+set "LLAMA_CFLAGS="
+set "LLAMA_LFLAGS="
+set "LLAMA_LIBS="
+if exist "third_party\llama\include\llama.h" if exist "third_party\llama\include\mtmd.h" if exist "third_party\llama\lib\llama.lib" if exist "third_party\llama\lib\mtmd.lib" (
+  echo [OK] Native llama.cpp SDK detected - enabling SNAP2EXCEL_ENABLE_LLAMA
+  set "LLAMA_CFLAGS=/DSNAP2EXCEL_ENABLE_LLAMA=1 /I\"third_party\llama\include\""
+  set "LLAMA_LFLAGS=/DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll /LIBPATH:\"third_party\llama\lib\""
+  set "LLAMA_LIBS=llama.lib mtmd.lib ggml.lib"
+)
+cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE %LLAMA_CFLAGS% ^
   /I"src" /I"third_party" ^
   /I"third_party\paddle\include" ^
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc_gui.pdb ^
-  /c src\gui.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\mineru_table.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
+  /c src\gui.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
 rem paddle_inference.dll is delay-loaded so a broken local runtime (no AVX, missing
 rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the first local
 rem recognition with a readable message instead of killing the process in the loader
 rem (0xc0000142) before wWinMain runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
-  build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
   build\miniz.obj build\microtar.obj ^
   build\app.res ^
-  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll delayimp.lib /LIBPATH:"third_party\paddle\lib" ^
+  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll %LLAMA_LFLAGS% delayimp.lib /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^
   /LIBPATH:"third_party\pdfium\lib" ^
   paddle_inference.lib common.lib phi.lib ^
   opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib opencv_flann500.lib opencv_features500.lib opencv_core500.lib ^
   libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib bcrypt.lib ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib comctl32.lib comdlg32.lib d2d1.lib dwrite.lib windowscodecs.lib crypt32.lib runtimeobject.lib shcore.lib ^
-  pdfium.dll.lib
+  pdfium.dll.lib %LLAMA_LIBS%
 
 copy /y third_party\pdfium\bin\pdfium.dll build\ >nul
 echo [OK] PDFium.dll copied next to the exe
+if exist third_party\llama\bin (
+  if not exist build\llama mkdir build\llama
+  xcopy /y /q third_party\llama\bin\* build\llama\ >nul
+  echo [OK] llama.cpp VLM runtime copied to build\llama
+)
 
 rem --- Ship the Paddle Inference runtime next to the exes -----------------------
 rem The prebuilt package's own DLLs (paddle_inference/phi/common) and the oneDNN/MKL

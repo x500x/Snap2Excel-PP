@@ -160,6 +160,7 @@ constexpr const wchar_t* kThemeModeValue = L"ThemeMode";
 constexpr const wchar_t* kModelCachePolicyValue = L"ModelCachePolicy";
 constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
 constexpr const wchar_t* kTableAlgorithmValue = L"TableAlgorithm";
+constexpr const wchar_t* kVlmDeviceValue = L"VlmDevice";
 
 enum SettingsTab {
   kSettingsTabRecognition = 0,
@@ -317,7 +318,8 @@ constexpr int kCtrlToggleAutoCopy = 136;
 constexpr int kCtrlEnhanceChipBase = 137;  // 137..142: direct 1-click enhance toggle chips
 constexpr int kCtrlEnhanceClear = 143;     // reset all enhance chips to off
 constexpr int kCtrlClearImage = 144;       // clear current image and recognition result
-constexpr int kCtrlComboAlgorithm = 145;   // table algorithm selector (SelfDeveloped / MinerU)
+constexpr int kCtrlComboAlgorithm = 145;   // table algorithm selector (Self / MinerU Basic / Standard / Advanced)
+constexpr int kCtrlComboVlmDevice = 146;   // VLM execution device selector (Auto / GPU / CPU)
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -896,7 +898,8 @@ struct AppState {
   bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
   bool autoRecognize = false;             // start recognition automatically after loading an image
   tr::EnhanceOptions enhance;             // granular capture enhancements
-  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::MinerU;  // 0=self, 1=MinerU (default)
+  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::MinerU;  // 0=self, 1=basic, 2=standard, 3=advanced
+  tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
   bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
@@ -1101,6 +1104,11 @@ AppState* g = nullptr;
 // Effective UI/model config (embedded, or a newer downloaded copy next to the exe).
 // Its choice vectors back Ctrl::items pointers and must not be mutated after initControls.
 tr::AppConfig g_config;
+const std::vector<ModelChoice> g_vlmDeviceChoices = {
+    {L"自动（GPU 优先 / CPU 回退）", L"auto", true},
+    {L"仅 GPU（CUDA / Vulkan）", L"gpu", false},
+    {L"仅 CPU", L"cpu", false},
+};
 
 // Forward declarations
 void layoutUI();
@@ -1904,17 +1912,63 @@ bool sourceIsPaddleCloud() {
   return s != L"local" && !sourceIsTencent();
 }
 
+std::wstring algorithmToDir(tr::TableAlgorithm algo) {
+  switch (algo) {
+    case tr::TableAlgorithm::MinerU: return L"mineru";
+    case tr::TableAlgorithm::MinerUStandard: return L"mineru-standard";
+    case tr::TableAlgorithm::MinerUAdvanced: return L"mineru-advanced";
+    case tr::TableAlgorithm::SelfDeveloped:
+    default: return L"self";
+  }
+}
+
+tr::TableAlgorithm dirToAlgorithm(const std::wstring& dir) {
+  if (dir == L"mineru" || dir == L"mineru-basic" || dir == L"basic")
+    return tr::TableAlgorithm::MinerU;
+  if (dir == L"mineru-standard" || dir == L"standard")
+    return tr::TableAlgorithm::MinerUStandard;
+  if (dir == L"mineru-advanced" || dir == L"advanced")
+    return tr::TableAlgorithm::MinerUAdvanced;
+  return tr::TableAlgorithm::SelfDeveloped;
+}
+
+std::wstring vlmDeviceToDir(tr::VlmDevice dev) {
+  switch (dev) {
+    case tr::VlmDevice::Gpu: return L"gpu";
+    case tr::VlmDevice::Cpu: return L"cpu";
+    case tr::VlmDevice::Auto:
+    default: return L"auto";
+  }
+}
+
+tr::VlmDevice dirToVlmDevice(const std::wstring& dir) {
+  if (dir == L"gpu") return tr::VlmDevice::Gpu;
+  if (dir == L"cpu") return tr::VlmDevice::Cpu;
+  return tr::VlmDevice::Auto;
+}
+
 std::wstring selectedAlgorithm() {
   Ctrl* c = findCtrl(kCtrlComboAlgorithm);
   if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
-    return g && g->tableAlgorithm == tr::TableAlgorithm::MinerU ? L"mineru" : L"self";
+    return g ? algorithmToDir(g->tableAlgorithm) : L"mineru";
   }
   return c->items[c->sel].dir;
 }
 
 tr::TableAlgorithm currentTableAlgorithm() {
-  return selectedAlgorithm() == L"mineru" ? tr::TableAlgorithm::MinerU
-                                          : tr::TableAlgorithm::SelfDeveloped;
+  return dirToAlgorithm(selectedAlgorithm());
+}
+
+bool algorithmUsesVlm() {
+  return tr::isMinerUVlmAlgorithm(currentTableAlgorithm());
+}
+
+tr::VlmDevice currentVlmDevice() {
+  Ctrl* c = findCtrl(kCtrlComboVlmDevice);
+  if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
+    return g ? g->vlmDevice : tr::VlmDevice::Auto;
+  }
+  return dirToVlmDevice(c->items[c->sel].dir);
 }
 
 void initControls() {
@@ -1995,11 +2049,20 @@ void initControls() {
   setTip(kCtrlClearImage, L"清空当前图片与识别结果");
   addCombo(kCtrlComboAlgorithm, L"识别算法", g_config.tableAlgorithms);
   if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
-    const std::wstring target =
-        g->tableAlgorithm == tr::TableAlgorithm::MinerU ? L"mineru" : L"self";
+    const std::wstring target = algorithmToDir(g->tableAlgorithm);
     for (int i = 0; i < alg->itemCount; ++i) {
       if (alg->items[i].dir == target) {
         alg->sel = i;
+        break;
+      }
+    }
+  }
+  addCombo(kCtrlComboVlmDevice, L"VLM 推理设备", g_vlmDeviceChoices);
+  if (Ctrl* dev = findCtrl(kCtrlComboVlmDevice)) {
+    const std::wstring target = vlmDeviceToDir(g->vlmDevice);
+    for (int i = 0; i < dev->itemCount; ++i) {
+      if (dev->items[i].dir == target) {
+        dev->sel = i;
         break;
       }
     }
@@ -2085,13 +2148,15 @@ void syncControlStates() {
   if (Ctrl* pasteBtn = findCtrl(kCtrlPasteImage)) {
     pasteBtn->tooltip = L"粘贴剪贴板截图" + shortcutSuffix(kScPasteImage);
   }
+  const bool vlm = !tencent && algorithmUsesVlm();
   setState(kCtrlComboAlgorithm, !g->busy && !tencent, !tencent);
+  setState(kCtrlComboVlmDevice, !g->busy && vlm, vlm);
   setState(kCtrlComboSource, !g->busy);
-  setState(kCtrlComboStruct, !g->busy, !tencent);
-  setState(kCtrlComboDet, !g->busy && !cloud, !cloud);
-  setState(kCtrlComboRec, !g->busy && !cloud, !cloud);
-  setState(kCtrlCloudTokenEdit, !g->busy, paddleCloud);
-  setState(kCtrlCloudTokenSave, !g->busy, paddleCloud);
+  setState(kCtrlComboStruct, !g->busy && !vlm, !tencent && !vlm);
+  setState(kCtrlComboDet, !g->busy && !cloud && !vlm, !cloud && !vlm);
+  setState(kCtrlComboRec, !g->busy && !cloud && !vlm, !cloud && !vlm);
+  setState(kCtrlCloudTokenEdit, !g->busy && !vlm, paddleCloud && !vlm);
+  setState(kCtrlCloudTokenSave, !g->busy && !vlm, paddleCloud && !vlm);
   setState(kCtrlTencentIdEdit, !g->busy, tencent);
   setState(kCtrlTencentKeyEdit, !g->busy, tencent);
   setState(kCtrlTencentSave, !g->busy, tencent);
@@ -2234,9 +2299,11 @@ void layoutUI() {
     cy += 31.0f + 5.0f;
   };
 
+  const bool vlm = !tencent && algorithmUsesVlm();
   placeCombo(kCtrlComboSource);
   if (!tencent) placeCombo(kCtrlComboAlgorithm);
-  if (paddleCloud) {
+  if (vlm) placeCombo(kCtrlComboVlmDevice);
+  if (paddleCloud && !vlm) {
     placeEdit(kCtrlCloudTokenEdit);
     if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
       b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
@@ -2249,8 +2316,8 @@ void layoutUI() {
       b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
     cy += 30.0f + 6.0f;
   }
-  if (!tencent) placeCombo(kCtrlComboStruct);
-  if (!paddleCloud && !tencent) {
+  if (!tencent && !vlm) placeCombo(kCtrlComboStruct);
+  if (!paddleCloud && !tencent && !vlm) {
     placeCombo(kCtrlComboDet);
     placeCombo(kCtrlComboRec);
   }
@@ -3776,11 +3843,14 @@ void startRecognition() {
 
   std::string structId, detId, recId;
   tr::ModelDirs dirs;
+  dirs.modelsRoot = base8;
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
   dirs.tableAlgorithm = currentTableAlgorithm();
+  dirs.vlm.device = currentVlmDevice();
+  const bool useVlm = !tencent && tr::isMinerUVlmAlgorithm(dirs.tableAlgorithm);
   if (!g->pdfPassword.empty()) dirs.pdf.password = wideToUtf8(g->pdfPassword);
-  if (!tencent) {
+  if (!tencent && !useVlm) {
     structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
     detId = wideToUtf8(selDir(kCtrlComboDet, g_config.det));
     recId = wideToUtf8(selDir(kCtrlComboRec, g_config.rec));
@@ -3819,7 +3889,7 @@ void startRecognition() {
     dirs.tencentSecretId = std::move(id);
     dirs.tencentSecretKey = std::move(key);
     if (const char* region = std::getenv("TENCENTCLOUD_REGION")) dirs.tencentRegion = region;
-  } else if (source != L"local") {
+  } else if (!useVlm && source != L"local") {
     std::string token;
     if (Ctrl* edit = findCtrl(kCtrlCloudTokenEdit)) token = wideToUtf8(edit->text);
     if (token.empty()) {
@@ -3841,7 +3911,7 @@ void startRecognition() {
   // table type, which is only known after classification — so it is downloaded later,
   // once recognised, and only the wired or wireless variant that is actually used.
   std::vector<std::string> missingModels;
-  if (!dirs.useTencentOcr) {
+  if (!dirs.useTencentOcr && !useVlm) {
     std::vector<std::string> required = {structId, g_config.auxTableCls};
     if (!dirs.useCloudOcr) {
       required.push_back(detId);
@@ -3885,7 +3955,7 @@ void startRecognition() {
       // vcomp140.dll, policy-blocked DLL) can be reported as an ordinary error instead of
       // a loader crash. Runs on the worker thread because loading ~190 MB of DLLs would
       // otherwise freeze the window.
-      if (!dirs.useTencentOcr) {
+      if (!dirs.useTencentOcr && !tr::isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
         const std::wstring runtimeError = tr::checkLocalRuntime();
         if (!runtimeError.empty()) throw std::runtime_error(wideToUtf8(runtimeError));
       }
@@ -6723,9 +6793,11 @@ void loadHotkeySettings() {
     g->modelCachePolicy = (int)v;
   }
   if (readDword(kAutoCheckUpdateValue, v)) g->autoCheckUpdate = (v != 0);
-  if (readDword(kTableAlgorithmValue, v) && v <= 1) {
-    g->tableAlgorithm = (v == 1) ? tr::TableAlgorithm::MinerU
-                                 : tr::TableAlgorithm::SelfDeveloped;
+  if (readDword(kTableAlgorithmValue, v) && v <= 3) {
+    g->tableAlgorithm = static_cast<tr::TableAlgorithm>(v);
+  }
+  if (readDword(kVlmDeviceValue, v) && v <= 2) {
+    g->vlmDevice = static_cast<tr::VlmDevice>(v);
   }
   RegCloseKey(key);
 }
@@ -6757,8 +6829,8 @@ void saveHotkeySettings() {
   writeDword(kThemeModeValue, (DWORD)g->themeMode);
   writeDword(kModelCachePolicyValue, (DWORD)g->modelCachePolicy);
   writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
-  writeDword(kTableAlgorithmValue,
-             g->tableAlgorithm == tr::TableAlgorithm::MinerU ? 1 : 0);
+  writeDword(kTableAlgorithmValue, static_cast<DWORD>(g->tableAlgorithm));
+  writeDword(kVlmDeviceValue, static_cast<DWORD>(g->vlmDevice));
   // Remove legacy toggle values so the granular settings are the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegDeleteValueW(key, kLegacyEnhanceValue);
@@ -7849,6 +7921,7 @@ void onCommand(int id) {
         if (c.kind == CtrlKind::Combo) c.sel = defaultChoiceIndex(c.items, c.itemCount);
       }
       g->tableAlgorithm = currentTableAlgorithm();
+      g->vlmDevice = currentVlmDevice();
       saveHotkeySettings();
       syncControlStates();
       layoutUI();
@@ -8041,15 +8114,33 @@ void onSelectComboItem(int comboIdx, int item) {
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
   if (c.id == kCtrlComboAlgorithm) {
-    g->tableAlgorithm = (c.items[item].dir == L"mineru")
-                            ? tr::TableAlgorithm::MinerU
-                            : tr::TableAlgorithm::SelfDeveloped;
+    g->tableAlgorithm = dirToAlgorithm(c.items[item].dir);
     saveHotkeySettings();
     if (g->tableAlgorithm == tr::TableAlgorithm::MinerU) {
       setInfoBar(InfoSeverity::Info,
-                 L"已切换至 MinerU 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
+                 L"已切换至 MinerU Basic 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
+    } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerUStandard) {
+      setInfoBar(InfoSeverity::Info,
+                 L"已切换至 MinerU Standard（电子 PDF 优先提取原生文本层表格，图片/扫描件走 VLM，支持 CPU/GPU）。");
+    } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerUAdvanced) {
+      setInfoBar(InfoSeverity::Info,
+                 L"已切换至 MinerU Advanced（图片与 PDF 全部走 MinerU2.5-Pro VLM 端到端识别，支持 CPU/GPU）。");
     } else {
       setInfoBar(InfoSeverity::Info, L"已切换至自研算法（PP-OCR + 单元格检测 + 网格重建）。");
+    }
+    syncControlStates();
+    layoutUI();
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+  if (c.id == kCtrlComboVlmDevice) {
+    g->vlmDevice = dirToVlmDevice(c.items[item].dir);
+    saveHotkeySettings();
+    if (g->vlmDevice == tr::VlmDevice::Cpu) {
+      setInfoBar(InfoSeverity::Info, L"VLM 推理设备已切换为仅 CPU 模式。");
+    } else if (g->vlmDevice == tr::VlmDevice::Gpu) {
+      setInfoBar(InfoSeverity::Info, L"VLM 推理设备已切换为仅 GPU（CUDA / Vulkan）模式。");
+    } else {
+      setInfoBar(InfoSeverity::Info, L"VLM 推理设备已切换为自动模式（GPU 优先，不可用时自动回退 CPU）。");
     }
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
@@ -9706,9 +9797,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     std::wstring algoArg = argValue(lpCmdLine, L"--algorithm");
     if (!algoArg.empty()) {
       initControls();
+      const std::wstring normAlgo = algorithmToDir(dirToAlgorithm(algoArg));
       if (Ctrl* c = findCtrl(kCtrlComboAlgorithm)) {
         for (int i = 0; i < c->itemCount; ++i) {
-          if (algoArg == c->items[i].dir) {
+          if (normAlgo == c->items[i].dir) {
             c->sel = i;
             break;
           }

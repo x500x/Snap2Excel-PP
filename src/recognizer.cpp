@@ -14,6 +14,7 @@
 #include "cloud_ocr.h"
 #include "image_decode.h"
 #include "mineru_table.h"
+#include "mineru_vlm.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "pdf_text.h"
@@ -41,6 +42,7 @@ struct Recognizer::Impl {
   mutable std::unique_ptr<StructModel> structure;
   mutable std::unique_ptr<CellDetModel> cell;
   mutable std::string cellDir_;
+  mutable std::unique_ptr<mineru::VlmEngine> vlmEngine;
 
   // One image end to end. `isPdfPage` enables PDF-tuned OCR detection resolution,
   // zero-blur axis-aligned cropping, parallel low-confidence refinement, and dense
@@ -49,10 +51,15 @@ struct Recognizer::Impl {
                                     const std::atomic<bool>* cancel,
                                     bool isPdfPage = false) const;
 
-  // MinerU PP-OCR table pipeline (SLANet_plus TableMatch + wired TableRecover fallback).
+  // MinerU basic PP-OCR table pipeline (SLANet_plus TableMatch + wired TableRecover fallback).
   std::vector<TableResult> runImageMinerU(const cv::Mat& bgr, const ProgressFn& progress,
                                           const std::atomic<bool>* cancel,
                                           bool isPdfPage = false) const;
+
+  // MinerU standard / advanced VLM table pipeline (MinerU2.5-Pro-1.2B via llama.cpp, CPU+GPU).
+  std::vector<TableResult> runImageMinerUVlm(const cv::Mat& bgr, const ProgressFn& progress,
+                                             const std::atomic<bool>* cancel,
+                                             bool isPdfPage = false) const;
 
   // Structure and cell detection of one column strip of a dense wired table, using
   // the table's already-recognised OCR boxes shifted into strip coordinates. Only
@@ -134,6 +141,8 @@ void Recognizer::releaseModels() const {
   impl_->structure.reset();
   impl_->cell.reset();
   impl_->cellDir_.clear();
+  if (impl_->vlmEngine) impl_->vlmEngine->release();
+  impl_->vlmEngine.reset();
 }
 
 const ModelDirs& Recognizer::dirs() const { return impl_->dirs; }
@@ -153,6 +162,14 @@ void Recognizer::setPdfOptions(const PdfOptions& pdf) {
 
 void Recognizer::setTableAlgorithm(TableAlgorithm algorithm) {
   impl_->dirs.tableAlgorithm = algorithm;
+}
+
+void Recognizer::setVlmOptions(const VlmOptions& vlm) {
+  if (impl_->dirs.vlm != vlm) {
+    impl_->dirs.vlm = vlm;
+    if (impl_->vlmEngine) impl_->vlmEngine->release();
+    impl_->vlmEngine.reset();
+  }
 }
 
 namespace {
@@ -605,8 +622,9 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
 
   // The DLL is delay-loaded, so this is the first point where a broken local runtime can
   // be reported as an ordinary exception instead of killing the process in the loader.
-  // Tencent's backend runs entirely in the cloud and must not require the local DLLs.
-  if (!impl_->dirs.useTencentOcr) {
+  // Tencent's cloud backend and MinerU VLM (Standard / Advanced via llama.cpp) do not use
+  // Paddle Inference and must not require paddle_inference.dll.
+  if (!impl_->dirs.useTencentOcr && !isMinerUVlmAlgorithm(impl_->dirs.tableAlgorithm)) {
     const std::wstring runtimeError = checkLocalRuntime();
     if (!runtimeError.empty()) throw std::runtime_error(narrowUtf8(runtimeError));
   }
@@ -631,9 +649,14 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     // straight from it (exact text / spacing / wrapping) instead of rasterising
     // and OCR-ing, which cannot reproduce full-width punctuation or cell line
     // breaks. Scanned PDFs have no text layer and fall through to OCR below.
-    // When MinerU algorithm is selected, always route PDFs through PDFium rasterization +
-    // the MinerU PP-OCR table pipeline so both images and PDFs use the MinerU backend.
-    if (impl_->dirs.pdf.textLayer && impl_->dirs.tableAlgorithm != TableAlgorithm::MinerU) {
+    // MinerU Standard prefers native PDF text-layer tables for electronic PDFs and falls
+    // back to VLM for scanned/complex PDFs; MinerU Basic and MinerU Advanced always route
+    // PDFs through PDFium rasterization + their respective MinerU backends.
+    const bool allowPdfTextLayer =
+        impl_->dirs.pdf.textLayer &&
+        impl_->dirs.tableAlgorithm != TableAlgorithm::MinerU &&
+        impl_->dirs.tableAlgorithm != TableAlgorithm::MinerUAdvanced;
+    if (allowPdfTextLayer) {
       std::vector<PdfTextTable> textTables;
       std::wstring textWhy;
       if (extractPdfTextTables(imagePath, impl_->dirs.pdf.password, impl_->dirs.pdf.pageRange,
@@ -677,6 +700,8 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           impl->structure.reset();
           impl->cell.reset();
           impl->cellDir_.clear();
+          if (impl->vlmEngine) impl->vlmEngine->release();
+          impl->vlmEngine.reset();
         }
       }
     } reuseGuard{impl_.get(), prevReuse};
@@ -1060,6 +1085,32 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   return {std::move(result)};
 }
 
+std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrIn,
+                                                             const ProgressFn& progress,
+                                                             const std::atomic<bool>* cancel,
+                                                             bool isPdfPage) const {
+  const PreprocessOptions ppOpt =
+      isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
+                : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
+                                    dirs.enhance.deskew, dirs.enhance.removeWatermark};
+  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
+
+  const std::string tag = (dirs.tableAlgorithm == TableAlgorithm::MinerUAdvanced)
+                              ? "mineru_vlm_advanced"
+                              : "mineru_vlm_standard";
+  const int cpuThreads = std::max(1, hwProfile.tableBranchThreads);
+
+  if (reuseModels) {
+    if (!vlmEngine) {
+      vlmEngine = std::make_unique<mineru::VlmEngine>(dirs.vlm, dirs.modelsRoot, cpuThreads);
+    }
+    return vlmEngine->recognizeTables(bgr, isPdfPage, tag, progress, cancel);
+  }
+
+  mineru::VlmEngine engine(dirs.vlm, dirs.modelsRoot, cpuThreads);
+  return engine.recognizeTables(bgr, isPdfPage, tag, progress, cancel);
+}
+
 std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                                     const ProgressFn& progress,
                                                     const std::atomic<bool>* cancel,
@@ -1078,6 +1129,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
 
   if (dirs.tableAlgorithm == TableAlgorithm::MinerU) {
     return runImageMinerU(bgrIn, progress, cancel, isPdfPage);
+  }
+  if (isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
+    return runImageMinerUVlm(bgrIn, progress, cancel, isPdfPage);
   }
 
   // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Each
