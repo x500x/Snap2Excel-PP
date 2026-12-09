@@ -112,12 +112,12 @@
 
             <div class="sheet-row-head" aria-hidden="true">1</div>
             <div class="sheet-cell">
-              <div class="sheet-metric">~7 s<span class="sheet-unit"> / 张</span></div>
-              <div class="sheet-desc">批量小截图平均耗时（首张约 9 s）；43 行 × 15 列密集表约 21 s</div>
+              <div class="sheet-metric">~4.7 s<span class="sheet-unit"> / 张</span></div>
+              <div class="sheet-desc">批量小截图平均耗时（首张约 4.6 s）；43 行 × 15 列密集表约 25 s</div>
             </div>
             <div class="sheet-cell">
               <div class="sheet-metric sheet-metric-ok">0 错格</div>
-              <div class="sheet-desc">Golden Test 6/6 语料逐单元格比对 0 mismatched</div>
+              <div class="sheet-desc">Golden Test 8/8 语料（含 PDF）逐单元格比对 0 mismatched</div>
             </div>
 
             <div class="sheet-row-head" aria-hidden="true">2</div>
@@ -234,13 +234,15 @@
               直接采用 Paddle Inference 3.2.2（无 ONNX 转换、无量化）与 OpenCV 5.0.0，以 <code>paddlex 3.8.0</code> 的 <code>TableRecognitionPipelineV2</code> 为基准逐格校验。
             </p>
             <pre class="console-box"><code><span class="dim">$</span> python tools/verify_golden.py
+== bank_statement_complex_online_6m_encrypted.pdf  52×7  <span class="ok">0 mismatched cell(s)</span>
+== bank_statement_simple_online_1p.pdf             13×6  <span class="ok">0 mismatched cell(s)</span>
 == Clipboard_20261206_145958.png    6×4  <span class="ok">0 mismatched cell(s)</span>
 == Clipboard_20261206_150103.png   11×4  <span class="ok">0 mismatched cell(s)</span>
 == Clipboard_20261206_155229.png   12×8  <span class="ok">0 mismatched cell(s)</span>
 == Clipboard_20261206_204203.png   12×6  <span class="ok">0 mismatched cell(s)</span>
 == 四个一体化_考评表.png           26×13  <span class="ok">0 mismatched cell(s)</span>
 == 测试图.png                      43×15  <span class="ok">0 mismatched cell(s)</span>
-<span class="ok">PASS  6/6 image(s) match, 0 failed</span></code></pre>
+<span class="ok">PASS  8/8 image(s) match, 0 failed</span></code></pre>
           </article>
 
           <article class="spec-pane">

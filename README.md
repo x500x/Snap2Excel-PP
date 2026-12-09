@@ -2,38 +2,57 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.2.2%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-AGPL%20v3-blue)
 
-**Snap2Excel-PP** 是一款默认完全离线的 Windows 表格图片识别工具：把截图、照片或剪贴板里的表格，直接变成可编辑的 Excel。底层使用 Paddle Inference C++ 推理，前后处理与 PaddleX / PaddleOCR 逐行对齐，**逐单元格**还原文字、合并单元格、列宽与行高；提供原生 Win32 + Direct2D 图形界面与命令行工具，运行时零 Python 依赖。
+**Snap2Excel-PP** 是一款默认完全离线的 Windows 表格识别工具：把截图、照片、剪贴板或多页 PDF 里的表格，直接变成可编辑的 Excel。内置四档识别算法——默认的 **MinerU v4.4.1 C++ 移植**（PP-OCR + SLANet_plus TableMatch + 有线表结构重建）、与 PaddleX / PaddleOCR 逐单元格对齐的**自研流水线**，以及基于 **MinerU2.5-Pro-1.2B 视觉语言模型（VLM）** 的 Standard / Advanced 混合与全量模式。底层使用 Paddle Inference C++ 推理，**逐单元格**还原文字、合并单元格、列宽与行高；提供原生 Win32 + Direct2D 图形界面与命令行工具，运行时零 Python 依赖。
 
 | 亮色模式 | 暗色模式 |
 | --- | --- |
 | ![Snap2Excel-PP 图形界面（亮色）](assets/screenshot-light.png) | ![Snap2Excel-PP 图形界面（暗色）](assets/screenshot-dark.png) |
 
-> 截图中的输入是一张 43 行 × 15 列的广西区域销售明细表；右侧结果表逐单元格还原了合并表头、区域分组与全部数据行（即 Golden Test 6/6 中的 `测试图.png`）。
+> 截图中的输入是一张 43 行 × 15 列的广西区域销售明细表；右侧结果表逐单元格还原了合并表头、区域分组与全部数据行（即 Golden Test 中的 `测试图.png`）。
+
+## PDF 文档工作流
+
+![PDF 文档识别：多页预览、页码范围、文本层与跨页合并](assets/pdf-workflow.png)
+
+上图打开的是一份 **3 页、带打开密码的网银电子回单 PDF**：中间是可翻页的 PDF 预览（底部 `1 / 3` 胶囊与页码跳转），预览栏提供页码范围、仅当前页、文本层、跨页合并、去页眉脚等开关；右侧是一次性合并三页后得到的 52 行 × 7 列流水表（表头与页码页脚已去重）。电子版 PDF 在自研 / MinerU Standard 算法下直接读取原生文本层（截图为自研算法），3 页合计约 0.1 秒；扫描件或 MinerU 基础版 / Advanced 会自动回退到高 DPI 渲染 + OCR / VLM。
+
+![PDF 文档设置](assets/pdf-settings.png)
+
+「设置 → PDF 文档」可统一配置文本层优先、自动跨页合并、页眉页脚过滤与扫描件渲染分辨率（150 / 200 / 300 DPI）。
 
 ## 快 · 准 · 全 · 美观
 
 ### 快：原生 C++，识别链路没有 Python 开销
 
-- **单张小截图约 10 秒**：默认模型组合、CPU 推理、端到端（含首次模型加载）；43 行 × 15 列密集表约 25.5 秒。
-- **批量只加载一次模型**：一次传入多张图片时，模型常驻内存，首次加载后每张省去约 5 秒加载开销；本机实测 4 张小截图共约 28 秒（首张约 9 秒，之后每张 5–8 秒，平均约 7 秒/张），43 行 × 15 列的密集表约 21 秒/张。
+- **单张小截图约 8 秒**：默认 MinerU v4.4.1 算法、CPU 推理、端到端（含首次模型加载）；43 行 × 15 列密集表约 25 秒。切到自研算法时同一台机器约 12.5 秒 / 30.8 秒。
+- **批量只加载一次模型**：一次传入多张图片时，模型常驻内存，首次加载后每张省去约 5 秒加载开销；本机实测 4 张小截图共约 18.8 秒（首张约 4.6 秒，之后每张 3.7–5.8 秒）。
+- **电子版 PDF 几乎瞬时**：直接读取 PDF 原生文本层，不跑任何模型；3 页银行流水合并约 0.1 秒。扫描件才回退到渲染 + OCR。
 - **全局快捷键直达**：任意程序中按 `Ctrl+Win+V`，读取剪贴板最新图片，识别完成后自动把表格复制到剪贴板，直接在 Excel / WPS 里 `Ctrl+V`。
 - **默认离线**：推理运行时与解码器随包分发，模型首次使用时按需下载（也可离线预下载）；识别过程不依赖 Python、不依赖网络，也不需要安装 Visual C++ 运行库。
 
-| 场景 | 实测耗时（CPU，默认模型） |
+| 场景 | 实测耗时（CPU，默认 MinerU v4.4.1） |
 | --- | --- |
-| 单张小截图（端到端，含首次模型加载） | 约 10 s |
-| 单张 43 行 × 15 列密集表（端到端，含首次加载） | 约 25.5 s |
-| 批量小截图（模型常驻，首张 / 之后每张） | 约 9 s / 5–8 s |
-| 批量密集表（43 行 × 15 列，模型常驻） | 约 21 s |
+| 单张小截图（端到端，含首次模型加载） | 约 8 s |
+| 单张 43 行 × 15 列密集表（端到端，含首次加载） | 约 25 s |
+| 批量 4 张小截图（模型常驻，首张 / 之后每张） | 约 4.6 s / 3.7–5.8 s（合计 18.8 s） |
+| 自研算法：小截图 / 43 行 × 15 列密集表 | 约 12.5 s / 30.8 s |
+| 电子版 PDF 文本层（3 页，含跨页合并） | 约 0.1 s |
+| MinerU Standard / Advanced（VLM） | 取决于 CPU / GPU 与页面复杂度 |
 
 ### 准：与 PaddleX / PaddleOCR 逐单元格对齐
 
 - **同版本推理与图像处理**：Paddle Inference 3.2.2（FP32，无 ONNX 转换、无量化）+ OpenCV 5.0.0，保证轮廓、`minAreaRect`、`unclip` 等数值与 Python 端一致。
 - **逐行对齐前后处理**：以 `paddlex 3.8.0` 的 `TableRecognitionPipelineV2` 为基准实现，包含文本检测、CTC 识别、表格结构、单元格检测与文本匹配。
-- **Golden Test 不是抽样**：`verify/` 语料逐单元格比对，当前 **6/6 图片、0 mismatched cell(s)**，覆盖普通截图、合并单元格、26 行 × 13 列考评表与 43 行 × 15 列密集表。任一格文字、合并区域或行列结构变化都会被判为回归。
+- **Golden Test 不是抽样**：`verify/` 语料逐单元格比对，当前 **8/8 图片、0 mismatched cell(s)**，覆盖普通截图、合并单元格、26 行 × 13 列考评表、43 行 × 15 列密集表，以及加密网银电子回单（3 页合并为 52 行 × 7 列）和单页电子流水（13 行 × 6 列）。任一格文字、合并区域或行列结构变化都会被判为回归。
+- **Golden Test 固定自研算法**：参考结果由自研流水线生成，`tools\verify_golden.py` 会显式传入 `--algorithm self`，因此该对比覆盖自研算法的逐格一致性；MinerU 与 VLM 算法单独验收。
 - **合并与网格异常有兜底**：结构模型漏判 `rowspan`、检测框误合并相邻行、检测框多出一行时，会按检测框与结构 token 的几何关系重建网格，而不是把错误直接写进 Excel。
 
 ```text
+skip (not strict): verify/bank_statement_complex_terminal_scan_2p.pdf — 扫描件无文本层且红章压字…
+== bank_statement_complex_online_6m_encrypted.pdf
+52 rows x 7 cols, 0 mismatched cell(s)
+== bank_statement_simple_online_1p.pdf
+13 rows x 6 cols, 0 mismatched cell(s)
 == Clipboard_20261206_145958.png
 6 rows x 4 cols, 0 mismatched cell(s)
 == Clipboard_20261206_150103.png
@@ -46,26 +65,28 @@
 26 rows x 13 cols, 0 mismatched cell(s)
 == 测试图.png
 43 rows x 15 cols, 0 mismatched cell(s)
-6/6 image(s) match, 0 failed
+8/8 image(s) match, 0 failed
 ```
 
 ### 全：从截图到可编辑表格的完整链路
 
 | 环节 | 能力 |
 | --- | --- |
-| **输入** | 拖拽、打开文件、`Ctrl+V` 粘贴截图、全局快捷键读取剪贴板；支持 PNG / JPG / BMP / WebP / TIFF / HEIC（需系统已安装解码器，自动应用 EXIF 方向）以及 **多页 PDF（含加密银行流水、网银导出电子版与线下自助终端打印扫描件）**，自动逐页渲染并合并跨页表格、去除重复表头与页码页脚。 |
-| **识别** | 有线 / 无线表格自动分类；文本检测 + 识别；表格结构 `SLANet_plus`；RT-DETR 单元格检测；合并单元格 `rowspan` / `colspan`；列宽 / 行高还原；超宽 / 密集有线表按原图网格线重建结构，弱框线时回退分栏识别。 |
-| **已知限制** | 密集截图上 `PP-OCRv6_small_rec` 仍可能单字误识（例如「那坡县」→「邢坡县」）；结构识别与网格重建不受影响。高分辨率长页上，紧贴列线的相邻列文字会被文本检测连成一个框，现按实际画出的竖线切开后分别识别；但浅色水印（如「第1页」）压线时仍可能被切成碎片进入邻格。 |
-| **导出** | 导出 XLSX、一键写入 WPS、复制表格（TSV）、复制带合并信息的 HTML 表格；结果表可直接选中单元格复制。 |
-| **自动化** | CLI 支持单张、多张与路径清单批量识别；`--out-dir` 批量落盘；单张失败不中断整批；有失败时退出码为 `1`。 |
-| **部署** | 默认离线；可选云端 PP-OCRv6 / PP-OCRv5；模型按需自动下载、断点续传、SHA-256 校验；软件自动更新；系统托盘、单实例、卸载脚本。 |
+| **输入** | 拖拽、打开文件、`Ctrl+V` 粘贴截图、全局快捷键读取剪贴板；支持 PNG / JPG / BMP / WebP / TIFF / HEIC（需系统已安装解码器，自动应用 EXIF 方向）以及 **多页 PDF（含加密银行流水、网银导出电子版与线下自助终端打印扫描件）**。PDF 预览支持翻页、页码跳转与页码范围；识别时自动逐页处理、合并跨页表格、去除重复表头与页码页脚。 |
+| **识别** | 四档算法：**MinerU v4.4.1（默认）**、**自研流水线**、**MinerU Standard（VLM 混合）**、**MinerU Advanced（VLM 全量）**。自研与 MinerU 基础版走本地 PP-OCR 文本检测/识别、`SLANet_plus` 表格结构、RT-DETR 单元格检测，并按原图网格线重建超宽 / 密集有线表；VLM 模式用 MinerU2.5-Pro-1.2B 直接输出 OTSL / HTML 表格，支持 CPU 与 GPU（CUDA / Vulkan）。 |
+| **已知限制** | 密集截图上 `PP-OCRv6_small_rec` 仍可能单字误识（例如「那坡县」→「邢坡县」）；结构识别与网格重建不受影响。高分辨率长页上，紧贴列线的相邻列文字会被文本检测连成一个框，现按实际画出的竖线切开后分别识别；但浅色水印（如「第1页」）压线时仍可能被切成碎片进入邻格。扫描件 PDF 上若红色业务章**不透明地压住**交易文字，底层笔画已丢失，OCR 无法逐字恢复（`verify/` 中保留为人工样例，不参与严格逐格比对）。 |
+| **导出** | 导出 XLSX、一键写入 WPS、复制表格（TSV）、复制带合并信息的 HTML 表格；结果表可直接选中单元格复制。多表 / 多页结果可切换预览并全部导出。 |
+| **自动化** | CLI 支持单张、多张与路径清单批量识别；`--out-dir` 批量落盘；单张失败不中断整批；有失败时退出码为 `1`。算法、VLM 设备、PDF 参数与图像增强均可通过命令行指定。 |
+| **部署** | 默认离线；可选云端 PP-OCRv6 / PP-OCRv5 与腾讯云表格识别；Paddle 模型与 MinerU VLM GGUF 按需自动下载、断点续传、SHA-256 校验；软件自动更新；系统托盘、单实例、卸载脚本。 |
 
 ### 美观：原生 Fluent 界面，不套浏览器
 
 - **Win32 + Direct2D + DirectComposition**：Windows 11 上启用 Mica / Acrylic 材质背景，Windows 10 自动回退为不透明背景；自绘标题栏、圆角卡片与控件。
 - **亮色 / 暗色跟随系统**：也可手动切换；支持每显示器 DPI 缩放、窗口置顶。
 - **分阶段进度卡片**：模型加载、图片解码、表格分类、文本检测、文本识别、结构识别等阶段分别展示，不再是一个无反馈的等待条。
-- **图片预览**：适应窗口、1:1 原始尺寸、放大 / 缩小；结果表格支持滚动、单元格选中、双击复制、`Shift+滚轮` 横向滚动。
+- **图片 / PDF 预览**：适应窗口、1:1 原始尺寸、放大 / 缩小；PDF 支持翻页、页码跳转与底部页码胶囊。结果表格支持滚动、单元格选中、双击复制、`Shift+滚轮` 横向滚动。
+- **PDF 专用工具栏**：预览栏直接调整页码范围、仅当前页、文本层、跨页合并与去页眉脚；加密 PDF 使用与应用同主题的内嵌密码框。
+- **五类设置页**：识别与导出、图像增强、PDF 文档、快捷键、常规，统一 Fluent 卡片与分段控件。
 - **桌面级细节**：系统托盘、单实例唤醒、快捷键自定义、关闭时选择最小化到托盘或完全退出。
 
 ## 合并单元格识别效果
@@ -92,9 +113,11 @@
 
 ## 系统要求
 
-Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`paddle_inference.dll`、`phi.dll`、`mkldnn.dll`、`common.dll`、`mklml.dll`、`libiomp5md.dll`、`vcomp140.dll`），解压即用，**无需安装 Visual C++ 运行库**。其中 `vcomp140.dll` 是 `mkldnn.dll` 依赖的 OpenMP 运行时，随包分发可避免系统运行库缺失或版本不符时启动失败（`0xc0000142`，`STATUS_DLL_INIT_FAILED`）。
+Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`paddle_inference.dll`、`phi.dll`、`mkldnn.dll`、`common.dll`、`mklml.dll`、`libiomp5md.dll`、`vcomp140.dll`、`pdfium.dll`，以及 VLM 用的 `llama.dll` / `mtmd.dll` / `ggml*.dll` / `libomp.dll` 与 `llama\` 后端目录），解压即用，**无需安装 Visual C++ 运行库**。其中 `vcomp140.dll` 是 `mkldnn.dll` 依赖的 OpenMP 运行时，随包分发可避免系统运行库缺失或版本不符时启动失败（`0xc0000142`，`STATUS_DLL_INIT_FAILED`）。
 
-**硬件要求（本地识别）**：CPU 必须支持 **AVX 指令集**（2011 年后的 Intel / AMD 处理器基本都支持）。在虚拟机 / 云桌面 / 远程桌面上运行时，需要在宿主机或虚拟化平台**开启 AVX（及 XSAVE）透传**，否则本地推理引擎无法加载。仅使用腾讯云识别时不需要 AVX，也不需要本机任何推理 DLL。
+**硬件要求（本地识别）**：CPU 必须支持 **AVX 指令集**（2011 年后的 Intel / AMD 处理器基本都支持）。在虚拟机 / 云桌面 / 远程桌面上运行时，需要在宿主机或虚拟化平台**开启 AVX（及 XSAVE）透传**，否则本地推理引擎无法加载。仅使用腾讯云识别图片时不需要 AVX，也不需要本机推理 DLL；识别 PDF 仍需 `pdfium.dll` 在本地渲染页面。
+
+**VLM 硬件要求（MinerU Standard / Advanced）**：CPU 模式同样要求 AVX；GPU 加速可选，支持 Vulkan 与 CUDA，显存不足或驱动不支持时自动回退 CPU。VLM 权重（Q8_0 约 1.2 GB）首次使用时下载，CPU 推理建议至少 8 GB 可用内存。
 
 **企业版注意事项**：
 
@@ -109,13 +132,21 @@ Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`pad
 
 **图形界面无需手动准备模型**：首次点击「开始识别」时，按 `resources/models.json` **按需下载**——只取当前下拉所选的表格结构 / 检测 / 识别模型，以及必需的表格分类模型；单元格检测模型要等图片分类出「有线 / 无线」后，**只下载实际用到的那一个**。每个包都校验文件大小与 SHA-256 后解包到可执行文件同级目录的 `models\<id>\`，界面顶部显示进度。下载失败会提示网络问题。
 
+**MinerU VLM 模型按需下载**：选择 MinerU Standard / Advanced 时，只有真正走到 VLM 推理才会下载 `MinerU2.5-Pro-1.2B` 的 GGUF 解码器与视觉投影（Q8_0 合计约 1.2 GB；优先 ModelScope，其次 HF-Mirror / Hugging Face），同样校验大小与 SHA-256 后解包到 `models\MinerU2.5-Pro-1.2B\`。电子版 PDF 走文本层的路径不会触发这次下载。llama.cpp 运行时（`llama.dll` / `mtmd.dll` / `ggml*.dll` / `libomp.dll` 与 `llama\` 后端目录）由源码构建复制到程序目录，发布包需一并包含。
+
 如需离线、批量预下载，或给 CLI 使用，可运行：
 
 ```bat
+rem Paddle 本地模型（自研 / MinerU 基础版共用）
 python tools\fetch_models.py
+
+rem llama.cpp 运行时 + MinerU2.5-Pro GGUF 权重（Standard / Advanced 需要）
+python tools\fetch_llama.py --backend vulkan --download-model
 ```
 
-**模型配置与自动更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。
+> CLI 默认也会按需自动下载缺失模型；离线或严格受控环境可传 `--no-auto-download` 关闭。
+
+**识别配置与自动更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。
 
 **软件本体自动更新**：当前应用版本 **1.1.6**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
 
@@ -141,10 +172,23 @@ build\Snap2Excel-PP.exe --models models
 
 **基本操作：**
 
-1. 点击 **打开图片**、**粘贴截图**（`Ctrl+V`），或直接将图片拖入中间预览区。
-2. 在左侧「模型配置」中按需调整模型组合（可随时点击 **恢复推荐方案** 重置为默认配置）。
+1. 点击 **打开文件**、**粘贴截图**（`Ctrl+V`），或直接将图片 / PDF 拖入中间预览区。
+2. 在左侧「识别配置」中选择 **识别算法**（默认 MinerU v4.4.1；Standard / Advanced 会额外显示 **VLM 推理设备**），并按需调整文本来源与模型组合（可随时点击 **恢复推荐方案** 重置为默认配置）。
 3. 点击 **开始识别**，结果表格将实时显示在右侧区域。
 4. 点击 **导出 XLSX**、**写入 WPS** 或 **复制表格 (TSV)** 获取结果。
+
+**PDF 文档操作：**
+
+1. 打开或拖入 PDF 后，中间预览区显示 **PDF 预览**，标题栏标注是否加密、总页数与当前缩放。
+2. 翻页：点击底部 `‹ 1 / 3 ›` 胶囊的左右箭头，或按 `PageUp` / `PageDown`、`Shift+滚轮`；点击页码按钮可输入页码直接跳转。
+3. 预览栏（预览卡片顶部）可直接设置：
+   - **页码**：1-based 页码范围，如 `1-3,5`、`2-`；留空识别全部页面；
+   - **仅当前页**：一键把范围设为当前预览页，再次点击恢复全部；
+   - **文本层**：电子版 PDF 优先提取原生文本层（自研 / MinerU Standard 生效）；关闭则强制渲染后 OCR；
+   - **跨页合并**：自动拼接连续页面上的同结构表格并去除重复表头；
+   - **去页眉脚**：合并时过滤页码、打印时间等页眉页脚噪点行。
+4. 加密 PDF 会弹出与应用同主题的密码框；密码只用于本次打开，不写入磁盘。
+5. 更多默认项在 **设置 → PDF 文档** 中配置：文本层优先、自动跨页合并、页眉页脚过滤、扫描件渲染分辨率（150 / 200 / 300 DPI）。
 
 > **后台快速识别**：在任意程序中按 `Ctrl+Win+V`（全局快捷键），程序会读取剪贴板里最新的图片。开启设置中的 **后台识别后自动复制 (TSV)** 时，识别完成后自动把表格复制到剪贴板并弹出托盘通知，直接在 Excel / WPS 中 `Ctrl+V` 即可；关闭该选项（默认）则改为弹出导出选项窗口。窗口最小化到托盘时同样有效。
 >
@@ -162,7 +206,7 @@ build\Snap2Excel-PP.exe --models models
 | --- | --- |
 | 📌 置顶 | 切换窗口置顶（Always on Top），按钮点亮表示已置顶 |
 | ☀ / 🌙 主题 | 在亮色与暗色主题间切换；默认跟随系统主题，手动切换后不再跟随 |
-| ⚙ 设置 | 打开「快捷键设置」：自定义或清空所有全局与应用内快捷键，支持一键恢复默认（也可从托盘右键菜单进入） |
+| ⚙ 设置 | 打开设置（识别与导出 / 图像增强 / PDF 文档 / 快捷键 / 常规五页）：可配置自动复制、图像增强默认项、PDF 选项、全局与应用内快捷键、主题与更新（也可从托盘右键菜单进入快捷键页） |
 | ⟳ 检查更新 | 立即检查 GitHub 最新 Release |
 | ⓘ 关于 | 打开项目的 GitHub 仓库页面 |
 
@@ -170,7 +214,7 @@ build\Snap2Excel-PP.exe --models models
 
 | 默认快捷键 | 作用 |
 | --- | --- |
-| `Ctrl+O` | 打开图片 |
+| `Ctrl+O` | 打开文件（图片 / PDF） |
 | `Ctrl+V` | 粘贴剪贴板截图（未聚焦输入框时） |
 | `F5` | 开始识别 |
 | `Esc` | 取消识别 / 关闭下拉框 / 取消选中单元格 |
@@ -213,6 +257,20 @@ build\Snap2Excel-PP-cli.exe a.png b.png --models models
 - 单张失败不会中断整批：错误打印到 stderr，其余图片继续识别，结束时汇总成功/失败数量，有失败时退出码为 `1`。
 - 批量模式会让所有模型常驻内存（单元格检测模型同一时刻只保留一个），峰值内存比单张模式高；单张识别仍沿用逐阶段加载/释放的低内存策略。
 - `--styled`：导出时把数字/百分比/金额写成真正的数值单元格，并加上细边框、表头底色与自动对齐（默认关闭，保证逐单元格文本与参考结果一致）。
+- 识别算法（默认 `mineru`）：
+  - `--algorithm self`：自研流水线，Golden Test 基线；
+  - `--algorithm mineru`（或 `--mineru`）：MinerU v4.4.1 C++ 移植，默认；
+  - `--algorithm standard`（或 `--mineru-standard`）：电子版 PDF 走文本层，其余用 MinerU2.5-Pro VLM；
+  - `--algorithm advanced`（或 `--mineru-advanced`）：全部图片 / PDF 页走 VLM。
+- VLM 选项（仅 Standard / Advanced 生效）：
+  - `--vlm-device auto|gpu|cpu`：推理设备，默认 `auto`（优先 GPU，失败回退 CPU）；
+  - `--vlm-model <gguf>` / `--vlm-mmproj <gguf>`：显式指定解码器与视觉投影权重；
+  - `--vlm-gpu-layers <n>`：卸载到 GPU 的层数（默认全部）；
+  - `--vlm-threads <n>`：CPU 线程数（默认使用全部物理 P 核）；
+  - `--vlm-url <url>`：改用 OpenAI 兼容的远程 VLM 服务（llama-server / vLLM / LMDeploy），不加载本地权重；
+  - `--llama-dir <dir>`：`llama-server.exe` / `llama-mtmd-cli.exe` 所在目录。
+- `--grid-sensitivity auto|standard|adaptive|high`：网格线检测灵敏度，默认 `auto` 逐级升级。
+- `--no-auto-download`：禁用缺失模型的自动下载（离线环境）。
 - 图像增强（默认全部关闭，这些处理会改变识别文本；可按项单独启用，或用 `--enhance` 一键全开）：
   - `--enhance-crop`：**纯色留白裁剪**——裁掉四周占比 ≥ 8% 的纯色留白/壁纸，保留更高表格分辨率；
   - `--enhance-invert`：**深色模式反色**——检测深色背景+浅色文字截图并反色为浅色底；
@@ -221,13 +279,14 @@ build\Snap2Excel-PP-cli.exe a.png b.png --models models
   - `--enhance-color-rules`：**彩色表格线检测**——额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建；
   - `--enhance-watermark`：**水印去除**——识别前擦除覆盖在表格上的大面积半透明水印（如页脚「第 1 页」），避免水印被当成单元格文字；
   - `--enhance`：等价于同时开启以上全部 6 项增强。
-- PDF 识别选项（电子版 PDF 直接读取内置文本层精确重建表格；扫描件回退 Windows 10/11 `Windows.Data.Pdf` 渲染 + OCR；默认开启跨页表格合并，适合银行流水明细）：
+- PDF 识别选项（使用内置 PDFium 加载与高 DPI 渲染；电子版 PDF 在自研 / MinerU Standard 下直接读取文本层精确重建表格，MinerU 基础版 / Advanced 与扫描件走渲染 + OCR；默认开启跨页表格合并，适合银行流水明细）：
   - `--pdf-pages <spec>`：指定 1-based 页码范围（如 `1-5,8`、`2-`，默认全部页面）；
   - `--pdf-password <pwd>`：加密 PDF 打开密码（也可通过环境变量 `SNAP2EXCEL_PDF_PASSWORD` 传入）；
   - `--pdf-dpi <72..400>`：页面渲染分辨率（默认 `200` DPI，兼顾密集流水字形清晰度与内存）；
   - `--pdf-no-merge`：关闭跨页合并，每页输出为独立工作表；
-  - `--pdf-keep-noise`：跨页合并时保留页码 / 打印时间等页脚行。
+  - `--pdf-keep-noise`：跨页合并时保留页码 / 打印时间等页脚行；
   - `--pdf-force-ocr`：强制对 PDF 走「渲染成图 + OCR」（默认电子版 PDF 优先读文本层，最精确）。
+  - 示例：`build\Snap2Excel-PP-cli.exe statement.pdf --models models --pdf-password 123456 --pdf-pages 1-3 --algorithm self --out statement.xlsx`
   - 提示：线下自助终端打印/扫描的带水印或轻微倾斜流水，建议配合 `--enhance-watermark --enhance-deskew --enhance-crop --styled` 使用。
 
 ### 4. 卸载
@@ -241,9 +300,20 @@ build\Snap2Excel-PP-cli.exe a.png b.png --models models
 
 如需保留模型以便日后重装，可先备份程序目录下的 `models\`。
 
-## 默认推荐模型组合
+## 识别算法
 
-以下组合经过逐单元格一致性验证，为程序默认配置：
+| 算法 | 默认 | 适用场景 | 说明 |
+| --- | --- | --- | --- |
+| **MinerU v4.4.1**（`mineru`） | ✅ | 常规截图、密集有线表 | MinerU PP-OCR 表格流水线的 C++ 移植：`SLANet_plus` TableMatch + 有线表 TableRecover + 跨格文本切分；与自研算法共用本地 PP-OCR 模型，不依赖 VLM |
+| **自研流水线**（`self`） |  | Golden Test 基线、需要逐格与 PaddleX 对齐 | PP-OCRv6 + `SLANet_plus` + RT-DETR 单元格检测 + CV 网格重建；参考结果由该算法生成 |
+| **MinerU Standard**（`standard`） |  | 电子版 PDF + 复杂图片 / 扫描件 | 电子版 PDF 优先原生文本层；图片、扫描件与复杂表回退到 MinerU2.5-Pro-1.2B VLM（CPU / GPU） |
+| **MinerU Advanced**（`advanced`） |  | 版式复杂、愿意用 VLM 全量推理 | 所有图片与 PDF 页面都交给 MinerU2.5-Pro VLM 端到端识别 |
+
+VLM 模式通过 llama.cpp 运行，`VLM 推理设备` / `--vlm-device` 可选自动（GPU 优先、CPU 回退）、仅 GPU（CUDA / Vulkan）或仅 CPU；也可用 `--vlm-url` 指向远程 OpenAI 兼容服务，此时本机不需要 VLM 权重与 llama 运行时。
+
+## 默认推荐模型组合（自研 / MinerU 基础版）
+
+以下组合经过逐单元格一致性验证，为自研算法默认配置（MinerU v4.4.1 复用同一套 PP-OCR / `SLANet_plus` 模型）：
 
 | 模块 | 模型 / 配置 |
 | --- | --- |
@@ -260,7 +330,7 @@ build\Snap2Excel-PP-cli.exe a.png b.png --models models
 默认完全离线。如需使用云端文本识别，可在 GUI 的 **文本来源** 中选择 `云端 PP-OCRv6` 或 `云端 PP-OCRv5`，或在 CLI 中传入 `--cloud` 参数。该模式仅将**文本检测 + 文本识别**替换为 PaddleOCR AI Studio 异步任务 API，表格结构、表格分类与单元格检测仍在本地执行。
 
 1. 前往 [AI Studio 访问令牌](https://aistudio.baidu.com/account/accessToken) 获取 Token。
-2. **GUI 配置**：切换至云端模式后，模型配置区会显示「云端 Token」输入框。粘贴后点击 **保存 Token** 或按 `Enter`（支持右侧眼睛图标切换掩码，按 `Ctrl+T` 可快速聚焦）。Token 通过 Windows DPAPI 加密保存于 `HKCU\Software\PPTableOCR`，仅当前用户可解密；若未保存则自动回退读取环境变量 `PADDLEOCR_TOKEN`。
+2. **GUI 配置**：切换至云端模式后，识别配置区会显示「云端 Token」输入框。粘贴后点击 **保存 Token** 或按 `Enter`（支持右侧眼睛图标切换掩码，按 `Ctrl+T` 可快速聚焦）。Token 通过 Windows DPAPI 加密保存于 `HKCU\Software\PPTableOCR`，仅当前用户可解密；若未保存则自动回退读取环境变量 `PADDLEOCR_TOKEN`。
 3. **CLI / 脚本化调用**：
 
 ```bat
@@ -294,7 +364,7 @@ rem 可选：set TENCENTCLOUD_REGION=ap-guangzhou
 build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 ```
 
-腾讯云模式不需要 `--models`，也不能与 `--cloud` 同时使用。
+腾讯云模式不需要 `--models`，也不能与 `--cloud` 同时使用；GUI 中选择腾讯云后，识别算法下拉不可用（由云端直接返回表格结构）。
 
 **注意事项：**
 
@@ -340,9 +410,16 @@ build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 | 腾讯云识别失败：`<Message>`（`<Code>`） | 密钥错误、服务未开通、欠费、限频或图片过大 | 按 Code 处理；确认已开通文字识别并检查 `TENCENTCLOUD_REGION` |
 | 未配置腾讯云 SecretId / SecretKey | 选择腾讯云来源但未填写或未设置环境变量 | 在 GUI 填写并保存，或设置 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` |
 | 腾讯云未返回单元格坐标 | V2/V3 响应没有可用的 Cells（或 V1 只有无坐标表头） | 改用 V2/V3，或检查图片是否包含可识别表格 |
+| PDF 已加密，请提供打开密码（命令行使用 `--pdf-password`） | 加密 PDF 未提供密码，或脚本化调用（`--image` + `--export`）无法弹窗 | GUI 会弹出密码框；CLI / 脚本传 `--pdf-password` 或设置 `SNAP2EXCEL_PDF_PASSWORD` |
+| PDF 密码错误，请检查后重试 | 输入的打开密码不正确 | 重新输入；确认键盘布局与大小写 |
+| 无法读取 PDF：`<原因>` | 文件损坏、不是有效 PDF，或 PDFium 加载失败 | 用 PDF 阅读器确认文件可打开；必要时重新导出 |
+| PDF 页码范围无效：`<原因>` | 页码范围超出总页数或语法错误 | 使用 `1-3,5`、`2-` 这类 1-based 写法，并确认不超过总页数 |
+| MinerU VLM 模型不可用 / VLM 下载失败 | 未下载 MinerU2.5-Pro GGUF，或网络 / 磁盘空间不足 | 保持联网让程序自动下载，或运行 `python tools\fetch_llama.py --backend vulkan --download-model` |
+| 缺少 llama.cpp 运行时（llama.dll / mtmd.dll / ggml*.dll） | 发布包不完整，或只复制了 exe | 完整解压发布包（含 `llama\` 目录）；或改用自研 / MinerU 基础版 / 腾讯云 |
+| 扫描件红章压字导致个别单元格不一致 | 红色业务章不透明覆盖交易文字，底层笔画已丢失 | 无法通过 OCR 恢复；保留原扫描件或向出具方索取电子版 |
 | 导出失败 / cannot write xlsx | 目标路径不可写、文件被 Excel/WPS 占用 | 关闭已打开的同名文件，或换保存位置 |
 | 当前 CPU 或虚拟机未启用 AVX 指令集… | 处理器无 AVX，或虚拟机 / 云桌面未开启 AVX 透传 | 换支持 AVX 的设备，或在虚拟化平台开启 AVX；也可改用腾讯云识别 |
-| 程序目录缺少本地推理组件 `<dll>` | 未完整解压，或只复制了 exe | 完整解压发布包（9 个文件）后重试 |
+| 程序目录缺少本地推理组件 `<dll>` | 未完整解压，或只复制了 exe | 完整解压发布包（两个 exe + 全部 DLL + `llama\` 目录）后重试 |
 | 本地推理组件 `<dll>` 初始化失败（0xc0000142） | 企业安全策略（AppLocker / WDAC / 杀软 / EDR）拦截未签名 DLL，或 MotW 未解除 | 解除下载锁定，把程序目录加入白名单；或改用腾讯云识别 |
 | 本地推理组件 `<dll>` 加载时崩溃（异常码 0x…） | 驱动 / 硬件异常或安全软件 Hook 导致 DLL 初始化崩溃 | 更新驱动；把程序目录加入安全软件白名单 |
 | 本地推理组件 `<dll>` 的依赖文件缺失（错误 126） | 发布包不完整 | 重新下载并完整解压 |
@@ -360,7 +437,9 @@ build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 | --- | --- |
 | Paddle Inference 3.2.2 (Windows CPU, VS2019 x64) | [paddle_inference.zip](https://paddle-inference-lib.bj.bcebos.com/3.2.2/cxx_c/Windows/CPU/x86-64_avx-mkl-vs2019/paddle_inference.zip) |
 | OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
-| PDFium (Windows x64 prebuilt, BSD) | 运行 `python tools\fetch_pdfium.py` 下载解包至 `third_party/pdfium`；用于电子版 PDF 文本层表格提取（`src/pdf_text.cpp`） |
+| PDFium (Windows x64 prebuilt, BSD) | 运行 `python tools\fetch_pdfium.py` 下载解包至 `third_party/pdfium`；用于 PDF 加载 / 高 DPI 渲染（`src/pdf_render.cpp`）与电子版文本层表格提取（`src/pdf_text.cpp`） |
+| llama.cpp Windows x64 SDK（可选，VLM 后端） | 运行 `python tools\fetch_llama.py --backend vulkan` 下载 CPU / Vulkan / CUDA 运行时、头文件与导入库至 `third_party/llama`；存在 `llama.h` / `mtmd.h` / `llama.lib` / `mtmd.lib` 时自动启用原生 VLM 后端 |
+| MinerU2.5-Pro-2605-1.2B GGUF（可选，VLM 权重） | `python tools\fetch_llama.py --skip-runtime --download-model`，或首次使用 VLM 时由程序自动下载至 `models\MinerU2.5-Pro-1.2B\` |
 | Clipper 6.4.2 | 来自 `pyclipper 1.3.0.post6` sdist 的 `clipper.cpp` / `clipper.hpp` |
 | nlohmann/json 3.11.3 | 单头文件 |
 | miniz 3.0.2 | 读取 Release 更新包（deflate zip），MIT |
@@ -368,7 +447,7 @@ build\Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 
 ### 编译命令
 
-任选以下方式之一（均会自动将 `paddle_inference.dll`、`phi.dll`、`common.dll`、`mkldnn.dll`、`mklml.dll`、`libiomp5md.dll` 以及从 VC++ Redistributable 取得的 `vcomp140.dll` 复制至可执行文件同级目录）：
+任选以下方式之一（均会自动将 `paddle_inference.dll`、`phi.dll`、`common.dll`、`mkldnn.dll`、`mklml.dll`、`libiomp5md.dll` 以及从 VC++ Redistributable 取得的 `vcomp140.dll` 复制至可执行文件同级目录；检测到 `third_party/llama` 时还会复制 `ggml.dll` / `ggml-base.dll` / `libomp.dll` / `llama.dll` / `mtmd.dll`，并把完整后端插件放到 `build\llama\`）：
 
 ```bat
 rem 方式 1：直接使用 MSVC 命令行脚本
@@ -402,7 +481,9 @@ build\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 python tools\verify_release_bundle.py --dir build
 ```
 
-它会检查 9 个二进制是否齐全、是否均为 AMD64，以及两个 exe 的普通导入表**不含** `paddle_inference.dll`、延迟导入表**包含**它。任一项不通过则退出码非 0，不得打包发布。
+它会检查 9 个核心二进制是否齐全、是否均为 AMD64，以及两个 exe 的普通导入表**不含** `paddle_inference.dll`、延迟导入表**包含**它。任一项不通过则退出码非 0，不得打包发布。
+
+> 发布包还必须包含 `pdfium.dll`（PDF 预览 / 渲染 / 文本层）与 llama.cpp 运行时（`ggml.dll`、`ggml-base.dll`、`libomp.dll`、`llama.dll`、`mtmd.dll` 及 `llama\` 后端插件目录，供 VLM 使用）。`verify_release_bundle.py` 目前只校验 Paddle 侧的 9 个核心二进制。
 
 ## 验收与 Golden Test
 
@@ -414,13 +495,15 @@ rem 2. 在仓库根目录运行：
 python tools\verify_golden.py
 ```
 
-脚本会对 `verify\` 下的每张图片运行 CLI，把实际结果写到 `out\verify_actual\`，再与 `verify\<图片名>.xlsx` 逐单元格比对。
+脚本会对 `verify\` 下的每张图片 / PDF 运行 CLI（固定 `--algorithm self`），把实际结果写到 `out\verify_actual\`，再与 `verify\<图片名>.xlsx` 逐单元格比对。
 
 **通过标准：**
 
-- 每张图片都输出 `0 mismatched cell(s)`；
-- 脚本最后一行形如 `6/6 image(s) match, 0 failed`；
+- 每张参与严格比对的图片都输出 `0 mismatched cell(s)`；
+- 脚本最后一行形如 `8/8 image(s) match, 0 failed`；
 - 脚本退出码为 `0`。
+
+`verify\` 当前包含 6 张 PNG 与 3 个 PDF；其中 `bank_statement_complex_terminal_scan_2p.pdf`（无文本层、红章压字的扫描件）在 `SKIP_STRICT` 中列为人工样例，只打印 `skip (not strict)`，不计入 8/8。需要额外参数的样例登记在 `IMAGE_ARGS`：加密 PDF 使用 `--pdf-password`，带水印考评表使用 `--enhance-watermark`。
 
 单张图片也可用 `run_golden.bat` 快速比对：
 
@@ -441,36 +524,44 @@ Snap2Excel-PP/
 │   ├── win_path.h         # 非 ASCII 路径的宽字符 Win32 I/O
 │   ├── models.h           # DB 文本检测、CTC 文本识别、SLANet 表格结构模型及前后处理
 │   ├── pipeline.h         # 表格分类、RT-DETR 单元格检测、OCR 流水线、单元格匹配与 HTML 生成
-│   ├── preprocess.h       # 可选图像预处理：纯色留白裁剪、深色模式反色、倾斜校正（可单独开关）
-│   ├── recognizer.h/.cpp  # 可复用的端到端识别流水线（CLI 与 GUI 共用）
+│   ├── preprocess.h       # 可选图像预处理：纯色留白裁剪、深色模式反色、倾斜校正、水印/红章去除
+│   ├── wired_grid.h       # 有线表网格线检测、行列聚簇与合并单元格并查集重建
+│   ├── pdf_render.h/.cpp  # PDFium 加载、密码打开与高 DPI 页面渲染（预览 + 识别）
+│   ├── pdf_text.h/.cpp    # 电子版 PDF 原生文本层 → 表格（全角符号 / 换行 / 单元格定位）
+│   ├── pdf_merge.h        # 跨页续表合并：去重表头、过滤页码页脚、CellSpan 重锚定
+│   ├── mineru_table.h/.cpp# MinerU PP-OCR 表格流水线 C++ 移植（TableMatch / TableRecover / 跨格切分）
+│   ├── mineru_vlm.h/.cpp  # MinerU2.5-Pro VLM（llama.cpp / 远程 OpenAI 兼容服务）+ OTSL→HTML
+│   ├── recognizer.h/.cpp  # 可复用的端到端识别流水线（CLI 与 GUI 共用，含 PDF / 算法分派）
 │   ├── cloud_ocr.h/.cpp   # 可选云端 OCR（PaddleOCR AI Studio 异步任务 API）
 │   ├── http_client.h      # WinHTTP 请求封装（云端 OCR 共用）
 │   ├── tencent_ocr.h/.cpp # 腾讯云表格识别 v1/v2/v3（TC3 签名、单元格 → TableResult）
-│   ├── model_fetch.cpp/.h # 模型清单、校验、解包与断点续传
+│   ├── model_fetch.cpp/.h # 模型清单、校验、解包与断点续传（含 MinerU VLM GGUF）
 │   ├── mirror_fetch.cpp/.h # GitHub 镜像测速、分段下载与清单多源校验
 │   ├── xlsx.h             # 无依赖 XLSX 写出器（inline string + stored ZIP）
-│   ├── main.cpp           # CLI 入口（单张 / 批量）
-│   └── gui.cpp            # Win32 + Direct2D 图形界面
+│   ├── main.cpp           # CLI 入口（单张 / 批量 / PDF / 算法 / VLM）
+│   └── gui.cpp            # Win32 + Direct2D 图形界面（含 PDF 预览与设置页）
 ├── resources/
-│   ├── models.json        # 模型清单（URL 模板、size、sha256、默认配置）
+│   ├── models.json        # 模型清单（URL 模板、size、sha256、默认配置、VLM 下载源）
 │   ├── pipeline.json      # 流水线生效参数
-│   ├── config.json        # 模型下拉选项、OCR 来源、更新仓库配置
+│   ├── config.json        # 算法 / 模型下拉选项、OCR 来源、更新仓库配置
 │   ├── app_version.h      # 版本号唯一来源
 │   ├── app.manifest       # UTF-8 活动代码页 / 兼容性清单
 │   ├── app.rc / app.ico   # 窗口与可执行文件图标（GUI 与 CLI 共用）
 │   └── resource.h         # 资源 ID 定义
 ├── tools/
-│   ├── fetch_models.py    # 下载、校验并解包模型至 ./models
-│   ├── verify_golden.py   # 批量运行 verify/ 语料并逐单元格比对
+│   ├── fetch_models.py    # 下载、校验并解包 Paddle 模型至 ./models
+│   ├── fetch_llama.py     # 下载 llama.cpp 运行时 / 头文件 / 导入库与 MinerU VLM GGUF
+│   ├── fetch_pdfium.py    # 下载解包 PDFium 至 third_party/pdfium
+│   ├── verify_golden.py   # 批量运行 verify/ 语料（含 PDF）并逐单元格比对
 │   ├── compare_xlsx.py    # 逐单元格比对两个 XLSX
 │   ├── py_dump.py         # 导出 Python 参考实现的中间结果用于排查对齐
 │   └── make_icon.py       # 生成 resources/app.ico
-├── assets/                # README 展示截图与效果图
-├── third_party/           # Paddle Inference / OpenCV / Clipper / nlohmann_json / miniz / microtar
-├── verify/                # 本地 Golden 语料（图片 + 参考 xlsx，git 忽略）
+├── assets/                # README 展示截图与效果图（含 PDF 工作流与设置页）
+├── third_party/           # Paddle Inference / OpenCV / PDFium / llama.cpp / Clipper / nlohmann_json / miniz / microtar
+├── verify/                # 本地 Golden 语料（图片 / PDF + 参考 xlsx，git 忽略）
 ├── out/                   # 构建日志、临时结果与 verify_actual（git 忽略）
 ├── build/                 # 可执行文件与运行时 DLL（git 忽略）
-└── models/                # 已解包的模型目录（由 fetch_models.py 生成）
+└── models/                # 已解包的模型目录（由 fetch_models.py / fetch_llama.py 生成）
 ```
 
 <details>
@@ -495,6 +586,9 @@ Snap2Excel-PP/
 15. **超宽 / 密集（有线）表的结构重建**：`SLANet_plus` 会把输入长边缩放到 488 px；对 1200×850、约 43 行的宽表，每行只剩约 8 px，相邻行会被合并（43 行只识别出 28 行，多行文字挤进同一格）；对 2904×3902 的长页，则会损失列的细节（12 列只预测出 8 列）。OCR 文本行数 ≥ 6 时即尝试用原图分辨率重建结构，不再以表格分类结果为前提（分类器把密排有线表判成无线时同样生效）：`src/wired_grid.h` 融合中性色与局部自适应阈值提取横 / 竖框线掩码（深色表头内的浅色线也能命中，色带等粗填充被过滤），投影聚簇得到行列线；相邻原子格之间的边界在线段掩码中缺失即视为合并单元格，用并查集还原任意位置的 `rowspan` / `colspan`。文字直接复用整图 OCR 框，先按“框面积 70% 落在格内”归位，压线的孤立框再按中心点兜底。该路径只做毫秒级 CV，不再重跑任何模型。只有行数恢复至少 +2（且与 OCR 行数匹配），或列数恢复至少 +2（且行数不减少超过 1），所有合并区域为严格矩形、匹配框数与字符总量均不低于原结果的 95% 时才替换。CV 提线失败（极淡虚线、无内竖线等）时，回退到分栏兜底：仅在分类为有线表、结构行数低于 OCR 行数的 85% 且列数 ≥ 9 时，沿竖线切出约 5 列的窄条，复用常驻的结构 / 单元格模型和整图 OCR 框（不重跑文本检测与识别、不重跑分类），再按列拼接；各段行数一致且比原结果至少多 2 行时才采用，普通表格不受影响。
 16. **高分辨率扫描的检测分辨率**：文本检测长边默认 960。长边超过 1600 px 时改用 1440：960 会把 A4 扫描缩到约 1/4，单字符权重数字（如权重格里的 `6`）落入 DB 低分区被整格漏检；提高检测分辨率能找回这些字形。后续结构 / 单元格 / 识别仍在原图坐标上工作，只有检测需要额外细节；1440 的上限用于控制 det 激活内存（峰值约 1.2–1.7 GB，取决于原图长宽比）。
 17. **跨列线文本框的切分**：高分辨率页在检测缩放后，同一行里紧贴竖框线的两列文字会被 DB 连成一个多边形，整段文字随后按 70% 面积规则落进较宽的一格。检测后、裁剪识别前，用与网格重建相同的线掩码找出框内实际画出的竖线（要求覆盖框高 ≥ 80%，合并单元格内没有画线，不会被切），把多边形沿这些线切成若干矩形分别识别；两侧都需有文字墨迹，避免把 unclip 跨线多出的窄条也切下来。该处理只对长边 > 1600 px 的图片启用，普通截图保持 DB 原始多边形。
+18. **MinerU 基础版对齐**：`src/mineru_table.cpp` 按 MinerU v4.4.1 的 `PaddleTable` / `TableMatch` / `TableRecover` 移植：`SLANet_plus` 输出经 `adapt_slanet_plus` 还原逻辑点；有线表用单元格检测框与 OCR 框做 `match_ocr_cell`（含跨格 OCR 切分）、`fill_blank_rec`、`sorted_ocr_boxes` / `gather_ocr_list_by_row` 与 `plot_html_table`；单元格内多行文本按 CJK / 拉丁 / 数字词边界规则拼接（对应 `table_text.py`）。
+19. **MinerU VLM**：`src/mineru_vlm.cpp` 移植 MinerU2.5 的 OTSL→HTML 与 Layout Detection 解析。PDF 页先跑布局检测定位所有表格与旋转角，再逐表识别；图片直接做表格识别。默认使用进程内 llama.cpp + mtmd 后端，也可管理 `llama-server.exe` 子进程或改走远程 OpenAI 兼容接口；VLM 使用全部物理 P 核，GPU 通过 Vulkan / CUDA 卸载，初始化失败自动回退 CPU。
+20. **PDF 文本层与跨页合并**：电子版 PDF 通过 PDFium 逐页提取字符与坐标，按行列聚类成表格，保留全角符号与换行；扫描件无文本层时回退渲染 + OCR。跨页合并按表头相似度去重（支持两行合并表头与单字噪声），过滤页码 / 打印时间页脚，并把 `CellSpan` 的 `anchorRow` 重锚定到合并后的行号；结构不兼容的表保留为独立工作表，避免破坏列。
 
 </details>
 
