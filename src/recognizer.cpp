@@ -1098,7 +1098,11 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   const std::string tag = (dirs.tableAlgorithm == TableAlgorithm::MinerUAdvanced)
                               ? "mineru_vlm_advanced"
                               : "mineru_vlm_standard";
-  const int cpuThreads = std::max(1, hwProfile.tableBranchThreads);
+  // The VLM (llama.cpp) is a compute-bound matrix-multiply workload that scales with
+  // core count, unlike the memory-bandwidth-bound det/cls/struct/cell branches. It runs
+  // standalone (no CV branch contending), so give it every physical (P-)core by default
+  // instead of the low tableBranchThreads budget; --vlm-threads still overrides.
+  const int cpuThreads = std::max(1, hwProfile.perfCores);
 
   if (reuseModels) {
     if (!vlmEngine) {
