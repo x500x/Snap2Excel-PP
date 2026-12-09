@@ -1,6 +1,6 @@
 # Snap2Excel-PP
 
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.2.2%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-Apache%202.0-green)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.2.2%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![License](https://img.shields.io/badge/License-AGPL%20v3-blue)
 
 **Snap2Excel-PP** 是一款默认完全离线的 Windows 表格图片识别工具：把截图、照片或剪贴板里的表格，直接变成可编辑的 Excel。底层使用 Paddle Inference C++ 推理，前后处理与 PaddleX / PaddleOCR 逐行对齐，**逐单元格**还原文字、合并单元格、列宽与行高；提供原生 Win32 + Direct2D 图形界面与命令行工具，运行时零 Python 依赖。
 
@@ -500,4 +500,4 @@ Snap2Excel-PP/
 
 ## 许可证
 
-本项目采用 [Apache License 2.0](LICENSE) 开源许可。
+本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）开源许可。
