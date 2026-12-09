@@ -45,6 +45,7 @@ struct Args {
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
+  std::string algorithm;        // self | mineru (default self)
   tr::PdfOptions pdf;           // PDF render/page/password/merge options
 };
 
@@ -67,6 +68,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
     else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
+    else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
+    else if (s == "--mineru") a.algorithm = "mineru";
     else if (s == "--pdf-pages" && i + 1 < argc) a.pdf.pageRange = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-password" && i + 1 < argc) a.pdf.password = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-dpi" && i + 1 < argc) a.pdf.dpi = std::atoi(argv[++i]);
@@ -157,7 +160,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: Snap2Excel-PP-cli <image-or-pdf>... --models <dir> "
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
-                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] [--styled] "
+                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] [--algorithm self|mineru] [--styled] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
@@ -199,6 +202,18 @@ int main(int argc, char** argv) {
     else if (mode == "high") dirs.gridSensitivity = tr::GridSensitivity::High;
     else {
       std::fprintf(stderr, "--grid-sensitivity 只能取 auto、standard、adaptive 或 high\n");
+      return 2;
+    }
+  }
+  if (!args.algorithm.empty()) {
+    std::string algo = args.algorithm;
+    for (char& c : algo) c = (char)std::tolower((unsigned char)c);
+    if (algo == "self" || algo == "default" || algo == "native") {
+      dirs.tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
+    } else if (algo == "mineru" || algo == "mineru-ppocr") {
+      dirs.tableAlgorithm = tr::TableAlgorithm::MinerU;
+    } else {
+      std::fprintf(stderr, "--algorithm 只能取 self 或 mineru\n");
       return 2;
     }
   }

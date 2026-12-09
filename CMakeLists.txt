@@ -27,6 +27,7 @@ endif()
 # Recognition core shared by the CLI and the GUI.
 add_library(table_rec_core STATIC
   src/recognizer.cpp
+  src/mineru_table.cpp
   src/cloud_ocr.cpp
   src/tencent_ocr.cpp
   src/pdf_render.cpp
@@ -50,7 +51,7 @@ target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
 # /W4 /WX makes the highest warning level fatal for our code. It is applied per source
 # so vendored translation units can stay at /W0 without cl's "overriding /W4 with /W0"
 # command-line warning. /utf-8 is also per source: clipper.cpp is Latin-1, not UTF-8.
-set_source_files_properties(src/main.cpp src/recognizer.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp
+set_source_files_properties(src/main.cpp src/recognizer.cpp src/mineru_table.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp
   PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
 set_source_files_properties(third_party/clipper.cpp PROPERTIES COMPILE_OPTIONS "/W0")
 

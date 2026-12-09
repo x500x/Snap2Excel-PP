@@ -710,6 +710,7 @@ class RecModel {
 struct StructResult {
   std::vector<std::string> structure;  // tokens incl. <html>..</html>
   std::vector<std::array<int, 8>> bbox;  // per <td> polygon (8 ints) in original image coords
+  std::vector<std::array<double, 8>> bboxFloat;  // unrounded polygon coords (for MinerU parity)
 };
 
 class StructModel {
@@ -824,11 +825,14 @@ class StructModel {
         double scales[8];
         for (int k = 0; k < 4; ++k) { scales[2 * k] = hScale; scales[2 * k + 1] = wScale; }
         std::array<int, 8> b;
+        std::array<double, 8> bf;
         for (int k = 0; k < 8; ++k) {
           double v = (double)bboxPred.data[(size_t)idx * 8 + k] * scales[k];
+          bf[k] = v;
           b[k] = (int)v;  // np.astype(int) truncates toward zero
         }
         res.bbox.push_back(b);
+        res.bboxFloat.push_back(bf);
       }
       res.structure.push_back(text);
     }

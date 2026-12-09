@@ -48,13 +48,13 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc_gui.pdb ^
-  /c src\gui.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
+  /c src\gui.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\mineru_table.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
 rem paddle_inference.dll is delay-loaded so a broken local runtime (no AVX, missing
 rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the first local
 rem recognition with a readable message instead of killing the process in the loader
 rem (0xc0000142) before wWinMain runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
-  build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
   build\miniz.obj build\microtar.obj ^
   build\app.res ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll delayimp.lib /LIBPATH:"third_party\paddle\lib" ^

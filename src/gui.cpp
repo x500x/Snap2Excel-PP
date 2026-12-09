@@ -159,6 +159,7 @@ constexpr const wchar_t* kCloseActionValue = L"CloseAction";
 constexpr const wchar_t* kThemeModeValue = L"ThemeMode";
 constexpr const wchar_t* kModelCachePolicyValue = L"ModelCachePolicy";
 constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
+constexpr const wchar_t* kTableAlgorithmValue = L"TableAlgorithm";
 
 enum SettingsTab {
   kSettingsTabRecognition = 0,
@@ -316,6 +317,7 @@ constexpr int kCtrlToggleAutoCopy = 136;
 constexpr int kCtrlEnhanceChipBase = 137;  // 137..142: direct 1-click enhance toggle chips
 constexpr int kCtrlEnhanceClear = 143;     // reset all enhance chips to off
 constexpr int kCtrlClearImage = 144;       // clear current image and recognition result
+constexpr int kCtrlComboAlgorithm = 145;   // table algorithm selector (SelfDeveloped / MinerU)
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -894,6 +896,7 @@ struct AppState {
   bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
   bool autoRecognize = false;             // start recognition automatically after loading an image
   tr::EnhanceOptions enhance;             // granular capture enhancements
+  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;  // 0=self, 1=MinerU
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
   bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
@@ -1901,6 +1904,19 @@ bool sourceIsPaddleCloud() {
   return s != L"local" && !sourceIsTencent();
 }
 
+std::wstring selectedAlgorithm() {
+  Ctrl* c = findCtrl(kCtrlComboAlgorithm);
+  if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
+    return g && g->tableAlgorithm == tr::TableAlgorithm::MinerU ? L"mineru" : L"self";
+  }
+  return c->items[c->sel].dir;
+}
+
+tr::TableAlgorithm currentTableAlgorithm() {
+  return selectedAlgorithm() == L"mineru" ? tr::TableAlgorithm::MinerU
+                                          : tr::TableAlgorithm::SelfDeveloped;
+}
+
 void initControls() {
   if (!g->controls.empty()) return;
   auto addBtn = [&](int id, const wchar_t* label, BtnVariant var, IconKind icon) {
@@ -1977,6 +1993,17 @@ void initControls() {
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Subtle, IconKind::Clipboard);
   addBtn(kCtrlClearImage, L"", BtnVariant::Subtle, IconKind::Close);
   setTip(kCtrlClearImage, L"清空当前图片与识别结果");
+  addCombo(kCtrlComboAlgorithm, L"识别算法", g_config.tableAlgorithms);
+  if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
+    const std::wstring target =
+        g->tableAlgorithm == tr::TableAlgorithm::MinerU ? L"mineru" : L"self";
+    for (int i = 0; i < alg->itemCount; ++i) {
+      if (alg->items[i].dir == target) {
+        alg->sel = i;
+        break;
+      }
+    }
+  }
   addCombo(kCtrlComboSource, L"文本来源", g_config.ocrSources);
   addCombo(kCtrlComboStruct, L"表格结构识别", g_config.structure);
   addCombo(kCtrlComboDet, L"文本检测", g_config.det);
@@ -2058,6 +2085,7 @@ void syncControlStates() {
   if (Ctrl* pasteBtn = findCtrl(kCtrlPasteImage)) {
     pasteBtn->tooltip = L"粘贴剪贴板截图" + shortcutSuffix(kScPasteImage);
   }
+  setState(kCtrlComboAlgorithm, !g->busy && !tencent, !tencent);
   setState(kCtrlComboSource, !g->busy);
   setState(kCtrlComboStruct, !g->busy, !tencent);
   setState(kCtrlComboDet, !g->busy && !cloud, !cloud);
@@ -2207,6 +2235,7 @@ void layoutUI() {
   };
 
   placeCombo(kCtrlComboSource);
+  if (!tencent) placeCombo(kCtrlComboAlgorithm);
   if (paddleCloud) {
     placeEdit(kCtrlCloudTokenEdit);
     if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
@@ -3749,6 +3778,7 @@ void startRecognition() {
   tr::ModelDirs dirs;
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
+  dirs.tableAlgorithm = currentTableAlgorithm();
   if (!g->pdfPassword.empty()) dirs.pdf.password = wideToUtf8(g->pdfPassword);
   if (!tencent) {
     structId = wideToUtf8(selDir(kCtrlComboStruct, g_config.structure));
@@ -3920,6 +3950,10 @@ void startRecognition() {
           if (g->cachedDirs.pdf != dirs.pdf) {
             g->cachedRec->setPdfOptions(dirs.pdf);
             g->cachedDirs.pdf = dirs.pdf;
+          }
+          if (g->cachedDirs.tableAlgorithm != dirs.tableAlgorithm) {
+            g->cachedRec->setTableAlgorithm(dirs.tableAlgorithm);
+            g->cachedDirs.tableAlgorithm = dirs.tableAlgorithm;
           }
         }
         g->cachedRec->setProvision(provision);
@@ -6689,6 +6723,10 @@ void loadHotkeySettings() {
     g->modelCachePolicy = (int)v;
   }
   if (readDword(kAutoCheckUpdateValue, v)) g->autoCheckUpdate = (v != 0);
+  if (readDword(kTableAlgorithmValue, v) && v <= 1) {
+    g->tableAlgorithm = (v == 1) ? tr::TableAlgorithm::MinerU
+                                 : tr::TableAlgorithm::SelfDeveloped;
+  }
   RegCloseKey(key);
 }
 
@@ -6719,6 +6757,8 @@ void saveHotkeySettings() {
   writeDword(kThemeModeValue, (DWORD)g->themeMode);
   writeDword(kModelCachePolicyValue, (DWORD)g->modelCachePolicy);
   writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
+  writeDword(kTableAlgorithmValue,
+             g->tableAlgorithm == tr::TableAlgorithm::MinerU ? 1 : 0);
   // Remove legacy toggle values so the granular settings are the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegDeleteValueW(key, kLegacyEnhanceValue);
@@ -7808,6 +7848,8 @@ void onCommand(int id) {
       for (Ctrl& c : g->controls) {
         if (c.kind == CtrlKind::Combo) c.sel = defaultChoiceIndex(c.items, c.itemCount);
       }
+      g->tableAlgorithm = currentTableAlgorithm();
+      saveHotkeySettings();
       syncControlStates();
       layoutUI();
       setInfoBar(InfoSeverity::Info, L"已恢复为推荐模型组合。");
@@ -7998,6 +8040,19 @@ void onSelectComboItem(int comboIdx, int item) {
     layoutUI();
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
+  if (c.id == kCtrlComboAlgorithm) {
+    g->tableAlgorithm = (c.items[item].dir == L"mineru")
+                            ? tr::TableAlgorithm::MinerU
+                            : tr::TableAlgorithm::SelfDeveloped;
+    saveHotkeySettings();
+    if (g->tableAlgorithm == tr::TableAlgorithm::MinerU) {
+      setInfoBar(InfoSeverity::Info,
+                 L"已切换至 MinerU 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
+    } else {
+      setInfoBar(InfoSeverity::Info, L"已切换至自研算法（PP-OCR + 单元格检测 + 网格重建）。");
+    }
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
   if (c.id == kCtrlComboDet && c.items[item].dir == L"PP-OCRv6_small_det") {
     setInfoBar(InfoSeverity::Warning, L"提示：PP-OCRv6_small_det 对小字号文本可能漏检，建议使用 medium_det。");
   }
@@ -8128,7 +8183,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
       float scale = g ? (g->dpi / 96.0f) : 1.0f;
       mmi->ptMinTrackSize.x = (LONG)(960.0f * scale);
-      mmi->ptMinTrackSize.y = (LONG)(664.0f * scale);
+      mmi->ptMinTrackSize.y = (LONG)(700.0f * scale);
       return 0;
     }
 
@@ -9644,6 +9699,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
             break;
           }
         }
+        syncControlStates();
+        layoutUI();
+      }
+    }
+    std::wstring algoArg = argValue(lpCmdLine, L"--algorithm");
+    if (!algoArg.empty()) {
+      initControls();
+      if (Ctrl* c = findCtrl(kCtrlComboAlgorithm)) {
+        for (int i = 0; i < c->itemCount; ++i) {
+          if (algoArg == c->items[i].dir) {
+            c->sel = i;
+            break;
+          }
+        }
+        g->tableAlgorithm = currentTableAlgorithm();
         syncControlStates();
         layoutUI();
       }

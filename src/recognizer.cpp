@@ -13,6 +13,7 @@
 
 #include "cloud_ocr.h"
 #include "image_decode.h"
+#include "mineru_table.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "pdf_text.h"
@@ -47,6 +48,11 @@ struct Recognizer::Impl {
   std::vector<TableResult> runImage(const cv::Mat& bgr, const ProgressFn& progress,
                                     const std::atomic<bool>* cancel,
                                     bool isPdfPage = false) const;
+
+  // MinerU PP-OCR table pipeline (SLANet_plus TableMatch + wired TableRecover fallback).
+  std::vector<TableResult> runImageMinerU(const cv::Mat& bgr, const ProgressFn& progress,
+                                          const std::atomic<bool>* cancel,
+                                          bool isPdfPage = false) const;
 
   // Structure and cell detection of one column strip of a dense wired table, using
   // the table's already-recognised OCR boxes shifted into strip coordinates. Only
@@ -143,6 +149,10 @@ void Recognizer::setEnhance(const EnhanceOptions& enhance) {
 
 void Recognizer::setPdfOptions(const PdfOptions& pdf) {
   impl_->dirs.pdf = pdf;
+}
+
+void Recognizer::setTableAlgorithm(TableAlgorithm algorithm) {
+  impl_->dirs.tableAlgorithm = algorithm;
 }
 
 namespace {
@@ -621,7 +631,9 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     // straight from it (exact text / spacing / wrapping) instead of rasterising
     // and OCR-ing, which cannot reproduce full-width punctuation or cell line
     // breaks. Scanned PDFs have no text layer and fall through to OCR below.
-    if (impl_->dirs.pdf.textLayer) {
+    // When MinerU algorithm is selected, always route PDFs through PDFium rasterization +
+    // the MinerU PP-OCR table pipeline so both images and PDFs use the MinerU backend.
+    if (impl_->dirs.pdf.textLayer && impl_->dirs.tableAlgorithm != TableAlgorithm::MinerU) {
       std::vector<PdfTextTable> textTables;
       std::wstring textWhy;
       if (extractPdfTextTables(imagePath, impl_->dirs.pdf.password, impl_->dirs.pdf.pageRange,
@@ -837,6 +849,217 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
   return impl_->runImage(bgr, progress, cancel);
 }
 
+
+std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
+                                                          const ProgressFn& progress,
+                                                          const std::atomic<bool>* cancel,
+                                                          bool isPdfPage) const {
+  auto report = [&](int pct, const wchar_t* stage) {
+    if (progress) progress(pct, stage);
+  };
+
+  const PreprocessOptions ppOpt =
+      isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
+                : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
+                                    dirs.enhance.deskew, dirs.enhance.removeWatermark};
+  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
+
+  const bool parallelBranches =
+      hwProfile.allowParallelBranches && !dirs.useCloudOcr && !dirs.useTencentOcr;
+
+  std::vector<OcrBox> ocrBoxes;
+  StructResult structRes;
+  std::string tableCls;
+  double clsScore = 1.0;
+
+  std::atomic<bool> branchAbort{false};
+  auto checkBranch = [&] {
+    checkCancel(cancel);
+    if (branchAbort.load()) throw Cancelled();
+  };
+
+  // OCR branch: PP-OCR det+rec (or cloud OCR). MinerU handles cross-cell splitting
+  // inside matchOcrCell(), so raw OCR polygons are passed without grid pre-splitting.
+  auto runOcrBranch = [&](const std::function<void(int, const std::wstring&)>& ocrReport) {
+    if (dirs.useCloudOcr) {
+      ocrReport(8, L"准备云端识别…");
+      CloudOcr cloudOcr(dirs.cloudToken, dirs.cloudModel);
+      ocrBoxes = cloudOcr.run(bgr, ocrReport, cancel);
+    } else {
+      ocrReport(8, L"正在检测文本区域（MinerU）…");
+      if (!ocr)
+        ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                            engineOpts.rec, hwProfile.recWorkers,
+                                            hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
+      int lastReportedPct = -1;
+      auto onRecProgress = [&](int done, int total) {
+        const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
+        if (done == 0 || done == total || pct != lastReportedPct) {
+          lastReportedPct = pct;
+          if (total > 0) {
+            ocrReport(pct, L"正在识别文本 (" + std::to_wstring(done) + L"/" +
+                               std::to_wstring(total) + L")");
+          } else {
+            ocrReport(pct, L"文本识别完成");
+          }
+        }
+      };
+      OcrPipeline::RunOptions ocrOpt;
+      if (isPdfPage) {
+        ocrOpt.isPdfPage = true;
+        ocrOpt.pdfDetLimit =
+            hwProfile.lowMemory ? 1280 : (hwProfile.highMemory ? 1920 : 1600);
+      }
+      ocrBoxes = ocr->run(bgr, onRecProgress, cancel, nullptr, ocrOpt);
+      if (!reuseModels) ocr.reset();
+    }
+  };
+
+  // Table branch: PP-LCNet table classifier + SLANet_plus structure recognition.
+  // Unlike the self-developed pipeline, MinerU does not require RT-DETR cell detectors.
+  auto runTableBranch = [&](const std::function<void(int, const std::wstring&)>& tblReport) {
+    tblReport(56, L"正在判断表格类型（MinerU）…");
+    if (!cls) {
+      StageTimer lt("load_cls");
+      cls = std::make_unique<ClsModel>(dirs.tableCls, engineOpts.cls);
+    }
+    {
+      StageTimer rt("run_cls");
+      auto clsPair = cls->classifyWithScore(bgr);
+      tableCls = std::move(clsPair.first);
+      clsScore = clsPair.second;
+    }
+    if (!reuseModels) cls.reset();
+    checkBranch();
+
+    tblReport(72, L"正在解析表格结构（MinerU SLANet）…");
+    if (!structure) {
+      StageTimer lt("load_struct");
+      structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+    }
+    {
+      StageTimer rt("run_struct");
+      structRes = structure->run(bgr);
+    }
+    if (!reuseModels) structure.reset();
+    checkBranch();
+  };
+
+  if (parallelBranches) {
+    std::atomic<int> ocrLocal{0}, tblLocal{0};
+    std::mutex progressMutex;
+    int lastPct = -1;
+    auto branchReport = [&](std::atomic<int>& local, int pct, const std::wstring& stage) {
+      local.store(std::clamp(pct, 0, 100));
+      const int combined = 2 + (ocrLocal.load() * 58 + tblLocal.load() * 28) / 100;
+      std::lock_guard<std::mutex> lock(progressMutex);
+      if (combined <= lastPct) return;
+      lastPct = combined;
+      if (progress) progress(combined, stage);
+    };
+    auto ocrReport = [&](int pct, const std::wstring& stage) {
+      const int local = pct <= 8 ? 0 : (pct <= 22 ? 12 : 12 + (pct - 22) * 88 / 32);
+      branchReport(ocrLocal, local, stage);
+    };
+    auto tblReport = [&](int pct, const std::wstring& stage) {
+      branchReport(tblLocal, (pct - 56) * 100 / 30, stage);
+    };
+
+    std::exception_ptr ocrErr, tblErr;
+    std::thread tblThread([&] {
+      try {
+        runTableBranch(tblReport);
+      } catch (...) {
+        branchAbort = true;
+        tblErr = std::current_exception();
+      }
+    });
+    try {
+      runOcrBranch(ocrReport);
+    } catch (...) {
+      branchAbort = true;
+      ocrErr = std::current_exception();
+    }
+    tblThread.join();
+    if (ocrErr) std::rethrow_exception(ocrErr);
+    if (tblErr) std::rethrow_exception(tblErr);
+    checkCancel(cancel);
+  } else {
+    auto serialReport = [&](int pct, const std::wstring& stage) {
+      if (progress) progress(pct, stage);
+    };
+    runOcrBranch(serialReport);
+    checkCancel(cancel);
+    runTableBranch(serialReport);
+    checkCancel(cancel);
+  }
+
+  report(88, L"正在执行 MinerU 表格匹配…");
+  std::vector<mineru::OcrItem> ocrItems = mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
+
+  // Stage 1: MinerU PaddleTable (SLANet_plus TableMatch) — base wireless result.
+  mineru::PaddleTableOutput wirelessOut;
+  {
+    StageTimer mt("mineru_slanet_match");
+    wirelessOut = mineru::runPaddleTableMatch(structRes.structure, structRes.bboxFloat, ocrItems,
+                                              /*filterOcrResult=*/true);
+  }
+  checkCancel(cancel);
+
+  std::string finalHtml = wirelessOut.predHtml;
+  std::vector<mineru::LogicPoint> finalLogic = wirelessOut.logicPoints;
+  std::vector<mineru::Rect4> finalRects = wirelessOut.cellBboxes;
+
+  // Stage 2: MinerU wired-table recovery when classified as wired_table or low-confidence
+  // wireless_table (< 0.9), mirroring MinerU UnetTableModel.predict routing.
+  const bool tryWired = (tableCls == "wired_table") ||
+                        (tableCls == "wireless_table" && clsScore < 0.9);
+  if (tryWired) {
+    report(93, L"正在执行 MinerU 有线表重建…");
+    mineru::BlankCellRecFn blankRecFn;
+    if (!dirs.useCloudOcr && !dirs.rec.empty()) {
+      blankRecFn = [&](const std::vector<cv::Mat>& crops) {
+        if (!ocr)
+          ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                              engineOpts.rec, hwProfile.recWorkers,
+                                              hwProfile.detHighResLimit,
+                                              dirs.enhance.refineLowConf);
+        auto res = ocr->recognizeCrops(crops, cancel);
+        if (!reuseModels) ocr.reset();
+        return res;
+      };
+    }
+
+    mineru::WiredTableOutput wiredOut;
+    {
+      StageTimer wt("mineru_wired_recover");
+      wiredOut = mineru::runWiredTableRecognition(bgr, ocrItems, dirs.enhance.colorRules,
+                                                  dirs.gridSensitivity, blankRecFn);
+    }
+    checkCancel(cancel);
+
+    if (!wiredOut.predHtml.empty() &&
+        !mineru::shouldFallbackToWireless(wiredOut.predHtml, wirelessOut.predHtml, ocrItems)) {
+      finalHtml = std::move(wiredOut.predHtml);
+      finalLogic = std::move(wiredOut.logicPoints);
+      finalRects.clear();
+      finalRects.reserve(wiredOut.cellPolygons.size());
+      for (const auto& poly : wiredOut.cellPolygons) {
+        double x0 = std::min({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
+        double y0 = std::min({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
+        double x1 = std::max({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
+        double y1 = std::max({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
+        finalRects.push_back({x0, y0, x1, y1});
+      }
+    }
+  }
+
+  report(97, L"正在生成表格…");
+  TableResult result = mineru::buildTableResultFromHtml(finalHtml, finalLogic, finalRects, tableCls);
+  report(100, L"识别完成");
+  return {std::move(result)};
+}
+
 std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                                     const ProgressFn& progress,
                                                     const std::atomic<bool>* cancel,
@@ -851,6 +1074,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     TencentOcr tencent(TencentConfig{dirs.tencentVersion, dirs.tencentSecretId,
                                      dirs.tencentSecretKey, dirs.tencentRegion});
     return tencent.run(bgrIn, progress, cancel);
+  }
+
+  if (dirs.tableAlgorithm == TableAlgorithm::MinerU) {
+    return runImageMinerU(bgrIn, progress, cancel, isPdfPage);
   }
 
   // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Each
@@ -1700,10 +1927,22 @@ std::vector<std::vector<std::string>> htmlToGrid(const std::string& html,
       if (tdEnd == std::string::npos) break;
       Cell c;
       c.text = html.substr(tdOpenEnd + 1, tdEnd - tdOpenEnd - 1);
-      size_t cs = attrs.find("colspan=\"");
-      if (cs != std::string::npos) c.colspan = std::atoi(attrs.c_str() + cs + 9);
-      size_t rs = attrs.find("rowspan=\"");
-      if (rs != std::string::npos) c.rowspan = std::atoi(attrs.c_str() + rs + 9);
+      auto parseSpanAttr = [&](const char* name) -> int {
+        size_t pAttr = attrs.find(name);
+        if (pAttr == std::string::npos) return 1;
+        size_t q = pAttr + std::strlen(name);
+        while (q < attrs.size() && (attrs[q] == ' ' || attrs[q] == '	')) ++q;
+        if (q >= attrs.size() || attrs[q] != '=') return 1;
+        ++q;
+        while (q < attrs.size() && (attrs[q] == ' ' || attrs[q] == '	' || attrs[q] == '"' ||
+                                    attrs[q] == '\'')) {
+          ++q;
+        }
+        int v = std::atoi(attrs.c_str() + q);
+        return v > 0 ? v : 1;
+      };
+      c.colspan = parseSpanAttr("colspan");
+      c.rowspan = parseSpanAttr("rowspan");
       row.push_back(c);
       p = tdEnd + 5;
     }

@@ -31,8 +31,8 @@ class ClsModel {
       for (const auto& e : pp.at("label_list").seq) labels_.push_back(e->str());
   }
 
-  // Returns the label of the argmax score.
-  std::string classify(const cv::Mat& bgrIn) {
+  // Returns the label and confidence score of the argmax prediction.
+  std::pair<std::string, double> classifyWithScore(const cv::Mat& bgrIn) {
     // ResizeImage resize_short=256, CropImage size=224 (center), Normalize, ToCHW.
     // Resizing before the BGR->RGB swap avoids a full-resolution colour copy; resize is
     // per-channel, so the two operations commute exactly.
@@ -71,7 +71,14 @@ class ClsModel {
     int best = 0;
     for (int i = 1; i < (int)out.data.size(); ++i)
       if (out.data[i] > out.data[best]) best = i;
-    return labels_.empty() ? std::to_string(best) : labels_[best];
+    const double score = out.data.empty() ? 0.0 : (double)out.data[best];
+    const std::string label = labels_.empty() ? std::to_string(best) : labels_[best];
+    return {label, score};
+  }
+
+  // Returns the label of the argmax score.
+  std::string classify(const cv::Mat& bgrIn) {
+    return classifyWithScore(bgrIn).first;
   }
 
  private:
@@ -422,6 +429,26 @@ class OcrPipeline {
       b.score = results[i].score;
       out.push_back(std::move(b));
     }
+    return out;
+  }
+
+  // Recognizes pre-cropped BGR text patches directly (used by MinerU fill_blank_rec).
+  std::vector<std::pair<std::string, double>> recognizeCrops(
+      const std::vector<cv::Mat>& crops, const std::atomic<bool>* cancel = nullptr) {
+    std::vector<std::pair<std::string, double>> out;
+    if (crops.empty()) return out;
+    if (!rec_) {
+      StageTimer lt("load_rec");
+      const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
+      EngineOptions opt = recOpt_;
+      opt.threads = 1;
+      rec_ = std::make_unique<RecModel>(recDir_, opt);
+      rec_->setWorkers(workers);
+    }
+    std::vector<RecModel::Result> res = rec_->recognizeMany(crops, cancel);
+    if (!reuseModels_) rec_.reset();
+    out.reserve(res.size());
+    for (auto& r : res) out.emplace_back(std::move(r.text), r.score);
     return out;
   }
 

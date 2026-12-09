@@ -22,6 +22,14 @@ enum class GridSensitivity {
   High = 3,
 };
 
+// Table recognition algorithm backend:
+//   SelfDeveloped: Snap2Excel-PP native pipeline (PP-OCR + SLANet + RT-DETR cell det + CV wired grid)
+//   MinerU:        C++ port of MinerU's PP-OCR table pipeline (SLANet_plus TableMatch + wired TableRecover)
+enum class TableAlgorithm {
+  SelfDeveloped = 0,
+  MinerU = 1,
+};
+
 // Granular opt-in capture enhancements. Every flag defaults to false so ordinary
 // screenshots match the Golden Test baseline bit-for-bit.
 struct EnhanceOptions {
@@ -109,6 +117,9 @@ struct ModelDirs {
   // PDF rasterization, password, page selection, and cross-page merging options.
   PdfOptions pdf;
 
+  // Table recognition algorithm (defaults to SelfDeveloped for Golden Test parity).
+  TableAlgorithm tableAlgorithm = TableAlgorithm::SelfDeveloped;
+
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
@@ -123,7 +134,7 @@ struct ModelDirs {
 
   bool operator==(const ModelDirs& o) const {
     return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity &&
-           pdf == o.pdf;
+           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm;
   }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
@@ -184,6 +195,9 @@ class Recognizer {
 
   // Updates PDF options (password, page range, DPI, cross-page merge) without reloading models.
   void setPdfOptions(const PdfOptions& pdf);
+
+  // Updates the table recognition algorithm in place without reloading neural models.
+  void setTableAlgorithm(TableAlgorithm algorithm);
 
   // The directory set this recognizer was constructed with.
   const ModelDirs& dirs() const;

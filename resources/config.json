@@ -6,6 +6,10 @@
     "assets": ["config.json", "models.json"],
     "software": { "manifest": "update.json" }
   },
+  "table_algorithms": [
+    { "label": "自研算法（推荐）", "value": "self", "default": true },
+    { "label": "MinerU 算法（PP-OCR）", "value": "mineru" }
+  ],
   "ocr_sources": [
     { "label": "本地模型（默认）", "value": "local", "default": true },
     { "label": "云端 PP-OCRv6", "value": "PP-OCRv6" },

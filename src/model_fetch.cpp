@@ -452,6 +452,15 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
     if (!j.contains("rec") || !parseChoiceList(j["rec"], c.rec, false)) return false;
     if (!j.contains("ocr_sources") || !parseChoiceList(j["ocr_sources"], c.ocrSources, true))
       return false;
+    if (j.contains("table_algorithms") &&
+        parseChoiceList(j["table_algorithms"], c.tableAlgorithms, true)) {
+      // Parsed from config.json
+    } else {
+      c.tableAlgorithms = {
+          {L"自研算法（推荐）", L"self", true},
+          {L"MinerU 算法（PP-OCR）", L"mineru", false},
+      };
+    }
     if (!j.contains("aux") || !j["aux"].is_object()) return false;
     const auto& aux = j["aux"];
     c.auxTableCls = aux.value("table_cls", std::string());

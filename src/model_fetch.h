@@ -39,7 +39,7 @@ struct AppConfig {
   std::string githubRepo;
   std::vector<std::string> updateAssets;
   std::string softwareManifest;  // release asset describing the exe/dll package
-  std::vector<Choice> structure, det, rec, ocrSources;
+  std::vector<Choice> structure, det, rec, ocrSources, tableAlgorithms;
   std::string auxTableCls, auxCellWired, auxCellWireless;
 };
 

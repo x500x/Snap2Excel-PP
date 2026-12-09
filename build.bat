@@ -36,7 +36,7 @@ cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc.pdb ^
-  /c src\main.cpp src\recognizer.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
+  /c src\main.cpp src\recognizer.cpp src\mineru_table.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
 cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /I"src" /I"third_party" ^
   /Fo:build\clipper.obj /c third_party\clipper.cpp
@@ -47,7 +47,7 @@ rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the firs
 rem recognition with a readable message instead of killing the process in the loader
 rem (0xc0000142) before main() runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
-  build\main.obj build\recognizer.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\main.obj build\recognizer.obj build\mineru_table.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
   build\app.res ^
   /link /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll delayimp.lib /LIBPATH:"third_party\paddle\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^
