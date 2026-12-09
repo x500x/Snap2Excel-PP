@@ -48,8 +48,8 @@ const MirrorNode kMirrors[] = {
     {L"https://hk.gh-proxy.com/"},     {L"https://gh.monlor.com/"},
     {L"https://gh.sixyin.com/"},       {L"https://gh.dpik.top/"},
     {L"https://gh.noki.icu/"},         {L"https://ghm.078465.xyz/"},
-    {L"https://ghproxy.imciel.com/"},  {L"https://ghproxy.net/"},
-    {L"https://gh.chjina.com/"},       {L"https://gh.llkk.cc/"},
+    {L"https://ghproxy.net/"},         {L"https://gh.chjina.com/"},
+    {L"https://gh.llkk.cc/"},
 };
 
 struct Candidate {
