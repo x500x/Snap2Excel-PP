@@ -169,5 +169,12 @@ add_custom_target(copy_runtime_dlls ALL
 if (EXISTS "${LLAMA_ROOT}/bin")
   add_custom_command(TARGET copy_runtime_dlls POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${LLAMA_ROOT}/bin" "${CMAKE_BINARY_DIR}/llama"
+    # The native VLM backend links ggml at load time and delay-loads llama/mtmd, so
+    # these loader DLLs must sit next to the exe; backend plugins load from build/llama.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/ggml.dll"      "${CMAKE_BINARY_DIR}/ggml.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/ggml-base.dll" "${CMAKE_BINARY_DIR}/ggml-base.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/libomp.dll"    "${CMAKE_BINARY_DIR}/libomp.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/llama.dll"     "${CMAKE_BINARY_DIR}/llama.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/mtmd.dll"      "${CMAKE_BINARY_DIR}/mtmd.dll"
     COMMENT "Copying llama.cpp VLM runtime binaries")
 endif()

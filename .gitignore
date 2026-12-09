@@ -14,6 +14,7 @@ third_party/paddle/
 third_party/third_party/
 third_party/opencv5_install/
 third_party/tars/
+third_party/llama/
 *.exe
 *.obj
 *.pdb

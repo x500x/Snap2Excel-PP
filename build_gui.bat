@@ -47,8 +47,8 @@ set "LLAMA_LFLAGS="
 set "LLAMA_LIBS="
 if exist "third_party\llama\include\llama.h" if exist "third_party\llama\include\mtmd.h" if exist "third_party\llama\lib\llama.lib" if exist "third_party\llama\lib\mtmd.lib" (
   echo [OK] Native llama.cpp SDK detected - enabling SNAP2EXCEL_ENABLE_LLAMA
-  set "LLAMA_CFLAGS=/DSNAP2EXCEL_ENABLE_LLAMA=1 /I\"third_party\llama\include\""
-  set "LLAMA_LFLAGS=/DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll /LIBPATH:\"third_party\llama\lib\""
+  set "LLAMA_CFLAGS=/DSNAP2EXCEL_ENABLE_LLAMA=1 /I"third_party\llama\include""
+  set "LLAMA_LFLAGS=/DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll /LIBPATH:"third_party\llama\lib""
   set "LLAMA_LIBS=llama.lib mtmd.lib ggml.lib"
 )
 cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE %LLAMA_CFLAGS% ^
@@ -78,9 +78,16 @@ cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
 copy /y third_party\pdfium\bin\pdfium.dll build\ >nul
 echo [OK] PDFium.dll copied next to the exe
 if exist third_party\llama\bin (
+  rem The native VLM backend links ggml at load time and delay-loads llama/mtmd, so
+  rem those loader DLLs must sit next to the exe. Backend plugins (ggml-cpu/vulkan/
+  rem cuda) load from build\llama at runtime, which also serves the subprocess backend,
+  rem so keep the full runtime there instead of duplicating ~1 GB into build\.
+  for %%f in (ggml.dll ggml-base.dll libomp.dll llama.dll mtmd.dll) do (
+    if exist "third_party\llama\bin\%%f" copy /y "third_party\llama\bin\%%f" build\ >nul
+  )
   if not exist build\llama mkdir build\llama
   xcopy /y /q third_party\llama\bin\* build\llama\ >nul
-  echo [OK] llama.cpp VLM runtime copied to build\llama
+  echo [OK] llama.cpp VLM runtime: loader DLLs in build\, full runtime in build\llama
 )
 
 rem --- Ship the Paddle Inference runtime next to the exes -----------------------
