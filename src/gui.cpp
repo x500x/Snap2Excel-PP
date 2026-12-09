@@ -5265,10 +5265,20 @@ void paintComboPopup() {
 
   const float itemH = 34.0f;
   const float popH = itemH * c.itemCount + 10.0f;
-  D2D1_RECT_F pop = D2D1::RectF(c.rect.left, c.rect.bottom + 4.0f, c.rect.right,
+  // The closed combo may ellipsize its value, but an expanded list must show every option in
+  // full: widen the popup to the longest label (item insets 5 + 12 left, 8 + 5 right, plus a
+  // little slack so the ellipsis trimming sign never kicks in at the exact fit).
+  float popW = c.rect.right - c.rect.left;
+  for (int i = 0; i < c.itemCount; ++i) {
+    popW = std::max(popW, textWidth(c.items[i].label, g->fmtBodyStrong) + 36.0f);
+  }
+  popW = std::min(popW, std::max(c.rect.right - c.rect.left, g->clientDip.width - 20.0f));
+  float popL = c.rect.left;
+  if (popL + popW > g->clientDip.width - 10.0f) popL = g->clientDip.width - 10.0f - popW;
+  D2D1_RECT_F pop = D2D1::RectF(popL, c.rect.bottom + 4.0f, popL + popW,
                                 c.rect.bottom + 4.0f + popH);
   if (pop.bottom > g->clientDip.height - 10.0f) {
-    pop = D2D1::RectF(c.rect.left, c.rect.top - 4.0f - popH, c.rect.right, c.rect.top - 4.0f);
+    pop = D2D1::RectF(popL, c.rect.top - 4.0f - popH, popL + popW, c.rect.top - 4.0f);
   }
   g->layout.comboPopup = pop;
 
