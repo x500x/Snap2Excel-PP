@@ -83,30 +83,6 @@ bool fileSizeOf(const std::wstring& path, long long& size) {
   return true;
 }
 
-bool readFileSmall(const std::wstring& path, std::string& out) {
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  LARGE_INTEGER size{};
-  if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > (8LL << 20)) {
-    CloseHandle(file);
-    return false;
-  }
-  out.resize((size_t)size.QuadPart);
-  size_t offset = 0;
-  while (offset < out.size()) {
-    DWORD read = 0;
-    const DWORD want = (DWORD)(std::min)((size_t)(1u << 20), out.size() - offset);
-    if (!ReadFile(file, out.data() + offset, want, &read, nullptr) || read == 0) {
-      CloseHandle(file);
-      return false;
-    }
-    offset += read;
-  }
-  CloseHandle(file);
-  return true;
-}
-
 bool writeFileBytes(const std::wstring& path, const std::string& bytes) {
   const std::wstring temp = path + L".tmp";
   HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -188,14 +164,21 @@ bool openRequest(HttpRequest& handles, const std::wstring& url, TimeoutMode mode
     error = L"无法连接下载服务器";
     return false;
   }
-  const DWORD flags =
+  DWORD flags =
       (components.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+  if (mode == TimeoutMode::Quick) flags |= WINHTTP_FLAG_REFRESH;
   handles.request =
       WinHttpOpenRequest(handles.connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                          WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!handles.request) {
     error = L"无法创建下载请求";
     return false;
+  }
+  if (mode == TimeoutMode::Quick) {
+    WinHttpAddRequestHeaders(handles.request,
+                             L"Cache-Control: no-cache\r\nPragma: no-cache\r\n",
+                             (DWORD)-1L,
+                             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
   }
   // Follow HTTPS redirects (GitHub's /releases/latest/download/<asset> 302s to the
   // objects host), but never downgrade to plain HTTP.
@@ -230,13 +213,15 @@ bool queryHeaderString(HINTERNET request, DWORD level, LPCWSTR name, std::wstrin
 }
 
 long long queryContentLength(HINTERNET request) {
-  DWORD value = 0;
-  DWORD length = sizeof(value);
-  if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                           WINHTTP_HEADER_NAME_BY_INDEX, &value, &length,
-                           WINHTTP_NO_HEADER_INDEX))
+  std::wstring text;
+  if (!queryHeaderString(request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                         text) ||
+      text.empty())
     return -1;
-  return (long long)value;
+  wchar_t* end = nullptr;
+  const long long value = wcstoll(text.c_str(), &end, 10);
+  if (!end || end == text.c_str() || value < 0) return -1;
+  return value;
 }
 
 bool looksLikeHtml(HINTERNET request) {
@@ -344,6 +329,20 @@ bool httpDownloadDirect(const std::wstring& url, const std::wstring& destPath,
 
   std::vector<BYTE> buffer(1 << 16);
   unsigned long long received = partial ? (unsigned long long)resumeFrom : 0;
+  Clock::time_point lastProgress{};
+  int lastPercent = -2;
+  auto emitPct = [&](bool force) {
+    if (!onPct) return;
+    const int pct = total ? (int)(received * 100 / total) : -1;
+    const Clock::time_point now = Clock::now();
+    if (!force && pct == lastPercent) return;
+    if (!force && lastPercent != -2 && pct < 100 &&
+        now - lastProgress < std::chrono::milliseconds(100))
+      return;
+    lastProgress = now;
+    lastPercent = pct;
+    onPct(pct);
+  };
   bool ok = true;
   for (;;) {
     if (cancel && cancel->load()) {
@@ -365,11 +364,75 @@ bool httpDownloadDirect(const std::wstring& url, const std::wstring& destPath,
       break;
     }
     received += read;
-    if (onPct) onPct(total ? (int)(received * 100 / total) : -1);
+    emitPct(false);
   }
   CloseHandle(file);
+  if (ok) emitPct(true);
   if (!ok && !resumable) DeleteFileW(destPath.c_str());
   return ok;
+}
+
+// Fetch a small manifest directly into memory so detached worker threads never leave
+// orphan temp files or race on disk paths.
+bool httpFetchToMemory(const std::wstring& url, const std::atomic<bool>* cancel,
+                       std::string& out, std::wstring& error, size_t maxBytes = 8u << 20) {
+  out.clear();
+  HttpRequest handles;
+  if (!openRequest(handles, url, TimeoutMode::Quick, error)) return false;
+  if (cancel && cancel->load()) {
+    error = L"已取消";
+    return false;
+  }
+  const bool sent = WinHttpSendRequest(handles.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(handles.request, nullptr);
+  const DWORD status = sent ? queryStatus(handles.request) : 0;
+  if (!sent || status != 200) {
+    error = sent ? L"下载失败（HTTP " + std::to_wstring(status) + L"）"
+                 : L"下载请求失败（网络错误）";
+    return false;
+  }
+  if (looksLikeHtml(handles.request)) {
+    error = L"下载地址返回了网页而不是文件";
+    return false;
+  }
+  if (hasUnwantedEncoding(handles.request)) {
+    error = L"下载地址返回了压缩内容";
+    return false;
+  }
+  const long long length = queryContentLength(handles.request);
+  if (length > (long long)maxBytes) {
+    error = L"更新清单体积异常";
+    return false;
+  }
+  if (length > 0) out.reserve((size_t)length);
+
+  std::vector<char> buffer(1 << 14);
+  for (;;) {
+    if (cancel && cancel->load()) {
+      out.clear();
+      error = L"已取消";
+      return false;
+    }
+    DWORD read = 0;
+    if (!WinHttpReadData(handles.request, buffer.data(), (DWORD)buffer.size(), &read)) {
+      out.clear();
+      error = L"下载中断（网络错误）";
+      return false;
+    }
+    if (read == 0) break;
+    if (out.size() + read > maxBytes) {
+      out.clear();
+      error = L"更新清单体积异常";
+      return false;
+    }
+    out.append(buffer.data(), read);
+  }
+  if (out.empty()) {
+    error = L"下载内容为空";
+    return false;
+  }
+  return true;
 }
 
 // A manifest is a trusted input (it names the update package and its hash), so it must not
@@ -388,6 +451,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
     size_t successCount = 0;
     bool directDone = false;
     bool haveDirect = false;
+    std::string directBody;
     bool haveAgreement = false;
     std::string agreed;
     std::atomic<bool> stop{false};
@@ -396,48 +460,38 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
   state->ok.assign(candidates.size(), false);
   state->bodies.resize(candidates.size());
 
-  // Drop temp files left by an interrupted earlier attempt.
-  const std::wstring directTemp = destPath + L".direct";
-  DeleteFileW(directTemp.c_str());
-  for (size_t i = 1; i < candidates.size(); ++i)
-    DeleteFileW((destPath + L".mirror" + std::to_wstring(i)).c_str());
-
   std::vector<std::thread> threads;
   threads.reserve(candidates.size());
-  threads.emplace_back([state, url = candidates[0].url, directTemp] {
+  threads.emplace_back([state, url = candidates[0].url] {
     std::wstring directError;
-    bool ok = httpDownloadDirect(url, directTemp, &state->stop, nullptr, directError, true, false);
+    std::string body;
+    const bool ok = httpFetchToMemory(url, &state->stop, body, directError);
     {
       std::lock_guard<std::mutex> lock(state->mutex);
       state->directDone = true;
-      if (ok && !state->haveAgreement && !state->haveDirect) {
+      if (ok && !body.empty() && !state->haveAgreement && !state->haveDirect) {
+        state->directBody = std::move(body);
         state->haveDirect = true;
         state->stop = true;
-      } else if (ok) {
-        ok = false;  // another source already won
       }
     }
-    if (!ok) DeleteFileW(directTemp.c_str());
     state->done.notify_all();
   });
   for (size_t i = 1; i < candidates.size(); ++i) {
-    threads.emplace_back([state, i, url = candidates[i].url,
-                          temp = destPath + L".mirror" + std::to_wstring(i)] {
+    threads.emplace_back([state, i, url = candidates[i].url] {
       std::wstring mirrorError;
-      bool ok = httpDownloadDirect(url, temp, &state->stop, nullptr, mirrorError, true, false);
       std::string body;
-      if (ok && !readFileSmall(temp, body)) ok = false;
-      DeleteFileW(temp.c_str());
+      const bool ok = httpFetchToMemory(url, &state->stop, body, mirrorError);
       {
         std::lock_guard<std::mutex> lock(state->mutex);
         ++state->completedCount;
-        if (ok) {
+        if (ok && !body.empty()) {
           state->ok[i] = true;
           state->bodies[i] = std::move(body);
           ++state->successCount;
           if (!state->haveAgreement && !state->haveDirect) {
-            for (size_t j = 1; j < i; ++j) {
-              if (state->ok[j] && state->bodies[j] == state->bodies[i]) {
+            for (size_t j = 1; j < state->ok.size(); ++j) {
+              if (j != i && state->ok[j] && state->bodies[j] == state->bodies[i]) {
                 state->agreed = state->bodies[i];
                 state->haveAgreement = true;
                 state->stop = true;
@@ -452,6 +506,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
   }
 
   bool haveDirect = false;
+  std::string directBody;
   bool haveAgreement = false;
   std::string agreed;
   size_t successes = 0;
@@ -465,6 +520,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
       state->done.wait_for(lock, std::chrono::milliseconds(100));
     }
     haveDirect = state->haveDirect;
+    if (haveDirect) directBody = state->directBody;
     haveAgreement = state->haveAgreement;
     if (haveAgreement) agreed = state->agreed;
     successes = state->successCount;
@@ -473,18 +529,14 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
   for (auto& thread : threads) thread.detach();
 
   if (cancel && cancel->load()) {
-    DeleteFileW(directTemp.c_str());
     error = L"已取消";
     return false;
   }
   if (haveDirect) {
-    if (MoveFileExW(directTemp.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING))
-      return true;
-    DeleteFileW(directTemp.c_str());
+    if (writeFileBytes(destPath, directBody)) return true;
     error = L"无法写入下载文件（磁盘/权限？）";
     return false;
   }
-  DeleteFileW(directTemp.c_str());
   if (haveAgreement) {
     if (writeFileBytes(destPath, agreed)) return true;
     error = L"无法写入下载文件（磁盘/权限？）";
@@ -522,8 +574,8 @@ struct ProbeState {
 
 // Download the first `probeLength` bytes of the real file. This both measures throughput
 // and reveals the total size (from Content-Range) without a separate test asset.
-ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* cancel,
-                        const std::atomic<bool>* stop, size_t probeLength) {
+ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* stop,
+                        size_t probeLength) {
   ProbeResult result;
   if (stop && stop->load()) {
     result.error = L"已取消";
@@ -584,7 +636,7 @@ ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* cancel
   long long got = 0;
   const Clock::time_point deadline = start + std::chrono::seconds(3);
   while (got < want) {
-    if ((cancel && cancel->load()) || (stop && stop->load())) {
+    if (stop && stop->load()) {
       result.error = L"已取消";
       return result;
     }
@@ -668,7 +720,8 @@ long long chooseSegmentSize(long long total) {
 bool fetchRange(const std::wstring& url, long long begin, long long end,
                 const std::wstring& path, const std::atomic<bool>* cancel,
                 const std::atomic<bool>* stop, long long expectedTotal,
-                std::atomic<long long>& done, std::wstring& error) {
+                std::atomic<long long>& done, const std::function<void()>& onBytes,
+                std::wstring& error) {
   long long existing = 0;
   if (!fileSizeOf(path, existing)) existing = 0;
   const long long from = begin + existing;
@@ -760,6 +813,7 @@ bool fetchRange(const std::wstring& url, long long begin, long long end,
     }
     got += read;
     done += read;
+    if (onBytes) onBytes();
   }
   CloseHandle(file);
   if (!ok) return false;
@@ -917,7 +971,7 @@ bool downloadSegmented(const std::wstring& destPath, long long total,
         }
         std::wstring rangeError;
         if (fetchRange(mirrors[mirrorIndex].url, begin, end, partPath(destPath, part), cancel,
-                       &fatal, total, done, rangeError)) {
+                       &fatal, total, done, [&]() { reportProgress(false); }, rangeError)) {
           partDone = true;
           break;
         }
@@ -927,17 +981,18 @@ bool downloadSegmented(const std::wstring& destPath, long long total,
           ++failures[mirrorIndex];
           int best = failures[0];
           for (int value : failures) best = (std::min)(best, value);
-          if (best >= 3) {
-            fatal = true;
+          if (best >= 3 && !fatal.exchange(true)) {
             fatalError = rangeError;
           }
         }
         reportProgress(false);
       }
       if (!partDone) {
-        if (!fatal) {
-          fatal = true;
-          fatalError = L"所有镜像都无法完成下载";
+        if (!(cancel && cancel->load())) {
+          std::lock_guard<std::mutex> lock(stateMutex);
+          if (!fatal.exchange(true)) {
+            fatalError = L"所有镜像都无法完成下载";
+          }
         }
         return;
       }
@@ -1005,6 +1060,7 @@ bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPa
   std::vector<ProbeResult> probes(candidates.size());
   size_t rangedSuccesses = 0;
   for (size_t batchStart = 0; batchStart < candidates.size(); batchStart += kProbeBatch) {
+    if (cancel && cancel->load()) break;
     const size_t batchEnd = (std::min)(candidates.size(), batchStart + kProbeBatch);
     auto state = std::make_shared<ProbeState>();
     state->results.resize(batchEnd - batchStart);
@@ -1015,7 +1071,7 @@ bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPa
       for (size_t i = batchStart; i < batchEnd; ++i) {
         threads.emplace_back(
             [state, slot = i - batchStart, url = candidates[i].url, probeLength] {
-              ProbeResult result = probeMirror(url, nullptr, &state->stop, probeLength);
+              ProbeResult result = probeMirror(url, &state->stop, probeLength);
               {
                 std::lock_guard<std::mutex> lock(state->mutex);
                 state->results[slot] = std::move(result);
@@ -1031,9 +1087,11 @@ bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPa
         std::unique_lock<std::mutex> lock(state->mutex);
         const Clock::time_point deadline = Clock::now() + std::chrono::seconds(3);
         while (state->completedCount < batchEnd - batchStart) {
+          if (cancel && cancel->load()) break;
           // Enough responsive mirrors to rank them; the rest are dead or too slow to win.
           if (state->rangedCount >= 3 && state->completedCount >= 4) break;
-          if (state->done.wait_until(lock, deadline) == std::cv_status::timeout) break;
+          if (Clock::now() >= deadline) break;
+          state->done.wait_for(lock, std::chrono::milliseconds(100));
         }
       }
       // Do not wait for dead nodes: their result is irrelevant once we have a working

@@ -140,6 +140,52 @@ bool flattenMove(const std::wstring& srcDir, const std::wstring& dstDir) {
   return ok;
 }
 
+// Move all direct children of `srcDir` into `dstDir` while preserving subdirectories.
+bool moveChildren(const std::wstring& srcDir, const std::wstring& dstDir) {
+  if (!CreateDirectoryW(dstDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+    return false;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((srcDir + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return true;
+  bool ok = true;
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    const std::wstring src = srcDir + L"\\" + fd.cFileName;
+    const std::wstring dst = dstDir + L"\\" + fd.cFileName;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (!moveChildren(src, dst)) ok = false;
+      }
+    } else if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      ok = false;
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return ok;
+}
+
+// Move an extracted release package into `staging`. If the zip wrapped everything inside a
+// single top-level folder (e.g. Snap2Excel-PP-v1.2.0/...), unwrap that one folder while
+// preserving any nested subdirectories inside it.
+bool moveExtractedPackage(const std::wstring& extractDir, const std::wstring& staging) {
+  std::wstring singleDir;
+  int entryCount = 0;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((extractDir + L"\\*").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+      ++entryCount;
+      if (entryCount == 1 && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        singleDir = extractDir + L"\\" + fd.cFileName;
+      else
+        singleDir.clear();
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  return moveChildren(singleDir.empty() ? extractDir : singleDir, staging);
+}
+
 // Create every parent directory of `path` (which itself is not created).
 void createParents(const std::wstring& path) {
   for (size_t i = path.find_first_of(L"\\/"); i != std::wstring::npos;
@@ -356,35 +402,61 @@ bool writeFileAtomic(const std::wstring& dest, const std::string& bytes) {
   return true;
 }
 
-std::vector<int> parseVersion(const std::string& v) {
+struct ParsedVersion {
   std::vector<int> parts;
+  bool prerelease = false;
+};
+
+ParsedVersion parseVersionEx(const std::string& v) {
+  ParsedVersion out;
   size_t i = 0;
-  while (i < v.size() && (v[i] < '0' || v[i] > '9')) ++i;  // skip a leading "v"
-  while (i < v.size() && parts.size() < 4) {
-    int n = 0;
+  while (i < v.size() && (v[i] == ' ' || v[i] == '\t' || v[i] == '\r' || v[i] == '\n')) ++i;
+  if (i < v.size() && (v[i] == 'v' || v[i] == 'V')) ++i;
+  while (i < v.size() && out.parts.size() < 4) {
+    long long n = 0;
     bool any = false;
     while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
-      n = n * 10 + (v[i] - '0');
+      if (n < 100000000LL) n = n * 10 + (v[i] - '0');
       ++i;
       any = true;
     }
     if (!any) break;
-    parts.push_back(n);
+    out.parts.push_back((int)n);
     if (i < v.size() && v[i] == '.') ++i;
     else break;
   }
-  return parts;
+  if (!out.parts.empty() && i < v.size() && v[i] == '-') out.prerelease = true;
+  return out;
 }
 
-// Returns <0, 0, >0 comparing dotted numeric versions.
-int compareVersions(const std::string& a, const std::string& b) {
-  const std::vector<int> va = parseVersion(a), vb = parseVersion(b);
-  for (size_t i = 0; i < 4; ++i) {
-    const int x = i < va.size() ? va[i] : 0;
-    const int y = i < vb.size() ? vb[i] : 0;
-    if (x != y) return x < y ? -1 : 1;
+std::string normalizeSha256Hex(const std::string& raw) {
+  size_t start = 0;
+  while (start < raw.size() &&
+         (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n'))
+    ++start;
+  size_t end = raw.size();
+  while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' ||
+                         raw[end - 1] == '\r' || raw[end - 1] == '\n'))
+    --end;
+  if (end - start != 64) return {};
+  std::string out;
+  out.reserve(64);
+  for (size_t i = start; i < end; ++i) {
+    char ch = raw[i];
+    if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return {};
+    out.push_back(ch);
   }
-  return 0;
+  return out;
+}
+
+bool isSafeUrlSegment(const std::string& s) {
+  if (s.empty() || s.find("..") != std::string::npos) return false;
+  for (unsigned char c : s) {
+    if (c <= 0x20 || c == '/' || c == '\\' || c == ':' || c == '?' || c == '#' || c == '%')
+      return false;
+  }
+  return true;
 }
 
 bool parseSoftwareManifest(const std::string& text, SoftwareUpdateInfo& out) {
@@ -393,16 +465,16 @@ bool parseSoftwareManifest(const std::string& text, SoftwareUpdateInfo& out) {
     if (!j.is_object()) return false;
     SoftwareUpdateInfo m;
     m.version = j.value("version", std::string());
+    if (j.contains("tag") && j["tag"].is_string()) m.tag = j["tag"].get<std::string>();
     m.zip = j.value("zip", std::string());
-    m.sha256 = j.value("sha256", std::string());
+    m.sha256 = normalizeSha256Hex(j.value("sha256", std::string()));
     if (j.contains("notes") && j["notes"].is_string()) {
       m.notes = j["notes"].get<std::string>();
     }
-    // The zip name becomes a URL segment and a local file name: keep it a plain basename.
-    if (m.version.empty() || m.zip.empty() || m.sha256.size() < 64 ||
-        m.zip.find_first_of("\\/:") != std::string::npos ||
-        m.zip.find("..") != std::string::npos)
+    if (parseVersionEx(m.version).parts.empty() || m.sha256.size() != 64 ||
+        !isSafeUrlSegment(m.zip))
       return false;
+    if (!m.tag.empty() && !isSafeUrlSegment(m.tag)) return false;
     out = std::move(m);
     return true;
   } catch (...) {
@@ -610,10 +682,38 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
   return updated;
 }
 
+int compareVersions(const std::string& a, const std::string& b) {
+  const ParsedVersion va = parseVersionEx(a);
+  const ParsedVersion vb = parseVersionEx(b);
+  for (size_t i = 0; i < 4; ++i) {
+    const int x = i < va.parts.size() ? va.parts[i] : 0;
+    const int y = i < vb.parts.size() ? vb.parts[i] : 0;
+    if (x != y) return x < y ? -1 : 1;
+  }
+  if (va.prerelease != vb.prerelease) return va.prerelease ? -1 : 1;
+  return 0;
+}
+
 bool hasStagedSoftwareUpdate(const std::wstring& dir) {
   return GetFileAttributesW((dir + L"\\update\\ready.txt").c_str()) != INVALID_FILE_ATTRIBUTES &&
          GetFileAttributesW((dir + L"\\update\\staging\\Snap2Excel-PP.exe").c_str()) !=
              INVALID_FILE_ATTRIBUTES;
+}
+
+void cleanupObsoleteStagedUpdate(const std::wstring& dir, const std::string& currentVersion) {
+  const std::wstring updateDir = dir + L"\\update";
+  const std::wstring readyPath = updateDir + L"\\ready.txt";
+  const std::wstring stagingDir = updateDir + L"\\staging";
+  if (!hasStagedSoftwareUpdate(dir)) {
+    // Drop a dangling ready.txt whose staging payload is missing.
+    DeleteFileW(readyPath.c_str());
+    return;
+  }
+  const std::string staged = narrowUtf8(stagedSoftwareVersion(dir));
+  if (parseVersionEx(staged).parts.empty() || compareVersions(staged, currentVersion) <= 0) {
+    DeleteFileW(readyPath.c_str());
+    removeTree(stagingDir);
+  }
 }
 
 std::wstring stagedSoftwareVersion(const std::wstring& dir) {
@@ -681,8 +781,17 @@ bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string&
     return false;
   }
 
-  const std::wstring base = L"https://github.com/" + widen(owner) + L"/" + widen(repo) +
-                            L"/releases/latest/download/";
+  const std::wstring repoBase = L"https://github.com/" + widen(owner) + L"/" + widen(repo);
+  std::string releaseTag = info.tag;
+  if (releaseTag.empty()) {
+    releaseTag =
+        (!info.version.empty() && (info.version[0] == 'v' || info.version[0] == 'V'))
+            ? info.version
+            : ("v" + info.version);
+  }
+  const std::wstring pinnedUrl =
+      repoBase + L"/releases/download/" + widen(releaseTag) + L"/" + widen(info.zip);
+  const std::wstring latestUrl = repoBase + L"/releases/latest/download/" + widen(info.zip);
   const std::wstring updateDir = dir + L"\\update";
   CreateDirectoryW(updateDir.c_str(), nullptr);
 
@@ -690,12 +799,7 @@ bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string&
   // interrupted download continues from the bytes already on disk next time. The partial
   // file is keyed by the expected hash, so a partial of an older release can never be
   // resumed against a newer one (its prefix would not match).
-  std::string expected;
-  for (char ch : info.sha256) {
-    if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
-      expected.push_back(ch);
-    if (expected.size() == 64) break;
-  }
+  const std::string expected = normalizeSha256Hex(info.sha256);
   if (expected.size() != 64) {
     error = L"更新清单缺少有效的 SHA-256";
     return false;
@@ -703,36 +807,75 @@ bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string&
   const std::wstring verW = widen(info.version);
   const std::wstring verLabel =
       (!verW.empty() && verW[0] >= L'0' && verW[0] <= L'9') ? (L"v" + verW) : verW;
-  if (progress) progress(-1, L"正在连接加速节点下载 " + verLabel + L"…");
   const std::wstring zipTmp = updateDir + L"\\package-" + widen(expected.substr(0, 16)) + L".zip";
-  std::wstring dlError;
-  const auto onPct = [&progress, &verLabel](int pct) {
-    if (progress) progress(pct, L"正在下载更新包 " + verLabel + L"…");
+
+  auto cleanupZipArtifacts = [&zipTmp, &updateDir]() {
+    DeleteFileW(zipTmp.c_str());
+    DeleteFileW((zipTmp + L".parts").c_str());
+    DeleteFileW((zipTmp + L".assembling").c_str());
+    WIN32_FIND_DATAW pfd;
+    HANDLE ph = FindFirstFileW((zipTmp + L".part*").c_str(), &pfd);
+    if (ph != INVALID_HANDLE_VALUE) {
+      do {
+        DeleteFileW((updateDir + L"\\" + pfd.cFileName).c_str());
+      } while (FindNextFileW(ph, &pfd));
+      FindClose(ph);
+    }
   };
-  if (!httpDownloadAccelerated(base + widen(info.zip), zipTmp, cancel, onPct, dlError, false,
-                               true)) {
+
+  // Reuse an already-downloaded complete archive if its SHA-256 already matches.
+  bool alreadyVerified = false;
+  if (GetFileAttributesW(zipTmp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (progress) progress(-1, L"正在校验已下载的更新包 " + verLabel + L"…");
+    bool cachedHashOk = false;
+    const std::string cachedActual = sha256Hex(zipTmp, cachedHashOk);
+    if (cachedHashOk && iequalsAscii(expected, cachedActual)) {
+      alreadyVerified = true;
+    } else {
+      DeleteFileW(zipTmp.c_str());
+    }
+  }
+
+  if (!alreadyVerified) {
+    if (progress) progress(-1, L"正在连接加速节点下载 " + verLabel + L"…");
+    std::wstring dlError;
+    const auto onPct = [&progress, &verLabel](int pct) {
+      if (progress) progress(pct, L"正在下载更新包 " + verLabel + L"…");
+    };
+    // Prefer the version-pinned tag URL so CDN mirrors never mix bytes across releases;
+    // fall back to /releases/latest/download/ only if the tag URL fails.
+    bool downloaded =
+        httpDownloadAccelerated(pinnedUrl, zipTmp, cancel, onPct, dlError, false, true);
+    if (!downloaded && !(cancel && cancel->load()) && pinnedUrl != latestUrl) {
+      std::wstring fallbackError;
+      downloaded =
+          httpDownloadAccelerated(latestUrl, zipTmp, cancel, onPct, fallbackError, false, true);
+      if (!downloaded && !fallbackError.empty()) dlError = fallbackError;
+    }
+    if (!downloaded) {
+      if (cancel && cancel->load()) return false;
+      error = L"更新包下载失败：" + (dlError.empty() ? L"网络错误" : dlError);
+      return false;
+    }
     if (cancel && cancel->load()) return false;
-    error = L"更新包下载失败：" + (dlError.empty() ? L"网络错误" : dlError);
-    return false;
+
+    if (progress) progress(-1, L"正在校验更新包 SHA-256…");
+    bool hashOk = false;
+    const std::string actual = sha256Hex(zipTmp, hashOk);
+    if (!hashOk) {
+      cleanupZipArtifacts();
+      error = L"无法计算更新包校验值";
+      return false;
+    }
+    if (!iequalsAscii(expected, actual)) {
+      cleanupZipArtifacts();
+      error = L"更新包 SHA-256 校验失败";
+      return false;
+    }
   }
   if (cancel && cancel->load()) return false;
 
-  if (progress) progress(-1, L"正在校验更新包 SHA-256…");
-  bool hashOk = false;
-  const std::string actual = sha256Hex(zipTmp, hashOk);
-  if (!hashOk) {
-    DeleteFileW(zipTmp.c_str());
-    error = L"无法计算更新包校验值";
-    return false;
-  }
-  if (!iequalsAscii(expected, actual)) {
-    DeleteFileW(zipTmp.c_str());
-    error = L"更新包 SHA-256 校验失败";
-    return false;
-  }
-  if (cancel && cancel->load()) return false;
-
-  // Extract and flatten (the zip may wrap files in a top-level folder).
+  // Extract and unwrap a single top-level folder if present, preserving subdirectories.
   if (progress) progress(-1, L"正在解压并验证更新文件…");
   const std::wstring extractDir = updateDir + L"\\extract";
   const std::wstring staging = updateDir + L"\\staging";
@@ -743,7 +886,7 @@ bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string&
   const bool extracted = extractZipArchive(zipTmp, extractDir, error);
   bool staged = false;
   if (extracted) {
-    staged = flattenMove(extractDir, staging);
+    staged = moveExtractedPackage(extractDir, staging);
     removeTree(extractDir);
   }
   DeleteFileW(zipTmp.c_str());
@@ -798,19 +941,31 @@ bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid, bool re
   const std::wstring updateDir = dir + L"\\update";
   const std::wstring script = updateDir + L"\\apply.cmd";
 
-  // The helper waits for this process to release the exe/DLLs, then copies the staged
-  // files over the app directory. Paths are relative to the script (%~dp0), and the
-  // ready marker is only cleared after a successful copy so a retry is possible.
+  // The helper waits for this process to release the exe/DLLs (bounded timeout), then
+  // copies the staged files over the app directory with retries for transient AV/Explorer
+  // locks. Paths are relative to the script (%~dp0), and the ready marker is only cleared
+  // after a successful copy so a retry is possible.
   std::string body;
   body += "@echo off\r\n";
+  body += "setlocal\r\n";
+  body += "set /a WAIT_TRIES=0\r\n";
   body += ":wait\r\n";
-  body += "tasklist /FI \"PID eq %1\" 2>nul | findstr /C:\"%1\" >nul\r\n";
-  body += "if not errorlevel 1 (\r\n";
-  body += "  ping -n 2 127.0.0.1 >nul\r\n";
-  body += "  goto wait\r\n";
-  body += ")\r\n";
-  body += "xcopy /E /I /Y \"%~dp0staging\\*\" \"%~dp0..\\\" >nul\r\n";
-  body += "if errorlevel 1 exit /b 1\r\n";
+  body += "tasklist /NH /FI \"PID eq %1\" 2>nul | findstr /R /C:\" %1 \" >nul\r\n";
+  body += "if errorlevel 1 goto copy_init\r\n";
+  body += "set /a WAIT_TRIES+=1\r\n";
+  body += "if %WAIT_TRIES% GEQ 60 exit /b 1\r\n";
+  body += "ping -n 2 127.0.0.1 >nul\r\n";
+  body += "goto wait\r\n";
+  body += ":copy_init\r\n";
+  body += "set /a COPY_TRIES=0\r\n";
+  body += ":copy\r\n";
+  body += "xcopy /E /I /Y \"%~dp0staging\\*\" \"%~dp0..\\\" >nul 2>&1\r\n";
+  body += "if not errorlevel 1 goto copy_ok\r\n";
+  body += "set /a COPY_TRIES+=1\r\n";
+  body += "if %COPY_TRIES% GEQ 6 exit /b 1\r\n";
+  body += "ping -n 2 127.0.0.1 >nul\r\n";
+  body += "goto copy\r\n";
+  body += ":copy_ok\r\n";
   body += "del /Q \"%~dp0ready.txt\" 2>nul\r\n";
   body += "rmdir /S /Q \"%~dp0staging\" 2>nul\r\n";
   if (relaunch) {
@@ -819,14 +974,14 @@ bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid, bool re
   body += "(goto) 2>nul & del \"%~f0\" >nul 2>&1\r\n";
   if (!writeFileAtomic(script, body)) return false;
 
-  std::wstring cmd = L"cmd.exe /c \"" + script + L"\" " + std::to_wstring(pid);
+  std::wstring cmd = L"cmd.exe /d /c \"\"" + script + L"\" " + std::to_wstring(pid) + L"\"";
   std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
   cmdline.push_back(0);
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                      nullptr, &si, &pi))
+                      dir.c_str(), &si, &pi))
     return false;
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);

@@ -79,10 +79,14 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
 // Metadata describing a newer software release parsed from `<manifestAsset>` (update.json).
 struct SoftwareUpdateInfo {
   std::string version;  // e.g. "1.2.0"
-  std::string zip;      // release asset basename, e.g. "Snap2Excel-PP-v1.2.0-win64.zip"
+  std::string tag;      // optional GitHub release tag, e.g. "v1.2.0" (defaults to "v"+version)
+  std::string zip;      // release asset basename, e.g. "Snap2Excel-PP-win64.zip"
   std::string sha256;   // 64-char hex SHA-256 of the zip archive
   std::string notes;    // optional release summary (empty when omitted in update.json)
 };
+
+// Compare two dotted numeric version strings (<0 if a < b, 0 if equal, >0 if a > b).
+int compareVersions(const std::string& a, const std::string& b);
 
 // Check the latest release's `<manifestAsset>` (update.json) without downloading the zip.
 // Returns true and fills `outInfo` when a version newer than `currentVersion` is found;
@@ -108,6 +112,10 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
 
 // True when a verified update is staged and waiting to be applied.
 bool hasStagedSoftwareUpdate(const std::wstring& dir);
+
+// Remove a staged update if it is corrupt or already <= `currentVersion`, preventing an
+// infinite self-overwrite loop after a manual upgrade or partial cleanup.
+void cleanupObsoleteStagedUpdate(const std::wstring& dir, const std::string& currentVersion);
 
 // Version string of the staged update (empty when nothing is staged), so the UI can say
 // "v1.2.3 已就绪" instead of a generic "新版本".

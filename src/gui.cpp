@@ -1171,6 +1171,7 @@ struct AppState {
   std::wstring stagedUpdateVersion;
   bool stagedUpdateReminded = false;  // balloon about a staged update already shown
   float updateSpinPhase = 0.0f;
+  int startupConfigVersion = 0;
   int startupModelsVersion = 0;
 
   Layout layout{};
@@ -1250,7 +1251,7 @@ void updateTrayTooltip();
 void startUpdateCheck(bool manual);
 void startUpdateDownload();
 void cancelUpdateDownload();
-void openUpdateDialog();
+void openUpdateDialog(bool bringToFront = true);
 void closeUpdateDialog();
 void confirmInputModal();
 void cancelInputModal();
@@ -6202,8 +6203,10 @@ void paintUpdateDialog() {
   strokeRound(verCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
   const std::wstring targetVer =
-      !g->stagedUpdateVersion.empty() ? g->stagedUpdateVersion
-                                      : utf8ToWide(g->availableUpdate.version);
+      (g->updatePhase == UpdateDialogPhase::Ready && !g->stagedUpdateVersion.empty())
+          ? g->stagedUpdateVersion
+          : (!g->availableUpdate.version.empty() ? utf8ToWide(g->availableUpdate.version)
+                                                 : g->stagedUpdateVersion);
   const bool showTargetVer =
       !targetVer.empty() && (g->updatePhase == UpdateDialogPhase::Available ||
                              g->updatePhase == UpdateDialogPhase::Downloading ||
@@ -7883,11 +7886,12 @@ struct UpdateProgressMsg {
 
 struct UpdateStageOutcome {
   bool cancelled = false;
+  bool staleManifest = false;
   std::wstring stagedVersion;
   std::wstring error;
 };
 
-void openUpdateDialog() {
+void openUpdateDialog(bool bringToFront) {
   closeResultPopup();
   g->closeDialogOpen = false;
   if (g->settingsOpen) closeSettings();
@@ -7902,7 +7906,7 @@ void openUpdateDialog() {
   }
   layoutUI();
   ensureAnimTimer();
-  SetForegroundWindow(g->hwnd);
+  if (bringToFront) SetForegroundWindow(g->hwnd);
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -7916,12 +7920,21 @@ void closeUpdateDialog() {
 
 void openReleaseNotesPage() {
   if (g_config.githubOwner.empty() || g_config.githubRepo.empty()) return;
-  std::wstring ver =
-      !g->stagedUpdateVersion.empty() ? g->stagedUpdateVersion
-                                      : utf8ToWide(g->availableUpdate.version);
+  const bool preferAvailable =
+      (g->updatePhase != UpdateDialogPhase::Ready) && !g->availableUpdate.version.empty();
+  std::wstring ver = preferAvailable
+                         ? utf8ToWide(g->availableUpdate.version)
+                         : (!g->stagedUpdateVersion.empty()
+                                ? g->stagedUpdateVersion
+                                : utf8ToWide(g->availableUpdate.version));
+  std::wstring tag = (preferAvailable && !g->availableUpdate.tag.empty())
+                         ? utf8ToWide(g->availableUpdate.tag)
+                         : L"";
   std::wstring url = L"https://github.com/" + utf8ToWide(g_config.githubOwner) + L"/" +
                      utf8ToWide(g_config.githubRepo) + L"/releases";
-  if (!ver.empty()) {
+  if (!tag.empty()) {
+    url += L"/tag/" + tag;
+  } else if (!ver.empty() && ((ver[0] >= L'0' && ver[0] <= L'9') || ver[0] == L'v' || ver[0] == L'V')) {
     if (ver[0] == L'v' || ver[0] == L'V') ver.erase(ver.begin());
     url += L"/tag/v" + ver;
   } else {
@@ -7939,7 +7952,11 @@ void triggerRestartToUpdate() {
 
 void startUpdateCheck(bool manual) {
   if (g->updateChecking || g->updateDownloading) {
-    if (manual) openUpdateDialog();
+    if (manual) {
+      g->updatePhase = g->updateDownloading ? UpdateDialogPhase::Downloading
+                                            : UpdateDialogPhase::Checking;
+      openUpdateDialog();
+    }
     return;
   }
   if (g_config.githubOwner.empty() || g_config.githubRepo.empty()) {
@@ -7956,46 +7973,63 @@ void startUpdateCheck(bool manual) {
   g->updateChecking = true;
   g->updateManualCheck = manual;
   g->updateErrorMessage.clear();
-  if (manual) {
+  if (manual || g->stagedUpdateVersion.empty()) {
     g->updatePhase = UpdateDialogPhase::Checking;
-    openUpdateDialog();
   }
+  if (manual) openUpdateDialog();
   syncControlStates();
   ensureAnimTimer();
 
   const std::string owner = g_config.githubOwner;
   const std::string repo = g_config.githubRepo;
   const std::vector<std::string> assets = g_config.updateAssets;
-  const int configVersion = g_config.version;
+  const int configVersion = g->startupConfigVersion > 0 ? g->startupConfigVersion : g_config.version;
   const int modelsVersion = g->startupModelsVersion;
   const std::wstring appDir = tr::exeDir();
   const std::string softwareManifest = g_config.softwareManifest;
   const std::string appVersion = APP_VERSION_STRING;
+  const HWND targetHwnd = g->hwnd;
 
   g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, softwareManifest,
-                            appVersion, appDir, manual]() {
+                            appVersion, appDir, manual, targetHwnd]() {
     auto* outcome = new UpdateCheckOutcome();
     outcome->manual = manual;
-    bool updated = false;
-    std::wstring configError;
-    if (tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
-                                    &g->updateCancel, updated, configError) &&
-        updated) {
-      outcome->configUpdated = true;
+
+    // Check software update first (comparing against any already-staged version so a newer
+    // release still surfaces instead of being masked by an older staged package).
+    tr::cleanupObsoleteStagedUpdate(appDir, appVersion);
+    std::string effectiveVersion = appVersion;
+    if (tr::hasStagedSoftwareUpdate(appDir)) {
+      const std::string stagedVer = wideToUtf8(tr::stagedSoftwareVersion(appDir));
+      if (!stagedVer.empty() && tr::compareVersions(stagedVer, effectiveVersion) > 0)
+        effectiveVersion = stagedVer;
     }
 
     std::wstring checkError;
-    if (!g->updateCancel.load() && !tr::hasStagedSoftwareUpdate(appDir)) {
+    if (!g->updateCancel.load()) {
       tr::SoftwareUpdateInfo info;
-      if (tr::checkSoftwareUpdate(owner, repo, softwareManifest, appVersion, appDir,
+      if (tr::checkSoftwareUpdate(owner, repo, softwareManifest, effectiveVersion, appDir,
                                   &g->updateCancel, info, checkError)) {
         outcome->hasSoftwareUpdate = true;
         outcome->softwareInfo = std::move(info);
       }
     }
-    if (!outcome->hasSoftwareUpdate && !outcome->configUpdated)
-      outcome->error = checkError.empty() ? configError : checkError;
-    if (!g->hwnd || !PostMessageW(g->hwnd, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)outcome)) {
+
+    // Refresh config.json / models.json opportunistically; do not let an optional config
+    // fetch error override a successful software check or mask a software check failure.
+    bool updated = false;
+    std::wstring configError;
+    if (!g->updateCancel.load() &&
+        tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
+                                    &g->updateCancel, updated, configError) &&
+        updated) {
+      outcome->configUpdated = true;
+    }
+
+    if (!outcome->hasSoftwareUpdate && !checkError.empty()) {
+      outcome->error = checkError;
+    }
+    if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)outcome)) {
       delete outcome;
     }
   });
@@ -8023,13 +8057,14 @@ void startUpdateDownload() {
   const std::string repo = g_config.githubRepo;
   const tr::SoftwareUpdateInfo info = g->availableUpdate;
   const std::wstring appDir = tr::exeDir();
+  const HWND targetHwnd = g->hwnd;
 
-  g->updater = std::thread([owner, repo, info, appDir]() {
+  g->updater = std::thread([owner, repo, info, appDir, targetHwnd]() {
     auto* outcome = new UpdateStageOutcome();
-    auto progressCb = [](int pct, const std::wstring& stage) {
-      if (!g || !g->hwnd) return;
+    auto progressCb = [targetHwnd](int pct, const std::wstring& stage) {
+      if (!targetHwnd) return;
       auto* msg = new UpdateProgressMsg{pct, stage};
-      if (!PostMessageW(g->hwnd, WM_APP_UPDATE_PROGRESS, 0, (LPARAM)msg)) delete msg;
+      if (!PostMessageW(targetHwnd, WM_APP_UPDATE_PROGRESS, 0, (LPARAM)msg)) delete msg;
     };
     std::wstring staged;
     std::wstring stageError;
@@ -8040,15 +8075,19 @@ void startUpdateDownload() {
       outcome->cancelled = true;
     } else {
       outcome->error = stageError.empty() ? L"更新包下载或校验失败。" : stageError;
+      if (outcome->error.find(L"SHA-256") != std::wstring::npos ||
+          outcome->error.find(L"HTTP 404") != std::wstring::npos) {
+        outcome->staleManifest = true;
+      }
     }
-    if (!g->hwnd || !PostMessageW(g->hwnd, WM_APP_UPDATE_STAGE_DONE, 0, (LPARAM)outcome)) {
+    if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_UPDATE_STAGE_DONE, 0, (LPARAM)outcome)) {
       delete outcome;
     }
   });
 }
 
 void cancelUpdateDownload() {
-  if (!g->updateDownloading) return;
+  if (!g->updateDownloading || g->updateCancel.load()) return;
   g->updateCancel = true;
   g->updateProgressStage = L"正在取消下载…";
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -8120,7 +8159,7 @@ void minimizeToTray() {
   // showing it on every open, so repeating the balloon on each minimize would nag).
   if (!g->stagedUpdateVersion.empty() && !g->stagedUpdateReminded) {
     g->stagedUpdateReminded = true;
-    showTrayBalloon(L"新版本 " + g->stagedUpdateVersion + L" 已就绪",
+    showTrayBalloon(L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) + L" 已就绪",
                     L"退出程序后会自动更新；也可在托盘右键菜单中查看。");
     return;
   }
@@ -8857,10 +8896,14 @@ void onCommand(int id) {
       }
       break;
     case kCtrlCheckUpdate:
-      if (!g->stagedUpdateVersion.empty()) {
-        g->updatePhase = UpdateDialogPhase::Ready;
+      if (g->updateDownloading) {
+        g->updatePhase = UpdateDialogPhase::Downloading;
         openUpdateDialog();
-      } else if (g->updateDownloading || g->updateChecking) {
+      } else if (g->updateChecking) {
+        g->updatePhase = UpdateDialogPhase::Checking;
+        openUpdateDialog();
+      } else if (!g->stagedUpdateVersion.empty()) {
+        g->updatePhase = UpdateDialogPhase::Ready;
         openUpdateDialog();
       } else if (!g->availableUpdate.version.empty()) {
         g->updatePhase = UpdateDialogPhase::Available;
@@ -9088,10 +9131,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         case kTrayMenuUpdate:
           showMainWindow();
-          if (!g->stagedUpdateVersion.empty()) {
-            g->updatePhase = UpdateDialogPhase::Ready;
+          if (g->updateDownloading) {
+            g->updatePhase = UpdateDialogPhase::Downloading;
             openUpdateDialog();
-          } else if (g->updateDownloading || g->updateChecking) {
+          } else if (g->updateChecking) {
+            g->updatePhase = UpdateDialogPhase::Checking;
+            openUpdateDialog();
+          } else if (!g->stagedUpdateVersion.empty()) {
+            g->updatePhase = UpdateDialogPhase::Ready;
             openUpdateDialog();
           } else if (!g->availableUpdate.version.empty()) {
             g->updatePhase = UpdateDialogPhase::Available;
@@ -10641,7 +10688,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       const bool hasSoftwareUpdate = outcome ? outcome->hasSoftwareUpdate : false;
       tr::SoftwareUpdateInfo info = outcome ? outcome->softwareInfo : tr::SoftwareUpdateInfo{};
       const std::wstring checkError = outcome ? outcome->error : L"";
-      if (cfgUpdated) g->updateConfigUpdated = true;
+      if (cfgUpdated) {
+        g->updateConfigUpdated = true;
+        tr::AppConfig latestCfg;
+        if (tr::loadAppConfig(latestCfg)) g->startupConfigVersion = latestCfg.version;
+        tr::ModelCatalog latestCat;
+        if (tr::loadModelCatalog(latestCat)) g->startupModelsVersion = latestCat.version;
+      }
 
       if (hasSoftwareUpdate) {
         g->availableUpdate = std::move(info);
@@ -10659,9 +10712,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                    !g->closeDialogOpen && !g->inputModal.open &&
                                    !g->resultPopupOpen && !g->busy;
         if (manual || g->updateDialogOpen || canAutoPrompt) {
-          openUpdateDialog();
+          openUpdateDialog(manual || g->updateDialogOpen);
         }
       } else if (!g->stagedUpdateVersion.empty()) {
+        g->availableUpdate = tr::SoftwareUpdateInfo{};
         g->updatePhase = UpdateDialogPhase::Ready;
         syncControlStates();
         if (manual || g->updateDialogOpen) openUpdateDialog();
@@ -10673,6 +10727,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           openUpdateDialog();
         }
       } else {
+        g->availableUpdate = tr::SoftwareUpdateInfo{};
         syncControlStates();
         if (cfgUpdated) {
           setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
@@ -10703,10 +10758,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::unique_ptr<UpdateStageOutcome> outcome(reinterpret_cast<UpdateStageOutcome*>(lParam));
       g->updateDownloading = false;
       const bool cancelled = outcome ? outcome->cancelled : false;
+      const bool staleManifest = outcome ? outcome->staleManifest : false;
       const std::wstring staged = outcome ? outcome->stagedVersion : L"";
       const std::wstring stageError = outcome ? outcome->error : L"";
 
       if (!staged.empty()) {
+        g->availableUpdate = tr::SoftwareUpdateInfo{};
         g->stagedUpdateVersion = staged;
         g->updatePhase = UpdateDialogPhase::Ready;
         g->updateProgressPct = 100;
@@ -10735,6 +10792,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
         }
       } else {
+        if (staleManifest) g->availableUpdate = tr::SoftwareUpdateInfo{};
         g->updatePhase = UpdateDialogPhase::Error;
         g->updateErrorMessage = stageError.empty() ? L"更新包下载失败，请稍后重试。" : stageError;
         syncControlStates();
@@ -10874,6 +10932,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   const bool configLoaded = tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
   tr::ModelCatalog startupCatalog;
+  g->startupConfigVersion = g_config.version;
   g->startupModelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;
 
   WNDCLASSEXW wc{};
@@ -10956,14 +11015,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   // Startup auto update check (also re-triggerable via the titlebar GitHub update icon).
   if (imageArg.empty() && g_config.version > 0 && !g_config.githubOwner.empty() &&
       !g_config.githubRepo.empty()) {
+    tr::cleanupObsoleteStagedUpdate(tr::exeDir(), APP_VERSION_STRING);
     if (tr::hasStagedSoftwareUpdate(tr::exeDir())) {
-      g->stagedUpdateVersion = tr::stagedSoftwareVersion(tr::exeDir());
-      if (g->stagedUpdateVersion.empty()) g->stagedUpdateVersion = L"新版本";
-      g->updatePhase = UpdateDialogPhase::Ready;
-      syncControlStates();
-      setInfoBar(InfoSeverity::Success,
-                 L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) +
-                     L" 已准备就绪，点击标题栏更新图标可立即重启更新。");
+      const std::wstring stagedVer = tr::stagedSoftwareVersion(tr::exeDir());
+      if (!stagedVer.empty()) {
+        g->stagedUpdateVersion = stagedVer;
+        g->updatePhase = UpdateDialogPhase::Ready;
+        syncControlStates();
+        setInfoBar(InfoSeverity::Success,
+                   L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) +
+                       L" 已准备就绪，点击标题栏更新图标可立即重启更新。");
+      }
     }
     if (g->autoCheckUpdate) startUpdateCheck(false);
   }
