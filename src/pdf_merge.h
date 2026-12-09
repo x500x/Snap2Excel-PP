@@ -624,20 +624,44 @@ inline bool ocrIsDateCell(const std::string& raw) {
   size_t b = 0, e = raw.size();
   while (b < e && (unsigned char)raw[b] <= ' ') ++b;
   while (e > b && (unsigned char)raw[e - 1] <= ' ') --e;
-  if (e - b < 8 || e - b > 10) return false;
-  int digits = 0;
-  for (size_t i = b; i < e; ++i) {
-    const size_t rel = i - b;
-    const char c = raw[i];
-    if (rel == 4 || rel == 7) {
-      if (c != '-') return false;
-    } else if (c >= '0' && c <= '9') {
-      ++digits;
-    } else {
-      return false;
+  if (e - b < 8) return false;
+
+  // Allow an optional time suffix after whitespace/newline (e.g. "2026-01-05 14:32:10").
+  size_t dateEnd = b;
+  while (dateEnd < e && (unsigned char)raw[dateEnd] > ' ') ++dateEnd;
+  const size_t len = dateEnd - b;
+  if (len < 8 || len > 10) return false;
+
+  // Compact YYYYMMDD (e.g. 20260105).
+  if (len == 8) {
+    bool allDig = true;
+    for (size_t i = b; i < dateEnd; ++i) {
+      if (raw[i] < '0' || raw[i] > '9') { allDig = false; break; }
+    }
+    if (allDig) {
+      const int yr = (raw[b] - '0') * 1000 + (raw[b + 1] - '0') * 100 +
+                     (raw[b + 2] - '0') * 10 + (raw[b + 3] - '0');
+      const int mo = (raw[b + 4] - '0') * 10 + (raw[b + 5] - '0');
+      const int dy = (raw[b + 6] - '0') * 10 + (raw[b + 7] - '0');
+      return yr >= 1990 && yr <= 2099 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31;
     }
   }
-  return digits >= 6;
+
+  // Delimited YYYY-MM-DD, YYYY/MM/DD, or YYYY.MM.DD (also allowing single-digit M/D).
+  for (size_t i = 0; i < 4; ++i) {
+    if (raw[b + i] < '0' || raw[b + i] > '9') return false;
+  }
+  const char sep = raw[b + 4];
+  if (sep != '-' && sep != '/' && sep != '.') return false;
+
+  size_t pos = b + 5;
+  int moDigits = 0;
+  while (pos < dateEnd && raw[pos] >= '0' && raw[pos] <= '9') { ++pos; ++moDigits; }
+  if (moDigits < 1 || moDigits > 2 || pos >= dateEnd || raw[pos] != sep) return false;
+  ++pos;
+  int dyDigits = 0;
+  while (pos < dateEnd && raw[pos] >= '0' && raw[pos] <= '9') { ++pos; ++dyDigits; }
+  return pos == dateEnd && dyDigits >= 1 && dyDigits <= 2;
 }
 
 inline int ocrNonEmptyCount(const std::vector<std::string>& row) {
@@ -800,7 +824,89 @@ inline std::string ocrNormalizeCell(const std::string& in) {
     }
     v.push_back((char)c);
   }
-  return v;
+
+  // Clean stray spaces inside numeric/date tokens ("1, 234.56" -> "1,234.56",
+  // "123 .45" -> "123.45", "2026 - 01 - 05" -> "2026-01-05", "- 500.00" -> "-500.00").
+  auto isDig = [](unsigned char ch) { return ch >= '0' && ch <= '9'; };
+  std::string w;
+  w.reserve(v.size());
+  for (size_t i = 0; i < v.size(); ++i) {
+    const unsigned char c = (unsigned char)v[i];
+    if (c == ' ' && i > 0 && i + 1 < v.size()) {
+      const unsigned char p = (unsigned char)v[i - 1];
+      const unsigned char nx = (unsigned char)v[i + 1];
+      // Space between comma/dot and digit: "1, 234" or "123 .45"
+      if ((p == ',' || p == '.') && isDig(nx)) continue;
+      if (isDig(p) && (nx == ',' || nx == '.')) continue;
+      // Space around '-' between digits (date or hyphenated account code)
+      if (isDig(p) && nx == '-' && i + 2 < v.size() &&
+          (isDig((unsigned char)v[i + 2]) || v[i + 2] == ' '))
+        continue;
+      if (p == '-' && isDig(nx)) {
+        // Leading sign "- 500.00" or date "2026- 01"
+        if (i == 1 || v[i - 2] == '\n' || v[i - 2] == ' ' || isDig((unsigned char)v[i - 2]))
+          continue;
+      }
+      if (p == '+' && isDig(nx) && (i == 1 || v[i - 2] == '\n' || v[i - 2] == ' ')) continue;
+    }
+    w.push_back((char)c);
+  }
+  return w;
+}
+
+inline bool ocrLooksLikeAmount(const std::string& raw) {
+  size_t b = 0, e = raw.size();
+  while (b < e && (unsigned char)raw[b] <= ' ') ++b;
+  while (e > b && (unsigned char)raw[e - 1] <= ' ') --e;
+  if (e - b < 3) return false;
+  bool hasDot = false;
+  int digits = 0;
+  for (size_t i = b; i < e; ++i) {
+    const char c = raw[i];
+    if (c >= '0' && c <= '9') {
+      ++digits;
+    } else if (c == '.') {
+      if (hasDot) return false;
+      hasDot = true;
+    } else if (c == ',' || c == '+' || c == '-') {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return hasDot && digits >= 2;
+}
+
+inline bool ocrStartsSubField(const std::string& s) {
+  static const char* kPrefixes[] = {"\xE9\x99\x84\xE8\xA8\x80\xEF\xBC\x9A",   // 附言：
+                                    "\xE5\xA4\x87\xE6\xB3\xA8\xEF\xBC\x9A",   // 备注：
+                                    "\xE6\x88\xB7\xE5\x8F\xB7\xEF\xBC\x9A",   // 户号：
+                                    "\xE8\xB4\xA6\xE5\x8F\xB7\xEF\xBC\x9A"};  // 账号：
+  for (const char* p : kPrefixes) {
+    const size_t n = std::char_traits<char>::length(p);
+    if (s.size() >= n && s.compare(0, n, p) == 0) return true;
+  }
+  return false;
+}
+
+inline std::string ocrRepairCurrencyToken(const std::string& cell) {
+  size_t b = 0, e = cell.size();
+  while (b < e && (unsigned char)cell[b] <= ' ') ++b;
+  while (e > b && (unsigned char)cell[e - 1] <= ' ') --e;
+  if (e - b != 3) return cell;
+  std::string up;
+  up.reserve(3);
+  for (size_t i = b; i < e; ++i) {
+    const unsigned char c = (unsigned char)cell[i];
+    if (c >= 'a' && c <= 'z') up.push_back((char)(c - 'a' + 'A'));
+    else up.push_back((char)c);
+  }
+  if (up == "ENY" || up == "GNY" || up == "CNV" || up == "CMY" || up == "ONY") return "CNY";
+  if (up == "USO" || up == "U5D") return "USD";
+  if (up == "HK0") return "HKD";
+  if (up == "EVR") return "EUR";
+  if (up == "JPV") return "JPY";
+  return cell;
 }
 
 }  // namespace pdf_merge_detail
@@ -897,6 +1003,74 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
     if (r.size() > 1 && ocrNonEmptyCount({r[0]}) == 0 && ocrIsDateCell(r[1])) {
       r.erase(r.begin());
       r.push_back(std::string());
+    }
+  }
+
+  // Column-header-aware currency OCR typo repair (e.g. ENY -> CNY in a 币种/货币 column).
+  if (g.size() >= 2) {
+    for (size_t c = 0; c < g[0].size(); ++c) {
+      const std::string hNorm = normalizeCellText(g[0][c]);
+      if (hNorm.find("币种") != std::string::npos || hNorm.find("货币") != std::string::npos ||
+          hNorm.find("currency") != std::string::npos) {
+        for (size_t r = 1; r < g.size(); ++r) {
+          if (c < g[r].size() && !g[r][c].empty()) g[r][c] = ocrRepairCurrencyToken(g[r][c]);
+        }
+      }
+    }
+  }
+
+  // Fold orphan wrapped-continuation rows back into the preceding dated transaction row:
+  // when SLANet splits a 2-line description/memo into an extra row with empty date & amount
+  // cells, merge its 1-2 text cells back into the previous data row.
+  if (g.size() >= 4 && !g[0].empty()) {
+    int datedRows = 0;
+    for (size_t r = 1; r < g.size(); ++r) {
+      if (ocrIsDateCell(g[r][0])) ++datedRows;
+    }
+    if (datedRows >= 3) {
+      std::vector<std::vector<std::string>> folded;
+      folded.reserve(g.size());
+      folded.push_back(std::move(g[0]));
+      for (size_t r = 1; r < g.size(); ++r) {
+        auto& row = g[r];
+        const int filled = ocrNonEmptyCount(row);
+        bool isSummary = false;
+        const std::string joined = joinRowNormalized(row);
+        if (containsAny(joined, {"合计", "小计", "总计", "收入笔数", "支出笔数", "本期发生"}))
+          isSummary = true;
+        bool hasAmount = false;
+        for (const auto& cell : row) {
+          if (ocrLooksLikeAmount(cell)) { hasAmount = true; break; }
+        }
+        const bool canFold = !folded.empty() && folded.size() > 1 &&
+                             ocrIsDateCell(folded.back()[0]) && !isSummary && !hasAmount &&
+                             ocrHeaderScore(row) < 2 && ocrNonEmptyCount({row[0]}) == 0 &&
+                             filled >= 1 && filled <= 2;
+        if (canFold) {
+          auto& prev = folded.back();
+          for (size_t c = 1; c < std::min(prev.size(), row.size()); ++c) {
+            if (row[c].empty()) continue;
+            if (prev[c].empty()) {
+              prev[c] = std::move(row[c]);
+            } else {
+              const bool useNl = ocrStartsSubField(row[c]) ||
+                                 prev[c].find('\n') != std::string::npos;
+              if (useNl) {
+                prev[c] += "\n" + row[c];
+              } else {
+                const unsigned char lastCh = (unsigned char)prev[c].back();
+                const unsigned char firstCh = (unsigned char)row[c].front();
+                const bool bothCjk = (lastCh >= 0x80 && firstCh >= 0xE0);
+                if (!bothCjk) prev[c] += " ";
+                prev[c] += row[c];
+              }
+            }
+          }
+        } else {
+          folded.push_back(std::move(row));
+        }
+      }
+      g.swap(folded);
     }
   }
 

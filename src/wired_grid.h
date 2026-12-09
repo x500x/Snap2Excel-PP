@@ -1095,8 +1095,16 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
   int multiRows = 0;
   for (const auto& row : rows) {
     if (row.size() < 2) continue;
+    int narrowBoxes = 0;
+    for (int idx : row) {
+      const double bw = ocrBoxes[(size_t)idx].rect.x2 - ocrBoxes[(size_t)idx].rect.x1;
+      if (bw <= (double)W * 0.45) ++narrowBoxes;
+    }
+    if (narrowBoxes < 2) continue;
     ++multiRows;
     for (int idx : row) {
+      const double bw = ocrBoxes[(size_t)idx].rect.x2 - ocrBoxes[(size_t)idx].rect.x1;
+      if (bw > (double)W * 0.45) continue;  // skip wide title/account boxes that bridge gutters
       const int x0 = std::clamp((int)std::floor(ocrBoxes[(size_t)idx].rect.x1), 0, W - 1);
       const int x1 = std::clamp((int)std::ceil(ocrBoxes[(size_t)idx].rect.x2), 0, W - 1);
       for (int x = x0; x <= x1; ++x) ++xOcc[(size_t)x];

@@ -1,10 +1,10 @@
 #pragma once
-// Native Windows 10+ PDF loader and high-DPI page rasterizer built on Windows.Data.Pdf.
+// High-speed PDF loader and high-DPI page rasterizer built directly on vendored PDFium.
 //
-// Uses the OS-bundled WinRT PDF engine (Windows 10 1803+ / Windows 11, matching the app's
-// minimum system requirement) with zero third-party PDF libraries or extra runtime DLLs.
-// Supports both electronic/vector PDFs (online banking app exports) and scanned/image PDFs
-// (offline self-service terminal printouts), including password-protected statements.
+// Renders pages straight into 3-channel BGR cv::Mat buffers without intermediate PNG
+// encoding/decoding or WinRT STA/MTA marshaling overhead. Supports both electronic/vector
+// PDFs (online banking app exports) and scanned/image PDFs (offline self-service terminal
+// printouts), including password-protected statements.
 namespace cv {
 class Mat;
 }
@@ -18,7 +18,7 @@ namespace tr {
 enum class PdfOpenStatus {
   Ok = 0,
   PasswordRequired = 1,  // PDF is encrypted and password is missing or wrong
-  Error = 2,             // IO error, corrupt PDF, or unsupported OS/runtime
+  Error = 2,             // IO error, corrupt PDF, or unsupported encryption
 };
 
 class PdfDoc {

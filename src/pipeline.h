@@ -217,6 +217,13 @@ class OcrPipeline {
 
   void setRefine(bool refine) { refine_ = refine; }
 
+  struct RunOptions {
+    bool isPdfPage = false;         // PDF-tuned det resolution, zero-blur crop, blank skip & parallel refinement
+    int pdfDetLimit = 1600;         // DB det long-side limit for cropped PDF pages
+    double pdfRefineThresh = 0.88;  // re-recognize PDF crops scoring below this threshold
+    int pdfRefineMaxBoxes = 48;     // cap refined crops per page to bound latency
+  };
+
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
   // to split a line of text that crossed a drawn column rule in a downscaled scan.
   using PolyRefiner = std::function<std::vector<std::vector<cv::Point>>(
@@ -224,7 +231,8 @@ class OcrPipeline {
   std::vector<OcrBox> run(const cv::Mat& bgr,
                           const std::function<void(int done, int total)>& onRecProgress = nullptr,
                           const std::atomic<bool>* cancel = nullptr,
-                          const PolyRefiner& refinePolys = nullptr) {
+                          const PolyRefiner& refinePolys = nullptr,
+                          const RunOptions& runOpt = RunOptions{}) {
     std::vector<std::vector<cv::Point>> polys;
     {
       if (!det_) {
@@ -240,7 +248,15 @@ class OcrPipeline {
       // nearly touch a column rule merge across it. Later stages address original
       // pixels, so only detection needs the extra detail. Ordinary screenshots stay
       // on the PaddleX default; the cap keeps the det activation memory bounded.
-      if (std::max(bgr.rows, bgr.cols) > 1600) det_->config().limitSideLen = highResDetLimit_;
+      const int longSide = std::max(bgr.rows, bgr.cols);
+      if (runOpt.isPdfPage) {
+        if (longSide > 1200) {
+          const int targetLim = std::max(highResDetLimit_, runOpt.pdfDetLimit);
+          det_->config().limitSideLen = std::min(longSide, targetLim);
+        }
+      } else if (longSide > 1600) {
+        det_->config().limitSideLen = highResDetLimit_;
+      }
       det_->config().thresh = 0.3;
       det_->config().boxThresh = 0.4;
       det_->config().unclipRatio = 1.5;
@@ -276,13 +292,35 @@ class OcrPipeline {
       }
     }
 
+    // Fast blank/uniform-crop check used only for rasterized PDF pages to skip false-positive
+    // empty boxes on faint grid intersections before invoking RecModel.
+    auto isBlankCrop = [](const cv::Mat& m) -> bool {
+      if (m.empty() || m.rows < 2 || m.cols < 2) return true;
+      int lo = 255, hi = 0;
+      const int stepY = std::max(1, m.rows / 12);
+      const int stepX = std::max(1, m.cols / 32);
+      for (int y = 0; y < m.rows; y += stepY) {
+        const uchar* p = m.ptr<uchar>(y);
+        for (int x = 0; x < m.cols; x += stepX) {
+          const int lum = (p[3 * x] + 2 * p[3 * x + 1] + p[3 * x + 2]) >> 2;
+          if (lum < lo) lo = lum;
+          if (lum > hi) hi = lum;
+          if (hi - lo >= 14) return false;
+        }
+      }
+      return (hi - lo) < 14;
+    };
+
     // Crop every poly, sort crops by aspect ratio, recognize, then map back.
     struct Item { int idx; double ratio; };
     std::vector<Item> order;
+    order.reserve(polys.size());
     std::vector<cv::Mat> crops(polys.size());
     for (int i = 0; i < (int)polys.size(); ++i) {
-      crops[i] = cropByQuad(bgr, polys[i], medianBoxHeight);
-      double ratio = (double)crops[i].cols / (double)std::max(1, crops[i].rows);
+      crops[(size_t)i] = runOpt.isPdfPage ? cropByQuadPdf(bgr, polys[(size_t)i], medianBoxHeight)
+                                          : cropByQuad(bgr, polys[(size_t)i], medianBoxHeight);
+      if (runOpt.isPdfPage && isBlankCrop(crops[(size_t)i])) continue;
+      double ratio = (double)crops[(size_t)i].cols / (double)std::max(1, crops[(size_t)i].rows);
       order.push_back({i, ratio});
     }
     std::stable_sort(order.begin(), order.end(),
@@ -325,21 +363,49 @@ class OcrPipeline {
       }
       for (int k = 0; k < total; ++k) results[order[k].idx] = std::move(ordered[(size_t)k]);
 
-      // Selective high-fidelity refinement for the small tail of low-confidence crops
-      // (typically 3-8% of boxes, capped at 24 per image so latency overhead stays tiny).
-      // Opt-in: the re-recognition can replace a correct low-score reading with a
-      // higher-score wrong one, so it must not run by default.
-      if (refine_) {
-        int refined = 0;
-        for (int i = 0; i < (int)polys.size() && refined < 24; ++i) {
-          if (cancel && cancel->load()) break;
-          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= 0.85) continue;
-          cv::Mat padded = cropByQuadPadded(bgr, polys[(size_t)i], 2, medianBoxHeight);
+      // Selective high-fidelity refinement for the small tail of low-confidence crops.
+      // Runs automatically on rasterized PDF pages (and when --enhance-refine is opted in
+      // on ordinary images), executed in parallel across RecModel's predictor clones.
+      const bool doRefine = refine_ || runOpt.isPdfPage;
+      if (doRefine && total > 0) {
+        const double scoreThresh = runOpt.isPdfPage ? runOpt.pdfRefineThresh : 0.85;
+        const int maxBoxes = runOpt.isPdfPage ? runOpt.pdfRefineMaxBoxes : 24;
+        const double minGain = runOpt.isPdfPage ? 0.02 : 0.03;
+
+        std::vector<int> candIdx;
+        std::vector<cv::Mat> candCrops;
+        candIdx.reserve((size_t)maxBoxes);
+        candCrops.reserve((size_t)maxBoxes);
+        for (int i = 0; i < (int)polys.size() && (int)candIdx.size() < maxBoxes; ++i) {
+          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= scoreThresh) continue;
+          cv::Mat padded;
+          if (runOpt.isPdfPage) {
+            int yMin = polys[(size_t)i][0].y, yMax = yMin;
+            for (const auto& p : polys[(size_t)i]) {
+              yMin = std::min(yMin, p.y);
+              yMax = std::max(yMax, p.y);
+            }
+            const int bh = std::max(1, yMax - yMin);
+            const int padX = std::clamp(bh / 5, 3, 6);
+            const int padY = std::clamp(bh / 8, 2, 4);
+            padded = cropByQuadPaddedXY(bgr, polys[(size_t)i], padX, padY, medianBoxHeight);
+          } else {
+            padded = cropByQuadPadded(bgr, polys[(size_t)i], 2, medianBoxHeight);
+          }
           if (padded.empty()) continue;
-          RecModel::Result cand = rec_->recognizeEnhanced(padded);
-          ++refined;
-          if (!cand.text.empty() && cand.score > results[(size_t)i].score + 0.03)
-            results[(size_t)i] = std::move(cand);
+          candIdx.push_back(i);
+          candCrops.push_back(std::move(padded));
+        }
+        if (!candCrops.empty()) {
+          std::vector<RecModel::Result> refined = rec_->recognizeManyEnhanced(candCrops, cancel);
+          if (refined.size() == candIdx.size()) {
+            for (size_t k = 0; k < candIdx.size(); ++k) {
+              const int idx = candIdx[k];
+              if (!refined[k].text.empty() && refined[k].score > results[(size_t)idx].score + minGain) {
+                results[(size_t)idx] = std::move(refined[k]);
+              }
+            }
+          }
         }
       }
     }

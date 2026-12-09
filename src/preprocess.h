@@ -27,6 +27,8 @@ struct PreprocessInfo {
   bool invertedDarkMode = false;
   bool deskewed = false;
   bool watermarkRemoved = false;
+  bool redStampRemoved = false;
+  bool scanNormalized = false;
   double deskewAngleDeg = 0.0;
   int cropX = 0;
   int cropY = 0;
@@ -350,6 +352,250 @@ inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
   return rotated;
 }
 
+
+// Tighter, strided margin crop tailored for rasterized PDF pages (which routinely carry
+// 10-25% uniform white page margins). Removing those margins gives DetModel, SLANet_plus
+// (488 px), and RT-DETR (640 px) substantially more effective resolution on the table.
+inline cv::Mat cropPdfMargins(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 120 || w < 120) return bgr;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  std::vector<uchar> borderSamples;
+  borderSamples.reserve((size_t)(w + h));
+  const uchar* topRow = gray.ptr<uchar>(0);
+  const uchar* botRow = gray.ptr<uchar>(h - 1);
+  for (int x = 0; x < w; x += 2) {
+    borderSamples.push_back(topRow[x]);
+    borderSamples.push_back(botRow[x]);
+  }
+  for (int y = 0; y < h; y += 2) {
+    borderSamples.push_back(gray.at<uchar>(y, 0));
+    borderSamples.push_back(gray.at<uchar>(y, w - 1));
+  }
+  const int bg = medianByte(borderSamples);
+  const int diffTol = 12;
+  const int stepX = w > 1200 ? 2 : 1;
+  const int stepY = h > 1200 ? 2 : 1;
+
+  auto rowIsUniform = [&](int y) {
+    const uchar* p = gray.ptr<uchar>(y);
+    int nonBg = 0;
+    const int sampledW = (w + stepX - 1) / stepX;
+    const int maxAllow = std::max(2, sampledW / 200);
+    for (int x = 0; x < w; x += stepX) {
+      if (std::abs((int)p[x] - bg) > diffTol) {
+        if (++nonBg > maxAllow) return false;
+      }
+    }
+    return true;
+  };
+  auto colIsUniform = [&](int x, int y0, int y1) {
+    int nonBg = 0;
+    const int sampledH = (y1 - y0 + stepY - 1) / stepY;
+    const int maxAllow = std::max(2, sampledH / 200);
+    for (int y = y0; y < y1; y += stepY) {
+      if (std::abs((int)gray.at<uchar>(y, x) - bg) > diffTol) {
+        if (++nonBg > maxAllow) return false;
+      }
+    }
+    return true;
+  };
+
+  int top = 0;
+  while (top < h - 1 && rowIsUniform(top)) ++top;
+  int bottom = h - 1;
+  while (bottom > top && rowIsUniform(bottom)) --bottom;
+  int left = 0;
+  while (left < w - 1 && colIsUniform(left, top, bottom + 1)) ++left;
+  int right = w - 1;
+  while (right > left && colIsUniform(right, top, bottom + 1)) --right;
+
+  const int pad = 16;
+  const int x0 = std::max(0, left - pad);
+  const int y0 = std::max(0, top - pad);
+  const int x1 = std::min(w, right + 1 + pad);
+  const int y1 = std::min(h, bottom + 1 + pad);
+  const int newW = x1 - x0;
+  const int newH = y1 - y0;
+  if (newW < 64 || newH < 64) return bgr;
+
+  const double savedW = 1.0 - (double)newW / (double)w;
+  const double savedH = 1.0 - (double)newH / (double)h;
+  if (savedW < 0.04 && savedH < 0.04) return bgr;
+
+  if (info) {
+    info->cropped = true;
+    info->cropX = x0;
+    info->cropY = y0;
+  }
+  return bgr(cv::Rect(x0, y0, newW, newH)).clone();
+}
+
+// Suppresses large red/pink official seals and bank stamps overlaid on PDF tables while
+// preserving both dark text underneath the seal and small glyph-sized red numbers (such as
+// negative amounts) or solid red header banners.
+inline cv::Mat maybeRemoveRedStamp(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 160 || w < 160) return bgr;
+
+  cv::Mat redMask = cv::Mat::zeros(h, w, CV_8U);
+  int redTotal = 0;
+  for (int y = 0; y < h; ++y) {
+    const uchar* p = bgr.ptr<uchar>(y);
+    uchar* dst = redMask.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int b = p[3 * x];
+      const int g = p[3 * x + 1];
+      const int r = p[3 * x + 2];
+      const int maxGB = std::max(g, b);
+      // High-redness stamp pixel; exclude very dark ink where text strokes cross the seal.
+      if (r >= 135 && (r - maxGB) >= 42 && maxGB <= 220) {
+        dst[x] = 255;
+        ++redTotal;
+      }
+    }
+  }
+  if (redTotal < 400) return bgr;
+
+  cv::Mat gray, dark;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::threshold(gray, dark, 100, 255, cv::THRESH_BINARY_INV);
+
+  cv::Mat labels, stats, centroids;
+  const int darkCount =
+      cv::connectedComponentsWithStats(dark, labels, stats, centroids, 8, CV_32S);
+  std::vector<int> glyphHeights;
+  glyphHeights.reserve(512);
+  for (int i = 1; i < darkCount; ++i) {
+    const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+    if (area >= 20 && bh >= 6 && bh < 200 && bw < 300) glyphHeights.push_back(bh);
+  }
+  double medGlyph = 18.0;
+  if (glyphHeights.size() >= 20) {
+    const size_t mid = glyphHeights.size() / 2;
+    std::nth_element(glyphHeights.begin(), glyphHeights.begin() + (std::ptrdiff_t)mid,
+                     glyphHeights.end());
+    medGlyph = (double)glyphHeights[mid];
+  }
+
+  const int closeK = std::max(5, (int)std::lround(medGlyph * 0.85) | 1);
+  cv::Mat closed;
+  cv::morphologyEx(redMask, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(closeK, closeK)));
+
+  cv::Mat clLabels, clStats, clCentroids;
+  const int clCount =
+      cv::connectedComponentsWithStats(closed, clLabels, clStats, clCentroids, 8, CV_32S);
+
+  cv::Mat eraseMask = cv::Mat::zeros(h, w, CV_8U);
+  int accepted = 0;
+  for (int i = 1; i < clCount; ++i) {
+    const int bx = clStats.at<int>(i, cv::CC_STAT_LEFT);
+    const int by = clStats.at<int>(i, cv::CC_STAT_TOP);
+    const int bw = clStats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = clStats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = clStats.at<int>(i, cv::CC_STAT_AREA);
+    // Require stamp-sized 2D extent so small red numbers/text are never touched.
+    if (area < 500 || bw > w * 2 / 3 || bh > h * 3 / 5) continue;
+    if ((double)bh < 2.2 * medGlyph || (double)bw < 2.2 * medGlyph) continue;
+
+    const cv::Rect box(bx, by, bw, bh);
+    const cv::Mat clRegion = clLabels(box) == i;
+    const cv::Mat redRegion = redMask(box) > 0;
+    const int redPx = cv::countNonZero(redRegion & clRegion);
+    if (redPx < 250) continue;
+    // Skip solid red banners/cells.
+    if ((double)redPx / (double)(bw * bh) > 0.58) continue;
+
+    eraseMask(box) |= (redMask(box) & clRegion);
+    ++accepted;
+  }
+  if (accepted == 0) return bgr;
+
+  // Dilate slightly to catch anti-aliased pink fringes, then protect dark ink.
+  cv::dilate(eraseMask, eraseMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+  cv::Mat inkGuard;
+  cv::threshold(gray, inkGuard, 95, 255, cv::THRESH_BINARY_INV);
+  cv::dilate(inkGuard, inkGuard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  eraseMask.setTo(0, inkGuard);
+  if (cv::countNonZero(eraseMask) == 0) return bgr;
+
+  cv::Rect bounds = cv::boundingRect(eraseMask);
+  const int pad = closeK + 2;
+  bounds.x = std::max(0, bounds.x - pad);
+  bounds.y = std::max(0, bounds.y - pad);
+  bounds.width = std::min(w - bounds.x, bounds.width + 2 * pad);
+  bounds.height = std::min(h - bounds.y, bounds.height + 2 * pad);
+
+  cv::Mat bg;
+  cv::dilate(bgr(bounds), bg,
+             cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(closeK, closeK)));
+  cv::Mat out = bgr.clone();
+  bg.copyTo(out(bounds), eraseMask(bounds));
+  if (info) info->redStampRemoved = true;
+  return out;
+}
+
+// Normalizes uneven paper background and grayish tint on scanned PDF pages while acting
+// as a < 1 ms no-op on clean white digital PDF renders (background p85 >= 248).
+inline cv::Mat maybeNormalizeScannedPage(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 120 || w < 120) return bgr;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  const int stepY = std::max(1, h / 128);
+  const int stepX = std::max(1, w / 128);
+  std::vector<uchar> samples;
+  samples.reserve(128 * 128);
+  for (int y = 0; y < h; y += stepY) {
+    const uchar* p = gray.ptr<uchar>(y);
+    for (int x = 0; x < w; x += stepX) samples.push_back(p[x]);
+  }
+  if (samples.size() < 64) return bgr;
+
+  const size_t i85 = (samples.size() * 85) / 100;
+  const size_t i15 = (samples.size() * 15) / 100;
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i85, samples.end());
+  const int p85 = (int)samples[i85];
+  if (p85 >= 248 || p85 < 165) return bgr;  // clean digital white page or dark page
+
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i15,
+                   samples.begin() + (std::ptrdiff_t)i85);
+  const int p15 = (int)samples[i15];
+  if (p85 - p15 < 25) return bgr;
+
+  // Estimate smooth local illumination at 1/8 resolution and divide out shadows/tint.
+  const int sw = std::max(16, w / 8);
+  const int sh = std::max(16, h / 8);
+  cv::Mat smallBgr, bgSmall, bgFull;
+  cv::resize(bgr, smallBgr, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+  const int dilK = std::max(7, (std::min(sw, sh) / 24) | 1);
+  cv::dilate(smallBgr, bgSmall, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dilK, dilK)));
+  cv::GaussianBlur(bgSmall, bgSmall, cv::Size(0, 0), 3.0);
+  cv::resize(bgSmall, bgFull, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
+
+  cv::Mat out(h, w, CV_8UC3);
+  for (int y = 0; y < h; ++y) {
+    const uchar* s = bgr.ptr<uchar>(y);
+    const uchar* b = bgFull.ptr<uchar>(y);
+    uchar* d = out.ptr<uchar>(y);
+    for (int x = 0; x < w * 3; ++x) {
+      const int denom = std::max(64, (int)b[x]);
+      const int val = ((int)s[x] * 255 + (denom / 2)) / denom;
+      d[x] = (uchar)std::min(255, val);
+    }
+  }
+  if (info) info->scanNormalized = true;
+  return out;
+}
+
 }  // namespace preprocess_detail
 
 inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions& opt,
@@ -366,6 +612,22 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
 
 inline cv::Mat preprocessTableImage(const cv::Mat& bgr, PreprocessInfo* info = nullptr) {
   return preprocessTableImage(bgr, PreprocessOptions{}, info);
+}
+
+// Dedicated pure-CV preprocessing pipeline for rasterized PDF pages.
+// Automatically crops wide page margins, straightens tilted scanned pages, removes
+// translucent gray watermarks and red circular bank seals, and normalizes uneven
+// scanned paper illumination (all no-op when not present on clean digital pages).
+inline cv::Mat preprocessPdfPageImage(const cv::Mat& bgr, PreprocessInfo* info = nullptr) {
+  if (info) *info = PreprocessInfo{};
+  if (bgr.empty() || bgr.type() != CV_8UC3) return bgr;
+  cv::Mat cur = bgr;
+  cur = preprocess_detail::cropPdfMargins(cur, info);
+  cur = preprocess_detail::maybeDeskew(cur, info);
+  cur = preprocess_detail::maybeRemoveWatermark(cur, info);
+  cur = preprocess_detail::maybeRemoveRedStamp(cur, info);
+  cur = preprocess_detail::maybeNormalizeScannedPage(cur, info);
+  return cur;
 }
 
 }  // namespace tr

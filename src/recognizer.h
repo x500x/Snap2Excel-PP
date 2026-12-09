@@ -57,7 +57,7 @@ struct EnhanceOptions {
 // Options for PDF document recognition (e.g. multi-page bank statements exported from
 // online banking apps or printed/scanned at offline self-service terminals).
 struct PdfOptions {
-  int dpi = 200;               // rasterization DPI (72..400); 200 DPI fits dense A4 statements
+  int dpi = 240;               // rasterization DPI (72..400); 240 DPI keeps small A4 text crisp within 3200 px
   int maxLongEdgePx = 3200;    // clamp rendered page long edge to bound peak RAM
   std::string pageRange;       // 1-based range e.g. "1-5,8"; empty = all pages
   std::string password;        // optional password for encrypted PDF statements

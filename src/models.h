@@ -7,6 +7,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -109,23 +110,30 @@ inline DetResizeResult detResize(const cv::Mat& src, const DetConfig& cfg) {
 inline Tensor detPreprocess(const cv::Mat& bgr, const DetConfig& cfg, DetResizeResult* rr) {
   *rr = detResize(bgr, cfg);
   const cv::Mat& img = rr->img;
-  // Split the 8-bit image and normalize one channel at a time straight into the tensor.
-  // Splitting/converting all three float channels at once (and merging them back) would
-  // hold several full-size float copies at the same time. convertTo(CV_32F) is exact for
-  // 8-bit input, so `ch[c] * alpha + beta` produces the same values as before.
-  std::vector<cv::Mat> ch;
-  cv::split(img, ch);
-  Tensor t;
-  t.shape = {1, 3, img.rows, img.cols};
-  t.data.resize((size_t)3 * img.rows * img.cols);
+  // Single-pass LUT normalization from interleaved BGR directly into planar CHW float32.
+  // Bit-identical to `(float)v * alpha + beta` while avoiding cv::split and temporary Mats.
+  float lut[3][256];
   for (int c = 0; c < 3; ++c) {
-    float alpha = (float)((1.0 / 255.0) / cfg.std_[c]);
-    float beta = (float)(-cfg.mean[c] / cfg.std_[c]);
-    cv::Mat f;
-    ch[c].convertTo(f, CV_32F);
-    f = f * alpha + beta;
-    std::memcpy(t.data.data() + (size_t)c * img.rows * img.cols, f.ptr<float>(),
-                sizeof(float) * (size_t)img.rows * img.cols);
+    const float alpha = (float)((1.0 / 255.0) / cfg.std_[(size_t)c]);
+    const float beta = (float)(-cfg.mean[(size_t)c] / cfg.std_[(size_t)c]);
+    for (int v = 0; v < 256; ++v) lut[c][v] = (float)v * alpha + beta;
+  }
+  const int rows = img.rows, cols = img.cols;
+  const size_t plane = (size_t)rows * (size_t)cols;
+  Tensor t;
+  t.shape = {1, 3, rows, cols};
+  t.data.resize(3 * plane);
+  float* dst0 = t.data.data();
+  float* dst1 = dst0 + plane;
+  float* dst2 = dst1 + plane;
+  for (int y = 0; y < rows; ++y) {
+    const uchar* row = img.ptr<uchar>(y);
+    const size_t off = (size_t)y * (size_t)cols;
+    for (int x = 0; x < cols; ++x) {
+      dst0[off + (size_t)x] = lut[0][row[3 * x]];
+      dst1[off + (size_t)x] = lut[1][row[3 * x + 1]];
+      dst2[off + (size_t)x] = lut[2][row[3 * x + 2]];
+    }
   }
   return t;
 }
@@ -326,23 +334,44 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
   const int resizedW = (int)std::ceil(imgH * ratio) > imgW ? imgW : (int)std::ceil(imgH * ratio);
   cv::resize(bgr, resized, cv::Size(resizedW, imgH), 0.0, 0.0, interp);
 
-  // (x / 255 - 0.5) / 0.5, in float32 exactly as the Python reference does it. Writing
-  // one channel at a time into the tensor avoids a full float32 HWC copy of the crop.
+  // (x / 255 - 0.5) / 0.5 in float32 via precomputed LUT directly from BGR to CHW.
+  // Bit-identical to the reference formula while eliminating cv::split per crop.
+  static const std::array<float, 256> kRecLut = [] {
+    std::array<float, 256> a{};
+    for (int i = 0; i < 256; ++i) {
+      float v = (float)i / 255.0f;
+      v -= 0.5f;
+      v /= 0.5f;
+      a[(size_t)i] = v;
+    }
+    return a;
+  }();
   Tensor t;
   t.shape = {1, imgC, imgH, imgW};
-  t.data.assign((size_t)imgC * imgH * imgW, 0.0f);
-  std::vector<cv::Mat> ch;
-  cv::split(resized, ch);  // BGR order preserved
-  for (int c = 0; c < imgC; ++c) {
-    float* dst = t.data.data() + (size_t)c * imgH * imgW;
+  const size_t plane = (size_t)imgH * (size_t)imgW;
+  t.data.assign((size_t)imgC * plane, 0.0f);
+  if (imgC == 3) {
+    float* dst0 = t.data.data();
+    float* dst1 = dst0 + plane;
+    float* dst2 = dst1 + plane;
     for (int y = 0; y < imgH; ++y) {
-      const uchar* src = ch[c].ptr<uchar>(y);
-      float* row = dst + (size_t)y * imgW;
+      const uchar* src = resized.ptr<uchar>(y);
+      const size_t off = (size_t)y * (size_t)imgW;
       for (int x = 0; x < resizedW; ++x) {
-        float v = src[x] / 255.0f;
-        v -= 0.5f;
-        v /= 0.5f;
-        row[x] = v;
+        dst0[off + (size_t)x] = kRecLut[src[3 * x]];
+        dst1[off + (size_t)x] = kRecLut[src[3 * x + 1]];
+        dst2[off + (size_t)x] = kRecLut[src[3 * x + 2]];
+      }
+    }
+  } else {
+    std::vector<cv::Mat> ch;
+    cv::split(resized, ch);
+    for (int c = 0; c < imgC; ++c) {
+      float* dst = t.data.data() + (size_t)c * plane;
+      for (int y = 0; y < imgH; ++y) {
+        const uchar* src = ch[(size_t)c].ptr<uchar>(y);
+        float* row = dst + (size_t)y * (size_t)imgW;
+        for (int x = 0; x < resizedW; ++x) row[x] = kRecLut[src[x]];
       }
     }
   }
@@ -420,9 +449,9 @@ inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts,
   return dst;
 }
 
-// Axis-aligned padded crop for selective low-confidence re-recognition.
-inline cv::Mat cropByQuadPadded(const cv::Mat& img, const std::vector<cv::Point>& pts,
-                                int padPx, double medianBoxHeight = 0.0) {
+// Axis-aligned padded crop with independent horizontal/vertical padding.
+inline cv::Mat cropByQuadPaddedXY(const cv::Mat& img, const std::vector<cv::Point>& pts,
+                                  int padX, int padY, double medianBoxHeight = 0.0) {
   if (pts.empty() || img.empty()) return {};
   int x1 = pts[0].x, x2 = pts[0].x, y1 = pts[0].y, y2 = pts[0].y;
   for (const auto& p : pts) {
@@ -431,10 +460,10 @@ inline cv::Mat cropByQuadPadded(const cv::Mat& img, const std::vector<cv::Point>
     y1 = std::min(y1, p.y);
     y2 = std::max(y2, p.y);
   }
-  x1 = std::max(0, x1 - padPx);
-  y1 = std::max(0, y1 - padPx);
-  x2 = std::min(img.cols, x2 + padPx);
-  y2 = std::min(img.rows, y2 + padPx);
+  x1 = std::max(0, x1 - padX);
+  y1 = std::max(0, y1 - padY);
+  x2 = std::min(img.cols, x2 + padX);
+  y2 = std::min(img.rows, y2 + padY);
   if (x2 <= x1 || y2 <= y1) return {};
   cv::Mat dst = img(cv::Rect(x1, y1, x2 - x1, y2 - y1)).clone();
   const bool likelySingleGlyph =
@@ -445,6 +474,47 @@ inline cv::Mat cropByQuadPadded(const cv::Mat& img, const std::vector<cv::Point>
     dst = rot;
   }
   return dst;
+}
+
+// Axis-aligned padded crop for selective low-confidence re-recognition.
+inline cv::Mat cropByQuadPadded(const cv::Mat& img, const std::vector<cv::Point>& pts,
+                                int padPx, double medianBoxHeight = 0.0) {
+  return cropByQuadPaddedXY(img, pts, padPx, padPx, medianBoxHeight);
+}
+
+// Fast zero-blur crop for rasterized PDF pages: when the detected 4-point quad is
+// axis-aligned (within 2 px), slice directly with a tiny horizontal safety margin instead
+// of running warpPerspective (which introduces bicubic ringing and can clip edge glyphs
+// such as 'C' -> 'E' or leading '-'). Rotated quads fall back to cropByQuad.
+inline cv::Mat cropByQuadPdf(const cv::Mat& img, const std::vector<cv::Point>& pts,
+                             double medianBoxHeight = 0.0) {
+  if (pts.size() == 4 && !img.empty()) {
+    int x1 = pts[0].x, x2 = pts[0].x, y1 = pts[0].y, y2 = pts[0].y;
+    for (const auto& p : pts) {
+      x1 = std::min(x1, p.x);
+      x2 = std::max(x2, p.x);
+      y1 = std::min(y1, p.y);
+      y2 = std::max(y2, p.y);
+    }
+    const int boxW = x2 - x1;
+    const int boxH = y2 - y1;
+    if (boxW >= 2 && boxH >= 2) {
+      const double boxArea = (double)boxW * (double)boxH;
+      double polyArea = 0.0;
+      for (int i = 0; i < 4; ++i) {
+        const auto& a = pts[(size_t)i];
+        const auto& b = pts[(size_t)((i + 1) % 4)];
+        polyArea += (double)a.x * b.y - (double)b.x * a.y;
+      }
+      polyArea = std::fabs(polyArea) * 0.5;
+      if (polyArea >= boxArea * 0.90) {
+        const int padX = std::clamp(boxH / 10, 1, 3);
+        const int padY = 1;
+        return cropByQuadPaddedXY(img, pts, padX, padY, medianBoxHeight);
+      }
+    }
+  }
+  return cropByQuad(img, pts, medianBoxHeight);
 }
 
 class RecModel {
@@ -476,34 +546,28 @@ class RecModel {
     double score = 0;
   };
 
-  // Greedy CTC decode of one (T, C) row of the output tensor.
+  // Single-pass zero-allocation greedy CTC decode of one (T, C) row of the output tensor.
   Result decodeRow(const float* data, int T, int C) const {
-    std::vector<int> idx(T);
-    std::vector<double> prob(T);
+    Result r;
+    int prevIdx = -1;
+    double sum = 0.0;
+    int count = 0;
     for (int t = 0; t < T; ++t) {
+      const float* row = data + (size_t)t * (size_t)C;
       int best = 0;
-      float bestv = data[(size_t)t * C];
+      float bestv = row[0];
       for (int c = 1; c < C; ++c) {
-        float v = data[(size_t)t * C + c];
+        const float v = row[c];
         if (v > bestv) { bestv = v; best = c; }
       }
-      idx[t] = best;
-      prob[t] = bestv;
+      if (best != 0 && best != prevIdx) {
+        r.text += chars_[(size_t)best];
+        sum += (double)bestv;
+        ++count;
+      }
+      prevIdx = best;
     }
-    // greedy CTC: drop duplicates and blank(0)
-    std::vector<int> sel;
-    for (int t = 0; t < T; ++t) {
-      if (t > 0 && idx[t] == idx[t - 1]) continue;
-      if (idx[t] == 0) continue;
-      sel.push_back(t);
-    }
-    Result r;
-    double sum = 0;
-    for (int t : sel) {
-      r.text += chars_[idx[t]];
-      sum += prob[t];
-    }
-    r.score = sel.empty() ? 0.0 : sum / (double)sel.size();
+    r.score = count == 0 ? 0.0 : sum / (double)count;
     return r;
   }
 
@@ -568,6 +632,55 @@ class RecModel {
         out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
         const int d = ++done;
         if (onProgress) onProgress(d, total);
+      }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)workers - 1);
+    for (int wi = 1; wi < workers; ++wi) threads.emplace_back(worker, wi);
+    worker(0);
+    for (auto& t : threads) t.join();
+    if (aborted) return {};
+    return out;
+  }
+
+  // Parallel higher-fidelity re-recognition (unsharp mask + bicubic resize) using the
+  // existing predictor clones so low-confidence PDF/enhanced refinement stays fast.
+  std::vector<Result> recognizeManyEnhanced(const std::vector<cv::Mat>& crops,
+                                            const std::atomic<bool>* cancel) {
+    const int total = (int)crops.size();
+    std::vector<Result> out((size_t)total);
+    if (total == 0) return out;
+
+    const int workers = std::min(total, std::max(1, workers_));
+    if (workers == 1) {
+      for (int i = 0; i < total; ++i) {
+        if (cancel && cancel->load()) return {};
+        out[(size_t)i] = recognizeEnhanced(crops[(size_t)i]);
+      }
+      return out;
+    }
+
+    while ((int)clones_.size() < workers - 1) clones_.push_back(eng_.clone());
+
+    std::atomic<int> next{0};
+    std::atomic<bool> aborted{false};
+    auto worker = [&](int wi) {
+      Engine* eng = wi == 0 ? &eng_ : &clones_[(size_t)wi - 1];
+      for (;;) {
+        if (cancel && cancel->load()) {
+          aborted = true;
+          return;
+        }
+        const int i = next.fetch_add(1);
+        if (i >= total) return;
+        const cv::Mat& crop = crops[(size_t)i];
+        if (crop.empty()) continue;
+        cv::Mat blurred, sharp;
+        cv::GaussianBlur(crop, blurred, cv::Size(0, 0), 1.0);
+        cv::addWeighted(crop, 1.35, blurred, -0.35, 0.0, sharp);
+        Tensor in = recPreprocessOne(sharp, cfg_, cv::INTER_CUBIC);
+        Tensor res = eng->runSingle(in);
+        out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
       }
     };
     std::vector<std::thread> threads;

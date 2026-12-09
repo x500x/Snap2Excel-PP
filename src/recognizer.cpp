@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
@@ -40,9 +41,12 @@ struct Recognizer::Impl {
   mutable std::unique_ptr<CellDetModel> cell;
   mutable std::string cellDir_;
 
-  // One image end to end.
+  // One image end to end. `isPdfPage` enables PDF-tuned OCR detection resolution,
+  // zero-blur axis-aligned cropping, parallel low-confidence refinement, and dense
+  // A4 portrait row-band slicing without affecting ordinary image Golden Tests.
   std::vector<TableResult> runImage(const cv::Mat& bgr, const ProgressFn& progress,
-                                    const std::atomic<bool>* cancel) const;
+                                    const std::atomic<bool>* cancel,
+                                    bool isPdfPage = false) const;
 
   // Structure and cell detection of one column strip of a dense wired table, using
   // the table's already-recognised OCR boxes shifted into strip coordinates. Only
@@ -666,6 +670,56 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     } reuseGuard{impl_.get(), prevReuse};
     if (pages.size() > 1) impl_->reuseModels = true;
 
+    struct PreparedPdfPage {
+      cv::Mat bgr;
+      std::wstring error;
+      bool ok = false;
+      bool cancelled = false;
+    };
+    std::atomic<bool> prefetchAbort{false};
+    auto preparePage = [&](int pageIdx) -> PreparedPdfPage {
+      PreparedPdfPage pp;
+      auto isAborted = [&]() {
+        return prefetchAbort.load() || (cancel && cancel->load());
+      };
+      if (isAborted()) {
+        pp.cancelled = true;
+        return pp;
+      }
+      cv::Mat raw;
+      {
+        StageTimer rt("render_pdf_page");
+        if (!doc.renderPageBgr(pageIdx, impl_->dirs.pdf.dpi, impl_->dirs.pdf.maxLongEdgePx,
+                               &raw, &pp.error, cancel)) {
+          pp.cancelled = isAborted();
+          return pp;
+        }
+      }
+      if (isAborted()) {
+        pp.cancelled = true;
+        return pp;
+      }
+      {
+        StageTimer pt("preprocess_pdf_page");
+        pp.bgr = preprocessPdfPageImage(raw);
+      }
+      pp.ok = !pp.bgr.empty();
+      if (!pp.ok && pp.error.empty()) pp.error = L"PDF 页面预处理结果为空";
+      return pp;
+    };
+
+    // Declaration order guarantees `prefetchGuard` sets `prefetchAbort` BEFORE `nextPageFut`
+    // waits on exit, and both finish BEFORE `doc` is destroyed.
+    std::future<PreparedPdfPage> nextPageFut;
+    struct PrefetchGuard {
+      std::atomic<bool>* abortFlag;
+      std::future<PreparedPdfPage>* fut;
+      ~PrefetchGuard() {
+        if (abortFlag) abortFlag->store(true);
+        if (fut && fut->valid()) fut->wait();
+      }
+    } prefetchGuard{&prefetchAbort, &nextPageFut};
+
     std::vector<PdfPageTable> collected;
     const size_t totalPages = pages.size();
     for (size_t pi = 0; pi < totalPages; ++pi) {
@@ -679,19 +733,26 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
               ? (L"第 " + std::to_wstring(pi + 1) + L"/" + std::to_wstring(totalPages) + L" 页 · ")
               : L"";
 
-      if (progress) progress(pctLo, prefix + L"正在渲染 PDF 页面…");
-      cv::Mat pageBgr;
-      std::wstring renderWhy;
-      {
-        StageTimer rt("render_pdf_page");
-        if (!doc.renderPageBgr(pageIdx, impl_->dirs.pdf.dpi, impl_->dirs.pdf.maxLongEdgePx,
-                               &pageBgr, &renderWhy, cancel)) {
-          checkCancel(cancel);
-          throw std::runtime_error("渲染 PDF 第 " + std::to_string(pageNum) + " 页失败：" +
-                                   narrowUtf8(renderWhy.empty() ? L"未知原因" : renderWhy));
-        }
+      PreparedPdfPage prepared;
+      if (pi == 0) {
+        if (progress) progress(pctLo, prefix + L"正在渲染 PDF 页面…");
+        prepared = preparePage(pageIdx);
+      } else {
+        prepared = nextPageFut.get();
+      }
+      if (prepared.cancelled) checkCancel(cancel);
+      if (!prepared.ok) {
+        checkCancel(cancel);
+        throw std::runtime_error("渲染 PDF 第 " + std::to_string(pageNum) + " 页失败：" +
+                                 narrowUtf8(prepared.error.empty() ? L"未知原因" : prepared.error));
       }
       checkCancel(cancel);
+
+      // Overlap rendering & preprocessing of page pi+1 with OCR + table inference on page pi.
+      if (pi + 1 < totalPages) {
+        const int nextIdx = pages[pi + 1];
+        nextPageFut = std::async(std::launch::async, preparePage, nextIdx);
+      }
 
       ProgressFn pageProgress;
       if (progress) {
@@ -702,7 +763,8 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         };
       }
 
-      std::vector<TableResult> pageResults = impl_->runImage(pageBgr, pageProgress, cancel);
+      std::vector<TableResult> pageResults =
+          impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
       for (auto& trRes : pageResults) {
         if (trRes.grid.empty()) continue;
         PdfPageTable pt;
@@ -777,7 +839,8 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
 
 std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                                     const ProgressFn& progress,
-                                                    const std::atomic<bool>* cancel) const {
+                                                    const std::atomic<bool>* cancel,
+                                                    bool isPdfPage) const {
   auto report = [&](int pct, const wchar_t* stage) {
     if (progress) progress(pct, stage);
   };
@@ -794,8 +857,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   // step is toggled independently and off by default because preprocessing rescales or
   // transforms detection input, which can change recognised text; the Golden Test
   // compares against references made without them.
-  const PreprocessOptions ppOpt{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
-                                dirs.enhance.deskew, dirs.enhance.removeWatermark};
+  // PDF pages have already passed through preprocessPdfPageImage() (margin crop, deskew,
+  // watermark/red-stamp removal, scan normalization), so only honor dark-mode inversion
+  // if explicitly requested.
+  const PreprocessOptions ppOpt =
+      isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
+                : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
+                                    dirs.enhance.deskew, dirs.enhance.removeWatermark};
   const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
 
   TableResult result;
@@ -845,12 +913,19 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       };
       const bool colorRules = dirs.enhance.colorRules;
       const GridSensitivity gridSens = dirs.gridSensitivity;
+      OcrPipeline::RunOptions ocrOpt;
+      if (isPdfPage) {
+        ocrOpt.isPdfPage = true;
+        ocrOpt.pdfDetLimit =
+            hwProfile.lowMemory ? 1280 : (hwProfile.highMemory ? 1920 : 1600);
+      }
       ocrBoxes = ocr->run(bgr, onRecProgress, cancel,
                           [colorRules, gridSens](const cv::Mat& img,
                                                  const std::vector<std::vector<cv::Point>>& polys) {
                             return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules,
                                                                           gridSens);
-                          });
+                          },
+                          ocrOpt);
       if (!reuseModels) ocr.reset();
     }
   };
@@ -1040,9 +1115,12 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
     }
 
-    // Layer 2b: Tall dense tables (h/w > 1.8) exceed SLANet's 488-px vertical budget.
-    // Slice horizontally at OCR row gaps with a 2-row overlap, reusing existing OCR boxes.
-    if (!improved && bgr.rows > (int)(bgr.cols * 1.8) && ocrRows >= 25 &&
+    // Layer 2b: Tall dense tables exceed SLANet's 488-px vertical budget.
+    // Standard A4 portrait PDF pages have aspect ratio ~1.41, so PDF pages use a 1.15
+    // aspect threshold and 20-row trigger; ordinary images keep the 1.8 / 25 defaults.
+    const double minAspect = isPdfPage ? 1.15 : 1.8;
+    const int minBandTriggerRows = isPdfPage ? 20 : 25;
+    if (!improved && bgr.rows > (int)(bgr.cols * minAspect) && ocrRows >= minBandTriggerRows &&
         outerRows < (int)(ocrRows * 0.85) && structure && cell) {
       std::vector<double> heights, centers;
       for (const auto& b : ocrBoxes) {
@@ -1059,7 +1137,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
           if (centers[i] - rowY.back() > tol) rowY.push_back(centers[i]);
         const int nRows = (int)rowY.size();
         const int bandRows = 20;
-        if (nRows >= 25) {
+        if (nRows >= minBandTriggerRows) {
           std::vector<std::pair<int, int>> yBands;
           for (int r0 = 0; r0 < nRows;) {
             int r1 = std::min(nRows - 1, r0 + bandRows - 1);
