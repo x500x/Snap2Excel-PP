@@ -113,6 +113,31 @@ ModelEngineOptions defaultEngineOptions() {
   o.cell.enableOnednn = has("cell");
   return o;
 }
+
+PaddleDevice resolvePaddleDevice(OcrDevice requested, int& gpuId) {
+  OcrDevice eff = requested;
+  if (eff == OcrDevice::Auto) {
+    if (const char* env = std::getenv("SNAP2EXCEL_OCR_DEVICE"); env && *env) {
+      std::string v = env;
+      for (char& c : v) c = (char)std::tolower((unsigned char)c);
+      if (v == "gpu" || v == "cuda") eff = OcrDevice::Gpu;
+      else if (v == "cpu") eff = OcrDevice::Cpu;
+      else if (v == "auto") eff = OcrDevice::Auto;
+    }
+  }
+  if (gpuId == 0) {
+    if (const char* envId = std::getenv("SNAP2EXCEL_OCR_GPU_ID"); envId && *envId) {
+      const int parsed = std::atoi(envId);
+      if (parsed >= 0) gpuId = parsed;
+    }
+  }
+  switch (eff) {
+    case OcrDevice::Gpu: return PaddleDevice::Gpu;
+    case OcrDevice::Cpu: return PaddleDevice::Cpu;
+    case OcrDevice::Auto:
+    default: return PaddleDevice::Auto;
+  }
+}
 }  // namespace
 
 Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseModels)
@@ -133,6 +158,29 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   if (impl_->engineOpts.cls.threads == 0) impl_->engineOpts.cls.threads = tBudget;
   if (impl_->engineOpts.structure.threads == 0) impl_->engineOpts.structure.threads = tBudget;
   if (impl_->engineOpts.cell.threads == 0) impl_->engineOpts.cell.threads = tBudget;
+
+  int gpuId = std::max(0, dirs.ocrGpuId);
+  const PaddleDevice paddleDev = resolvePaddleDevice(dirs.ocrDevice, gpuId);
+  auto applyDevice = [&](EngineOptions& eo) {
+    eo.device = paddleDev;
+    eo.gpuId = gpuId;
+  };
+  applyDevice(impl_->engineOpts.det);
+  applyDevice(impl_->engineOpts.rec);
+  applyDevice(impl_->engineOpts.cls);
+  applyDevice(impl_->engineOpts.structure);
+  applyDevice(impl_->engineOpts.cell);
+
+  // On CUDA GPU, avoid spawning up to 12 Predictor::Clone() workers or running OCR and
+  // table branches simultaneously (both multiply VRAM usage and cause stream contention).
+  // CPU mode keeps the full multi-core HardwareProfile concurrency untouched.
+  const bool useGpuRuntime =
+      (paddleDev == PaddleDevice::Gpu) ||
+      (paddleDev == PaddleDevice::Auto && paddleGpuAvailable(gpuId));
+  if (useGpuRuntime) {
+    impl_->hwProfile.allowParallelBranches = false;
+    impl_->hwProfile.recWorkers = 1;
+  }
 }
 
 void Recognizer::releaseModels() const {
@@ -889,6 +937,11 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
                                     dirs.enhance.deskew, dirs.enhance.removeWatermark};
   const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
 
+  if (vlmEngine) {
+    vlmEngine->release();
+    vlmEngine.reset();
+  }
+
   const bool parallelBranches =
       hwProfile.allowParallelBranches && !dirs.useCloudOcr && !dirs.useTencentOcr;
 
@@ -1116,6 +1169,14 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   // core count, unlike the memory-bandwidth-bound det/cls/struct/cell branches. It runs
   // standalone (no CV branch contending), so give it every physical (P-)core by default
   // instead of the low tableBranchThreads budget; --vlm-threads still overrides.
+  // Free cached Paddle predictors before initializing VLM so Paddle's GPU memory pool
+  // does not starve llama.cpp when both use CUDA in the same session.
+  ocr.reset();
+  cls.reset();
+  structure.reset();
+  cell.reset();
+  cellDir_.clear();
+
   const int cpuThreads = std::max(1, hwProfile.perfCores);
 
   if (reuseModels) {
@@ -1166,6 +1227,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
 
   TableResult result;
+
+  if (vlmEngine) {
+    vlmEngine->release();
+    vlmEngine.reset();
+  }
 
   // The OCR branch (det+rec) and the table branch (cls -> struct -> cell) only read
   // `bgr`, so they can run concurrently when both core count and available RAM allow.

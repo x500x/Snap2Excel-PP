@@ -48,6 +48,8 @@ struct Args {
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
   std::string algorithm;        // self | mineru | standard | advanced (default mineru)
+  std::string ocrDevice;        // auto | gpu | cpu (default auto)
+  int ocrGpuId = 0;             // CUDA device index for Paddle Inference (default 0)
   std::string vlmDevice;        // auto | gpu | cpu (default auto)
   tr::VlmOptions vlm;           // MinerU2.5-Pro VLM options (Standard / Advanced)
   tr::PdfOptions pdf;           // PDF render/page/password/merge options
@@ -77,6 +79,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--mineru") a.algorithm = "mineru";
     else if (s == "--mineru-standard") a.algorithm = "mineru-standard";
     else if (s == "--mineru-advanced") a.algorithm = "mineru-advanced";
+    else if (s == "--ocr-device" && i + 1 < argc) a.ocrDevice = argv[++i];
+    else if (s == "--ocr-gpu-id" && i + 1 < argc) a.ocrGpuId = std::atoi(argv[++i]);
     else if (s == "--vlm-device" && i + 1 < argc) a.vlmDevice = argv[++i];
     else if (s == "--vlm-model" && i + 1 < argc) a.vlm.modelPath = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--vlm-mmproj" && i + 1 < argc) a.vlm.mmprojPath = tr::fromActiveCodePage(argv[++i]);
@@ -189,6 +193,7 @@ int main(int argc, char** argv) {
                  "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
                  "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
                  "[--algorithm self|mineru|standard|advanced] [--styled] "
+                 "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
                  "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
                  "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
@@ -249,6 +254,22 @@ int main(int argc, char** argv) {
       dirs.tableAlgorithm = tr::TableAlgorithm::MinerUAdvanced;
     } else {
       std::fprintf(stderr, "--algorithm 只能取 self、mineru、standard 或 advanced\n");
+      return 2;
+    }
+  }
+  if (args.ocrGpuId < 0) {
+    std::fprintf(stderr, "--ocr-gpu-id 必须为非负整数\n");
+    return 2;
+  }
+  dirs.ocrGpuId = args.ocrGpuId;
+  if (!args.ocrDevice.empty()) {
+    std::string dev = args.ocrDevice;
+    for (char& c : dev) c = (char)std::tolower((unsigned char)c);
+    if (dev == "auto") dirs.ocrDevice = tr::OcrDevice::Auto;
+    else if (dev == "gpu" || dev == "cuda") dirs.ocrDevice = tr::OcrDevice::Gpu;
+    else if (dev == "cpu") dirs.ocrDevice = tr::OcrDevice::Cpu;
+    else {
+      std::fprintf(stderr, "--ocr-device 只能取 auto、gpu（或 cuda）或 cpu\n");
       return 2;
     }
   }

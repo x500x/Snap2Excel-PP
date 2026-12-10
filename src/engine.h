@@ -1,6 +1,7 @@
 #pragma once
 // Thin RAII wrapper around Paddle Inference (PIR / inference.json + inference.pdiparams).
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -118,6 +119,75 @@ inline HardwareProfile detectHardwareProfile() {
 // targets (a 4-core/8-thread laptop), and oversubscribing it only adds contention.
 inline int detectPhysicalCores() { return detectHardwareProfile().physicalCores; }
 
+// Execution device preference for Paddle Inference (PP-OCR / SLANet / PP-LCNet / RT-DETR):
+//   Auto: prefer CUDA GPU when both a GPU-enabled Paddle runtime and a CUDA device are
+//         present, automatically falling back to CPU otherwise.
+//   Gpu:  require CUDA GPU execution (fails with a clear error if unavailable).
+//   Cpu:  force CPU execution (preserves exact Golden Test FP32 parity and CPU threading).
+enum class PaddleDevice {
+  Auto = 0,
+  Gpu = 1,
+  Cpu = 2,
+};
+
+// Probes the NVIDIA CUDA driver DLL dynamically (zero link-time CUDA SDK dependency)
+// to verify at least one CUDA-capable GPU is present for `gpuId`.
+inline bool cudaDriverDeviceAvailable(int gpuId = 0) {
+  if (gpuId < 0) return false;
+  static std::mutex probeMutex;
+  std::lock_guard<std::mutex> lock(probeMutex);
+  static bool probed = false;
+  static int deviceCount = 0;
+  if (!probed) {
+    probed = true;
+    HMODULE mod = LoadLibraryW(L"nvcuda.dll");
+    if (mod) {
+      using CuInitFn = int(__stdcall*)(unsigned int);
+      using CuDevCountFn = int(__stdcall*)(int*);
+      auto cuInit = reinterpret_cast<CuInitFn>(GetProcAddress(mod, "cuInit"));
+      auto cuDeviceGetCount =
+          reinterpret_cast<CuDevCountFn>(GetProcAddress(mod, "cuDeviceGetCount"));
+      if (cuInit && cuDeviceGetCount && cuInit(0) == 0) {
+        int count = 0;
+        if (cuDeviceGetCount(&count) == 0 && count > 0) deviceCount = count;
+      }
+      FreeLibrary(mod);
+    }
+  }
+  return gpuId < deviceCount;
+}
+
+// Inspects paddle_infer::GetVersion() to check whether the linked paddle_inference.dll
+// was built with CUDA support (WITH_GPU: ON). Safe to call on CPU-only builds.
+inline bool paddleCompiledWithGpu() {
+  static std::mutex verMutex;
+  std::lock_guard<std::mutex> lock(verMutex);
+  static bool checked = false;
+  static bool hasGpu = false;
+  if (!checked) {
+    checked = true;
+    try {
+      std::string ver = paddle_infer::GetVersion();
+      for (char& c : ver) c = (char)std::tolower((unsigned char)c);
+      const size_t pos = ver.find("with_gpu");
+      if (pos != std::string::npos) {
+        const size_t end = ver.find('\n', pos);
+        const std::string line =
+            ver.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        hasGpu = (line.find("on") != std::string::npos || line.find("true") != std::string::npos ||
+                  line.find(": 1") != std::string::npos || line.find(":1") != std::string::npos);
+      }
+    } catch (...) {
+      hasGpu = false;
+    }
+  }
+  return hasGpu;
+}
+
+inline bool paddleGpuAvailable(int gpuId = 0) {
+  return paddleCompiledWithGpu() && cudaDriverDeviceAvailable(gpuId);
+}
+
 // Per-model engine configuration. `enableOnednn` is opt-in per model so a model whose
 // FP32 output drifts under oneDNN's reordered accumulation can be left on the reference
 // path; threads = 0 means "use every physical core".
@@ -125,6 +195,9 @@ struct EngineOptions {
   int threads = 0;              // 0 = every physical core
   bool enableOnednn = false;
   int onednnCacheCapacity = 100;  // dynamic-shape primitives kept before re-JIT
+  PaddleDevice device = PaddleDevice::Auto;
+  int gpuId = 0;
+  int gpuMemMB = 200;           // initial CUDA memory pool size (MB)
 };
 
 // Per-model engine settings, filled in by the recognizer.
@@ -175,30 +248,72 @@ class Engine {
     // overload probes the path itself and crashes (fastfail, not catchable) when the
     // path is non-ASCII in the ANSI code page. SetModelBuffer would avoid paths entirely
     // but segfaults in this Paddle build for PIR models.
-    paddle_infer::Config cfg;
-    cfg.SetProgFile(toActiveCodePage(jsonPath));
-    cfg.SetParamsFile(toActiveCodePage(paramsPath));
-    cfg.DisableGpu();
+    const std::string progFile = toActiveCodePage(jsonPath);
+    const std::string paramsFile = toActiveCodePage(paramsPath);
     const int numThreads = opt.threads > 0 ? opt.threads : detectPhysicalCores();
-    cfg.SetCpuMathLibraryNumThreads(numThreads);
-    if (opt.enableOnednn) {
-      cfg.EnableONEDNN();
-      cfg.SetOnednnCacheCapacity(opt.onednnCacheCapacity);
-    } else {
-      cfg.DisableONEDNN();
-    }
-    cfg.SwitchIrOptim(true);
-    cfg.EnableNewIR(true);
-    cfg.EnableNewExecutor(true);
-    cfg.SetOptimizationLevel(3);
-    cfg.DisableGlogInfo();
-    // Paddle's PIR op registry is process-global and not thread-safe: two predictors
-    // built at the same time abort with "Interface: id is already registered. inset
-    // failed". Concurrent branches may each load a model, so construction is serialized.
-    {
+
+    auto buildPredictor = [&](bool useGpu) -> std::shared_ptr<paddle_infer::Predictor> {
+      paddle_infer::Config cfg;
+      cfg.SetProgFile(progFile);
+      cfg.SetParamsFile(paramsFile);
+      if (useGpu) {
+        cfg.EnableUseGpu(static_cast<uint64_t>(std::max(64, opt.gpuMemMB)),
+                         std::max(0, opt.gpuId));
+        cfg.DisableONEDNN();
+      } else {
+        cfg.DisableGpu();
+        cfg.SetCpuMathLibraryNumThreads(numThreads);
+        if (opt.enableOnednn) {
+          cfg.EnableONEDNN();
+          cfg.SetOnednnCacheCapacity(opt.onednnCacheCapacity);
+        } else {
+          cfg.DisableONEDNN();
+        }
+      }
+      cfg.SwitchIrOptim(true);
+      cfg.EnableNewIR(true);
+      cfg.EnableNewExecutor(true);
+      cfg.SetOptimizationLevel(3);
+      cfg.DisableGlogInfo();
+      // Paddle's PIR op registry is process-global and not thread-safe: two predictors
+      // built at the same time abort with "Interface: id is already registered. inset
+      // failed". Concurrent branches may each load a model, so construction is serialized.
       static std::mutex createMutex;
       std::lock_guard<std::mutex> lock(createMutex);
-      pred_ = paddle_infer::CreatePredictor(cfg);
+      return paddle_infer::CreatePredictor(cfg);
+    };
+
+    if (opt.device == PaddleDevice::Gpu) {
+      if (!paddleCompiledWithGpu()) {
+        throw std::runtime_error(
+            "当前程序内置的是 CPU 版 Paddle Inference，无法启用 PP-OCR GPU（CUDA）模式。"
+            "请替换为 CUDA GPU 版 paddle_inference 预编译包重新构建，或切换回 CPU / 自动模式。");
+      }
+      if (!cudaDriverDeviceAvailable(opt.gpuId)) {
+        throw std::runtime_error(
+            "未检测到可用的 NVIDIA CUDA GPU（设备 #" + std::to_string(opt.gpuId) +
+            "），无法启用 PP-OCR GPU 模式。请检查显卡驱动，或切换回 CPU / 自动模式。");
+      }
+      pred_ = buildPredictor(true);
+      if (!pred_)
+        throw std::runtime_error("GPU（CUDA）模型加载失败：" + modelDir +
+                                 "（请检查显存、CUDA/cuDNN 版本或切换回 CPU 模式）");
+      usingGpu_ = true;
+    } else if (opt.device == PaddleDevice::Auto && paddleGpuAvailable(opt.gpuId)) {
+      try {
+        pred_ = buildPredictor(true);
+      } catch (...) {
+        pred_.reset();
+      }
+      if (pred_) {
+        usingGpu_ = true;
+      } else {
+        pred_ = buildPredictor(false);
+        usingGpu_ = false;
+      }
+    } else {
+      pred_ = buildPredictor(false);
+      usingGpu_ = false;
     }
     // Paddle reports an unloadable model by returning nullptr (and logging), not by
     // throwing; without this check the next run() dereferences a null predictor.
@@ -260,8 +375,11 @@ class Engine {
     return e;
   }
 
+  bool usingGpu() const { return usingGpu_; }
+
  private:
   std::shared_ptr<paddle_infer::Predictor> pred_;
+  bool usingGpu_ = false;
 };
 
 }  // namespace tr

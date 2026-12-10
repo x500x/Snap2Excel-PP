@@ -155,15 +155,29 @@ endif()
 
 # Runtime DLLs from Paddle Inference must sit next to each exe. Copy once after both
 # targets are linked; per-target POST_BUILD copies race when Ninja builds in parallel.
+set(_copy_paddle_extra_cmds "")
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/onednn/lib")
+  list(APPEND _copy_paddle_extra_cmds
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/onednn/lib"
+      "${CMAKE_BINARY_DIR}")
+endif()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib")
+  list(APPEND _copy_paddle_extra_cmds
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib"
+      "${CMAKE_BINARY_DIR}")
+endif()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cuda/bin")
+  list(APPEND _copy_paddle_extra_cmds
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cuda/bin"
+      "${CMAKE_BINARY_DIR}")
+endif()
 add_custom_target(copy_runtime_dlls ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${PADDLE_ROOT}/lib" "${CMAKE_BINARY_DIR}"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/onednn/lib"
-    "${CMAKE_BINARY_DIR}"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/third_party/install/mklml/lib"
-    "${CMAKE_BINARY_DIR}"
+  ${_copy_paddle_extra_cmds}
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${PDFIUM_ROOT}/bin/pdfium.dll" "${CMAKE_BINARY_DIR}/pdfium.dll"
   ${_copy_vcomp_cmd}

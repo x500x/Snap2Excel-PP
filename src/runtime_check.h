@@ -82,13 +82,23 @@ inline std::wstring checkLocalRuntime() {
   if (!cpuHasAvx()) return kAvxMessage;
 
   // Dependency order of the prebuilt Paddle chain: mkldnn needs vcomp140, phi needs
-  // common + mkldnn + libiomp5md, and paddle_inference needs all of them.
-  const wchar_t* const kDlls[] = {L"vcomp140.dll", L"libiomp5md.dll", L"common.dll",
-                                  L"mkldnn.dll",  L"phi.dll",        L"paddle_inference.dll"};
+  // common + (optional mkldnn/libiomp5md on MKL builds, plus CUDA/cuDNN on GPU builds),
+  // and paddle_inference needs all of them. MKL/OpenMP DLLs are preloaded when present
+  // so both CPU/MKL builds and non-MKL GPU builds work seamlessly.
+  struct DllSpec {
+    const wchar_t* name;
+    bool required;
+  };
+  const DllSpec kDlls[] = {
+      {L"vcomp140.dll", false}, {L"libiomp5md.dll", false}, {L"common.dll", true},
+      {L"mkldnn.dll", false},   {L"phi.dll", true},         {L"paddle_inference.dll", true},
+  };
   const std::wstring dir = moduleDir();
-  for (const wchar_t* name : kDlls) {
+  for (const DllSpec& spec : kDlls) {
+    const wchar_t* name = spec.name;
     const std::wstring path = dir.empty() ? std::wstring(name) : dir + L"\\" + name;
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      if (!spec.required) continue;
       return std::wstring(L"程序目录缺少本地推理组件 ") + name +
              L"。请完整解压发布包（不要只复制 exe），或重新下载后再试。";
     }
@@ -105,7 +115,8 @@ inline std::wstring checkLocalRuntime() {
     }
     if (error == ERROR_MOD_NOT_FOUND || error == ERROR_DLL_NOT_FOUND) {
       return std::wstring(L"本地推理组件 ") + name +
-             L" 的依赖文件缺失（错误 126）。请完整解压发布包后重试。";
+             L" 的依赖文件缺失（错误 126）。若使用 CUDA GPU 版 Paddle，请确认对应版本的 "
+             L"CUDA / cuDNN 运行时 DLL 已位于程序目录或系统 PATH 中；否则请完整解压发布包后重试。";
     }
     if (error == ERROR_DLL_INIT_FAILED) {
       return std::wstring(L"本地推理组件 ") + name +

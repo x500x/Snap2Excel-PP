@@ -164,6 +164,7 @@ constexpr const wchar_t* kModelCachePolicyValue = L"ModelCachePolicy";
 constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
 constexpr const wchar_t* kTableAlgorithmValue = L"TableAlgorithm";
 constexpr const wchar_t* kVlmDeviceValue = L"VlmDevice";
+constexpr const wchar_t* kOcrDeviceValue = L"OcrDevice";
 constexpr const wchar_t* kPdfTextLayerValue = L"PdfTextLayer";
 constexpr const wchar_t* kPdfMergePagesValue = L"PdfMergePages";
 constexpr const wchar_t* kPdfStripPageNoiseValue = L"PdfStripPageNoise";
@@ -347,6 +348,7 @@ constexpr int kCtrlPdfRangeCurrent = 151;  // 1-click toggle for current preview
 constexpr int kCtrlPdfChipTextLayer = 152; // PDF native text-layer preference chip
 constexpr int kCtrlPdfChipMerge = 153;     // PDF cross-page merge chip
 constexpr int kCtrlPdfChipStripNoise = 154;// PDF strip page-number/footer noise chip
+constexpr int kCtrlComboOcrDevice = 155;   // Paddle/PP-OCR execution device selector (Auto / GPU / CPU)
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -985,6 +987,7 @@ struct AppState {
   tr::EnhanceOptions enhance;             // granular capture enhancements
   tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::MinerU;  // 0=self, 1=basic, 2=standard, 3=advanced
   tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
+  tr::OcrDevice ocrDevice = tr::OcrDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
   bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
@@ -1235,6 +1238,11 @@ tr::AppConfig g_config;
 const std::vector<ModelChoice> g_vlmDeviceChoices = {
     {L"自动（GPU 优先 / CPU 回退）", L"auto", true},
     {L"仅 GPU（CUDA / Vulkan）", L"gpu", false},
+    {L"仅 CPU", L"cpu", false},
+};
+const std::vector<ModelChoice> g_ocrDeviceChoices = {
+    {L"自动（CUDA 优先 / CPU 回退）", L"auto", true},
+    {L"仅 GPU（CUDA）", L"gpu", false},
     {L"仅 CPU", L"cpu", false},
 };
 
@@ -2113,6 +2121,21 @@ tr::VlmDevice dirToVlmDevice(const std::wstring& dir) {
   return tr::VlmDevice::Auto;
 }
 
+std::wstring ocrDeviceToDir(tr::OcrDevice dev) {
+  switch (dev) {
+    case tr::OcrDevice::Gpu: return L"gpu";
+    case tr::OcrDevice::Cpu: return L"cpu";
+    case tr::OcrDevice::Auto:
+    default: return L"auto";
+  }
+}
+
+tr::OcrDevice dirToOcrDevice(const std::wstring& dir) {
+  if (dir == L"gpu") return tr::OcrDevice::Gpu;
+  if (dir == L"cpu") return tr::OcrDevice::Cpu;
+  return tr::OcrDevice::Auto;
+}
+
 std::wstring selectedAlgorithm() {
   Ctrl* c = findCtrl(kCtrlComboAlgorithm);
   if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
@@ -2135,6 +2158,14 @@ tr::VlmDevice currentVlmDevice() {
     return g ? g->vlmDevice : tr::VlmDevice::Auto;
   }
   return dirToVlmDevice(c->items[c->sel].dir);
+}
+
+tr::OcrDevice currentOcrDevice() {
+  Ctrl* c = findCtrl(kCtrlComboOcrDevice);
+  if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
+    return g ? g->ocrDevice : tr::OcrDevice::Auto;
+  }
+  return dirToOcrDevice(c->items[c->sel].dir);
 }
 
 void initControls() {
@@ -2226,6 +2257,16 @@ void initControls() {
   addCombo(kCtrlComboVlmDevice, L"VLM 推理设备", g_vlmDeviceChoices);
   if (Ctrl* dev = findCtrl(kCtrlComboVlmDevice)) {
     const std::wstring target = vlmDeviceToDir(g->vlmDevice);
+    for (int i = 0; i < dev->itemCount; ++i) {
+      if (dev->items[i].dir == target) {
+        dev->sel = i;
+        break;
+      }
+    }
+  }
+  addCombo(kCtrlComboOcrDevice, L"OCR 推理设备", g_ocrDeviceChoices);
+  if (Ctrl* dev = findCtrl(kCtrlComboOcrDevice)) {
+    const std::wstring target = ocrDeviceToDir(g->ocrDevice);
     for (int i = 0; i < dev->itemCount; ++i) {
       if (dev->items[i].dir == target) {
         dev->sel = i;
@@ -2331,6 +2372,7 @@ void syncControlStates() {
   const bool vlm = !tencent && algorithmUsesVlm();
   setState(kCtrlComboAlgorithm, !g->busy && !tencent, !tencent);
   setState(kCtrlComboVlmDevice, !g->busy && vlm, vlm);
+  setState(kCtrlComboOcrDevice, !g->busy && !tencent && !vlm, !tencent && !vlm);
   setState(kCtrlComboSource, !g->busy);
   setState(kCtrlComboStruct, !g->busy && !vlm, !tencent && !vlm);
   setState(kCtrlComboDet, !g->busy && !cloud && !vlm, !cloud && !vlm);
@@ -2524,6 +2566,7 @@ void layoutUI() {
   placeCombo(kCtrlComboSource);
   if (!tencent) placeCombo(kCtrlComboAlgorithm);
   if (vlm) placeCombo(kCtrlComboVlmDevice);
+  if (!tencent && !vlm) placeCombo(kCtrlComboOcrDevice);
   if (paddleCloud && !vlm) {
     placeEdit(kCtrlCloudTokenEdit);
     if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
@@ -4388,6 +4431,7 @@ void startRecognition() {
   dirs.pdf = g->pdfOpts;
   dirs.tableAlgorithm = currentTableAlgorithm();
   dirs.vlm.device = currentVlmDevice();
+  dirs.ocrDevice = currentOcrDevice();
   const bool useVlm = !tencent && tr::isMinerUVlmAlgorithm(dirs.tableAlgorithm);
   if (!g->pdfPassword.empty()) dirs.pdf.password = wideToUtf8(g->pdfPassword);
   if (!tencent && !useVlm) {
@@ -7610,6 +7654,9 @@ void loadHotkeySettings() {
   if (readDword(kVlmDeviceValue, v) && v <= 2) {
     g->vlmDevice = static_cast<tr::VlmDevice>(v);
   }
+  if (readDword(kOcrDeviceValue, v) && v <= 2) {
+    g->ocrDevice = static_cast<tr::OcrDevice>(v);
+  }
   if (readDword(kPdfTextLayerValue, v)) g->pdfOpts.textLayer = (v != 0);
   if (readDword(kPdfMergePagesValue, v)) g->pdfOpts.mergePages = (v != 0);
   if (readDword(kPdfStripPageNoiseValue, v)) g->pdfOpts.stripPageNoise = (v != 0);
@@ -7646,6 +7693,7 @@ void saveHotkeySettings() {
   writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
   writeDword(kTableAlgorithmValue, static_cast<DWORD>(g->tableAlgorithm));
   writeDword(kVlmDeviceValue, static_cast<DWORD>(g->vlmDevice));
+  writeDword(kOcrDeviceValue, static_cast<DWORD>(g->ocrDevice));
   writeDword(kPdfTextLayerValue, g->pdfOpts.textLayer ? 1 : 0);
   writeDword(kPdfMergePagesValue, g->pdfOpts.mergePages ? 1 : 0);
   writeDword(kPdfStripPageNoiseValue, g->pdfOpts.stripPageNoise ? 1 : 0);
@@ -8785,6 +8833,7 @@ void onCommand(int id) {
       }
       g->tableAlgorithm = currentTableAlgorithm();
       g->vlmDevice = currentVlmDevice();
+      g->ocrDevice = currentOcrDevice();
       saveHotkeySettings();
       syncControlStates();
       layoutUI();
@@ -9054,6 +9103,18 @@ void onSelectComboItem(int comboIdx, int item) {
       setInfoBar(InfoSeverity::Info, L"VLM 推理设备已切换为仅 GPU（CUDA / Vulkan）模式。");
     } else {
       setInfoBar(InfoSeverity::Info, L"VLM 推理设备已切换为自动模式（GPU 优先，不可用时自动回退 CPU）。");
+    }
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+  if (c.id == kCtrlComboOcrDevice) {
+    g->ocrDevice = dirToOcrDevice(c.items[item].dir);
+    saveHotkeySettings();
+    if (g->ocrDevice == tr::OcrDevice::Cpu) {
+      setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为仅 CPU 模式。");
+    } else if (g->ocrDevice == tr::OcrDevice::Gpu) {
+      setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为仅 GPU（CUDA）模式。");
+    } else {
+      setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为自动模式（CUDA 优先，不可用时自动回退 CPU）。");
     }
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }

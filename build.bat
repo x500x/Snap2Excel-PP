@@ -94,9 +94,13 @@ rem stale files from a previous build.
 copy /y third_party\paddle\lib\paddle_inference.dll build\ >nul
 copy /y third_party\paddle\lib\phi.dll build\ >nul
 copy /y third_party\paddle\lib\common.dll build\ >nul
-copy /y third_party\third_party\install\onednn\lib\mkldnn.dll build\ >nul
-copy /y third_party\third_party\install\mklml\lib\mklml.dll build\ >nul
-copy /y third_party\third_party\install\mklml\lib\libiomp5md.dll build\ >nul
+if exist third_party\third_party\install\onednn\lib\mkldnn.dll copy /y third_party\third_party\install\onednn\lib\mkldnn.dll build\ >nul
+if exist third_party\third_party\install\mklml\lib\mklml.dll copy /y third_party\third_party\install\mklml\lib\mklml.dll build\ >nul
+if exist third_party\third_party\install\mklml\lib\libiomp5md.dll copy /y third_party\third_party\install\mklml\lib\libiomp5md.dll build\ >nul
+if exist third_party\cuda\bin (
+  xcopy /y /q third_party\cuda\bin\*.dll build\ >nul
+  echo [OK] CUDA/cuDNN runtime DLLs copied next to the exe
+)
 echo [OK] Paddle runtime DLLs copied next to the exe
 
 rem --- Ship the VC++ OpenMP runtime app-local -----------------------------------

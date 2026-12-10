@@ -50,6 +50,17 @@ enum class VlmDevice {
   Cpu = 2,
 };
 
+// Execution device preference for local Paddle Inference (PP-OCR / SLANet / PP-LCNet / RT-DETR):
+//   Auto: prefer CUDA GPU when a GPU-enabled Paddle runtime and NVIDIA GPU are available,
+//         otherwise seamlessly fall back to CPU.
+//   Gpu:  require CUDA GPU execution.
+//   Cpu:  force CPU execution (preserves exact Golden Test parity and CPU multi-core path).
+enum class OcrDevice {
+  Auto = 0,
+  Gpu = 1,
+  Cpu = 2,
+};
+
 // Configuration for MinerU2.5-Pro-1.2B VLM inference (Standard / Advanced).
 struct VlmOptions {
   std::string modelPath;    // optional explicit GGUF decoder path; empty = auto-discover
@@ -164,6 +175,10 @@ struct ModelDirs {
   // for MinerU2.5-Pro VLM).
   TableAlgorithm tableAlgorithm = TableAlgorithm::MinerU;
 
+  // Execution device for local Paddle Inference (PP-OCR / SLANet / PP-LCNet / RT-DETR).
+  OcrDevice ocrDevice = OcrDevice::Auto;
+  int ocrGpuId = 0;
+
   // MinerU2.5-Pro VLM inference options (used by MinerUStandard and MinerUAdvanced).
   VlmOptions vlm;
 
@@ -176,7 +191,8 @@ struct ModelDirs {
            cloudToken == o.cloudToken && cloudModel == o.cloudModel &&
            useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
            tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&
-           tencentRegion == o.tencentRegion && vlm == o.vlm;
+           tencentRegion == o.tencentRegion && ocrDevice == o.ocrDevice &&
+           ocrGpuId == o.ocrGpuId && vlm == o.vlm;
   }
 
   bool operator==(const ModelDirs& o) const {
