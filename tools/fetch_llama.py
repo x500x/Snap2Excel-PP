@@ -65,6 +65,9 @@ def _request(url: str, accept: str = "") -> urllib.request.Request:
     headers = {"User-Agent": "Snap2Excel-PP/1.0"}
     if accept:
         headers["Accept"] = accept
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     return urllib.request.Request(url, headers=headers)
 
 

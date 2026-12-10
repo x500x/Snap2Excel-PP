@@ -1116,6 +1116,14 @@ kbd {
   margin-bottom: 20px;
 }
 
+.release-cuda-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: -8px 0 20px;
+}
+
 .manifest-block {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);

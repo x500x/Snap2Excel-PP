@@ -27,7 +27,7 @@
       <a class="brand" href="#top" aria-label="Snap2Excel-PP 首页">
         <img src="favicon.svg" alt="" width="24" height="24" />
         <span class="brand-name">Snap2Excel-PP</span>
-        <span class="brand-ver" data-latest-tag>v1.1.6</span>
+        <span class="brand-ver" data-latest-tag>v1.2.0</span>
       </a>
 
       <nav class="topnav" aria-label="主导航">
@@ -79,7 +79,7 @@
             <h1>把表格截图与照片，<br />逐格还原为可编辑 Excel</h1>
 
             <p class="hero-lead">
-              基于原生 C++、Paddle Inference 3.2.2（FP32）与 OpenCV 5.0.0 构建，前后处理与 PaddleX / PaddleOCR 逐行对齐。内置 Win32 + Direct2D 图形界面与批处理 CLI，完整解压即可运行。
+              基于原生 C++、Paddle Inference 3.2.2（FP32）与 OpenCV 5.0.0 构建，前后处理与 PaddleX / PaddleOCR 逐行对齐。内置 Win32 + Direct2D 图形界面（同一 exe 支持脚本化调用），完整解压即可运行。
             </p>
 
             <div class="hero-actions">
@@ -89,14 +89,14 @@
                   <polyline points="7 10 12 15 17 10"></polyline>
                   <line x1="12" y1="15" x2="12" y2="3"></line>
                 </svg>
-                <span id="hero-download-label">下载 Windows x64 便携版 (v1.1.6)</span>
+                <span id="hero-download-label">下载 Windows x64 便携版 (v1.2.0)</span>
               </a>
               <a class="btn btn-secondary btn-lg" href="#download">校验与配置清单</a>
               <a class="btn btn-ghost btn-lg" href="https://github.com/x500x/Snap2Excel-PP" target="_blank" rel="noopener noreferrer">源码仓库 ↗</a>
             </div>
 
             <div class="hero-footnote">
-              <span id="hero-asset-size">Snap2Excel-PP-win64.zip (~78.6 MB)</span>
+              <span id="hero-asset-size">Snap2Excel-PP-win64.zip (108.7 MB)</span>
               <span class="meta-sep" aria-hidden="true">·</span>
               <span>随包内含全部运行时 DLL，无需 VC++ 运行库</span>
               <span class="meta-sep" aria-hidden="true">·</span>
@@ -539,7 +539,7 @@ Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx</code></pre>
           <div class="release-panel">
             <div class="release-panel-top">
               <div class="release-id">
-                <span class="release-badge" id="latest-version-badge">v1.1.6</span>
+                <span class="release-badge" id="latest-version-badge">v1.2.0</span>
                 <span class="release-channel">Windows x64 完整便携包</span>
                 <span class="release-date" id="latest-publish-date"></span>
               </div>
@@ -554,7 +554,7 @@ Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx</code></pre>
             </div>
 
             <p class="release-summary">
-              包含 <code>Snap2Excel-PP.exe</code>（GUI）、<code>Snap2Excel-PP-cli.exe</code>（CLI）、全部推理运行时 DLL 与 <code>uninstall.bat</code> 卸载脚本，完整解压即可使用。
+              小体积主包含 <code>Snap2Excel-PP.exe</code>（GUI，支持 <code>--image</code> 脚本化调用）、全部推理运行时 DLL 与 <code>uninstall.bat</code>；需要 GPU 时另下 CUDA VLM 包、CUDA OCR 包，或直接使用完整 CUDA 包。
             </p>
 
             <div class="release-cta-row">
@@ -568,6 +568,11 @@ Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx</code></pre>
               </a>
               <button type="button" class="btn btn-secondary" id="copy-latest-url-btn">复制下载链接</button>
               <a class="btn btn-ghost" id="latest-release-page-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest" target="_blank" rel="noopener noreferrer">Release 说明 ↗</a>
+            </div>
+            <div class="release-cuda-row">
+              <a class="btn btn-ghost" id="cuda-vlm-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/Snap2Excel-PP-cuda-vlm.zip">CUDA VLM 包</a>
+              <a class="btn btn-ghost" id="cuda-ocr-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/Snap2Excel-PP-cuda-ocr.zip">CUDA OCR 包</a>
+              <a class="btn btn-ghost" id="cuda-full-btn" href="https://github.com/x500x/Snap2Excel-PP/releases/latest/download/Snap2Excel-PP-win64-cuda-full.zip">完整 CUDA 包</a>
             </div>
 
             <!-- Manifest Files Table -->
@@ -602,6 +607,7 @@ Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx</code></pre>
                 <li><strong>操作系统</strong>：Windows 10 1803+ / Windows 11（64 位）</li>
                 <li><strong>运行时依赖</strong>：已随包内含全部 DLL（含 <code>vcomp140.dll</code>），无需安装 VC++ 或 Python</li>
                 <li><strong>本地推理 CPU</strong>：需支持 <strong>AVX</strong> 指令集（虚拟机 / 云桌面需开启 AVX 与 XSAVE 透传）</li>
+                <li><strong>GPU 加速（可选）</strong>：CUDA VLM 包提供 VLM 的 CUDA 后端；CUDA OCR 包提供 GPU 版 Paddle + CUDA 11.8 / cuDNN 8.9；完整 CUDA 包含全部</li>
                 <li><strong>无 AVX 环境</strong>：程序仍可延迟加载正常启动，可切换腾讯云表格识别使用</li>
               </ul>
             </div>

@@ -71,9 +71,11 @@ fi
 
 ASSETS_JSON=""
 if [ "${FETCHED}" = "true" ]; then
-  for name in "${ZIP_NAME}" update.json config.json models.json; do
+  for name in "${ZIP_NAME}" update.json config.json models.json \
+      Snap2Excel-PP-cuda-vlm.zip Snap2Excel-PP-cuda-ocr.zip \
+      Snap2Excel-PP-win64-cuda-full.zip Snap2Excel-PP-win64-cuda-full.7z; do
     size="$(asset_size "${name}")"
-    [ -n "${size}" ] || size=0
+    if [ -z "${size}" ] || [ "${size}" = "0" ]; then continue; fi
     [ -n "${ASSETS_JSON}" ] && ASSETS_JSON="${ASSETS_JSON},"
     ASSETS_JSON="${ASSETS_JSON}
     { \"name\": \"${name}\", \"size\": ${size} }"

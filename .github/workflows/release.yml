@@ -1,0 +1,219 @@
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without leading v (e.g. 1.2.0)"
+        required: true
+        default: "1.2.0"
+      publish:
+        description: "Publish the release (otherwise create a draft)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Resolve version
+        shell: bash
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "TAG=v$V" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish }}" != "true" ]; then
+            echo "DRAFT=true" >> "$GITHUB_ENV"
+          else
+            echo "DRAFT=false" >> "$GITHUB_ENV"
+          fi
+          grep -q "APP_VERSION_STRING \"$V\"" resources/app_version.h || {
+            echo "resources/app_version.h does not declare $V"; exit 1; }
+
+      - name: Cache OpenCV static libs
+        id: cache-opencv
+        uses: actions/cache@v4
+        with:
+          path: third_party/opencv5_install
+          key: opencv-5.0.0-static-v1
+
+      - name: Ensure NASM
+        shell: cmd
+        run: where nasm || choco install nasm -y --no-progress
+
+      - name: Build OpenCV 5.0.0
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          curl -L -o opencv.zip https://github.com/opencv/opencv/archive/refs/tags/5.0.0.zip || exit /b 1
+          powershell -NoProfile -Command "Expand-Archive -Path opencv.zip -DestinationPath . -Force" || exit /b 1
+          call build_opencv5.bat "%CD%\opencv-5.0.0" || exit /b 1
+          rmdir /s /q opencv-5.0.0\build
+          del opencv.zip
+
+      - name: Provision Paddle CPU runtime
+        shell: cmd
+        run: python scripts\fetch_build_deps.py
+
+      - name: Cache llama.cpp SDKs
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/llama
+            build/llama-cuda
+          key: llama-sdk-b13132-v1
+
+      - name: Provision llama.cpp SDKs
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        shell: cmd
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python tools\fetch_llama.py --backend vulkan --tag b13132
+          if errorlevel 1 exit /b 1
+          python tools\fetch_llama.py --backend cuda --tag b13132 --llama-dest build\llama-cuda --skip-headers --skip-import-libs
+
+      - name: Build CLI and GUI
+        shell: cmd
+        run: |
+          call build.bat
+          if errorlevel 1 exit /b 1
+          call build_gui.bat
+          if errorlevel 1 exit /b 1
+
+      - name: Cache CUDA OCR runtime
+        id: cache-cuda-ocr
+        uses: actions/cache@v4
+        with:
+          path: |
+            out/cuda_paddle/paddle-gpu-lib
+            out/cuda_paddle/runtime
+          key: cuda-ocr-11.8-cudnn8.9.7-v1
+
+      - name: Provision CUDA OCR runtime
+        if: steps.cache-cuda-ocr.outputs.cache-hit != 'true'
+        shell: cmd
+        run: python scripts\fetch_cuda_ocr.py
+
+      - name: Package release assets
+        shell: cmd
+        env:
+          SNAP2EXCEL_VERSION: ${{ env.VERSION }}
+        run: |
+          python scripts\package_release.py ^
+            --paddle-gpu-lib out\cuda_paddle\paddle-gpu-lib ^
+            --cuda-runtime out\cuda_paddle\runtime ^
+            --llama-cuda-dir build\llama-cuda
+
+      - name: Select full bundle format
+        shell: pwsh
+        run: |
+          $zip = "build/release/Snap2Excel-PP-win64-cuda-full.zip"
+          $size = (Get-Item $zip).Length
+          Write-Host "full bundle zip: $size bytes"
+          if ($size -gt 1900000000) {
+            choco install 7zip.install -y --no-progress | Out-Null
+            $seven = "C:\Program Files\7-Zip\7z.exe"
+            if (-not (Test-Path $seven)) { throw "7-Zip not found" }
+            $tmp = "build/release/full-extract"
+            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+            & $seven x $zip "-o$tmp" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z extract failed" }
+            $src = Join-Path $tmp "Snap2Excel-PP-$env:VERSION-cuda-full"
+            & $seven a -t7z -mx=6 "build/release/Snap2Excel-PP-win64-cuda-full.7z" "$src" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z compression failed" }
+            Remove-Item -Recurse -Force $tmp
+            Remove-Item $zip
+            $sums = "build/release/SHA256SUMS.txt"
+            $lines = Get-Content $sums | Where-Object { $_ -notmatch 'Snap2Excel-PP-win64-cuda-full\.zip' }
+            $hash = (Get-FileHash "build/release/Snap2Excel-PP-win64-cuda-full.7z" -Algorithm SHA256).Hash.ToLower()
+            $lines += "$hash  Snap2Excel-PP-win64-cuda-full.7z"
+            Set-Content -Path $sums -Value $lines -Encoding ASCII
+            "FULL_ASSET=Snap2Excel-PP-win64-cuda-full.7z" >> $env:GITHUB_ENV
+          } else {
+            "FULL_ASSET=Snap2Excel-PP-win64-cuda-full.zip" >> $env:GITHUB_ENV
+          }
+
+      - name: Verify main bundle
+        shell: cmd
+        run: python tools\verify_release_bundle.py --dir build\release\Snap2Excel-PP-%VERSION%
+
+      - name: Golden verification (local corpus only)
+        shell: bash
+        run: |
+          if [ -d verify ] && [ -f "verify/测试图.png" ]; then
+            python tools/verify_golden.py
+          else
+            echo "::warning::verify/ is gitignored; run tools/verify_golden.py locally before publishing."
+          fi
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: Snap2Excel-PP-${{ env.VERSION }}-assets
+          if-no-files-found: error
+          path: |
+            build/release/Snap2Excel-PP-win64.zip
+            build/release/Snap2Excel-PP-cuda-vlm.zip
+            build/release/Snap2Excel-PP-cuda-ocr.zip
+            build/release/update.json
+            build/release/config.json
+            build/release/models.json
+            build/release/SHA256SUMS.txt
+            build/release/RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Snap2Excel-PP v${{ env.VERSION }}
+          body_path: RELEASE_NOTES.md
+          target_commitish: ${{ github.sha }}
+          draft: ${{ env.DRAFT == 'true' }}
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            build/release/Snap2Excel-PP-win64.zip
+            build/release/Snap2Excel-PP-cuda-vlm.zip
+            build/release/Snap2Excel-PP-cuda-ocr.zip
+            build/release/${{ env.FULL_ASSET }}
+            build/release/update.json
+            build/release/config.json
+            build/release/models.json
+            build/release/SHA256SUMS.txt

@@ -8,23 +8,36 @@
   const CF_PROXY_LATEST = "/releases/latest/download/";
 
   const ASSET_DESCRIPTIONS = {
-    "Snap2Excel-PP-win64.zip": "Windows x64 完整便携包（GUI + CLI + 推理运行时 DLL）",
+    "Snap2Excel-PP-win64.zip": "Windows x64 小体积主包（GUI 双模 + 推理运行时，CPU + Vulkan）",
+    "Snap2Excel-PP-cuda-vlm.zip": "CUDA VLM 加速包（MinerU Standard / Advanced 的 GPU 后端）",
+    "Snap2Excel-PP-cuda-ocr.zip": "CUDA OCR 加速包（GPU 版 Paddle + CUDA 11.8 / cuDNN 8.9）",
+    "Snap2Excel-PP-win64-cuda-full.zip": "完整 CUDA 包（主包 + VLM GPU + OCR GPU）",
+    "Snap2Excel-PP-win64-cuda-full.7z": "完整 CUDA 包（7z 压缩，主包 + VLM GPU + OCR GPU）",
     "update.json": "软件本体自动更新清单（版本号、包名与 SHA-256）",
     "config.json": "模型下拉选项与 OCR 通道配置清单",
     "models.json": "本地模型下载地址、体积与 SHA-256 校验清单",
   };
 
+  const CUDA_VARIANTS = [
+    ["cuda-vlm-btn", "Snap2Excel-PP-cuda-vlm.zip", "CUDA VLM 包"],
+    ["cuda-ocr-btn", "Snap2Excel-PP-cuda-ocr.zip", "CUDA OCR 包"],
+    ["cuda-full-btn", "Snap2Excel-PP-win64-cuda-full.zip", "完整 CUDA 包"],
+  ];
+
   const DEFAULT_ASSETS = [
-    { name: "Snap2Excel-PP-win64.zip", size: 82444339 },
+    { name: "Snap2Excel-PP-win64.zip", size: 108652352 },
+    { name: "Snap2Excel-PP-cuda-vlm.zip", size: 755792349 },
+    { name: "Snap2Excel-PP-cuda-ocr.zip", size: 0 },
+    { name: "Snap2Excel-PP-win64-cuda-full.zip", size: 0 },
     { name: "update.json", size: 146 },
-    { name: "config.json", size: 1828 },
-    { name: "models.json", size: 4702 },
+    { name: "config.json", size: 2209 },
+    { name: "models.json", size: 7752 },
   ];
 
   const state = {
     proxyAvailable: false,
     routeMode: "direct", // "proxy" | "direct"
-    tag: "v1.1.6",
+    tag: "v1.2.0",
     zipName: "Snap2Excel-PP-win64.zip",
     sha256: "",
     publishedAt: "",
@@ -34,9 +47,9 @@
 
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return "";
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1000) return `${bytes} B`;
+    if (bytes < 1000 * 1000) return `${(bytes / 1000).toFixed(1)} KB`;
+    return `${(bytes / 1000000).toFixed(1)} MB`;
   }
 
   function formatDate(raw) {
@@ -223,7 +236,7 @@
 
   // Render downloads & manifest
   function renderDownloads() {
-    const tag = state.tag || "v1.1.6";
+    const tag = state.tag || "v1.2.0";
     const zipAsset =
       state.assets.find((a) => a.name === state.zipName) ||
       state.assets.find((a) => a.name.toLowerCase().endsWith(".zip")) ||
@@ -274,6 +287,23 @@
       mainDownloadLabel.textContent = zipSize
         ? `下载 ${zipAsset.name} (${zipSize})`
         : `下载 ${zipAsset.name}`;
+    }
+    for (const [id, assetName, label] of CUDA_VARIANTS) {
+      const btn = document.getElementById(id);
+      if (!btn) continue;
+      const asset =
+        state.assets.find((a) => a.name === assetName) ||
+        (assetName.endsWith(".zip")
+          ? state.assets.find((a) => a.name === assetName.replace(/\.zip$/, ".7z"))
+          : null);
+      if (asset) {
+        btn.href = getLatestAssetUrl(asset.name);
+        const size = formatBytes(asset.size);
+        btn.textContent = size ? `${label} (${size})` : label;
+        btn.style.display = "";
+      } else {
+        btn.style.display = "none";
+      }
     }
     if (latestPageBtn) latestPageBtn.href = getReleasePageUrl();
 

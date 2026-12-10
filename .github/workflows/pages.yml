@@ -9,6 +9,8 @@ on:
       - "resources/app.ico"
       - "scripts/build-pages.sh"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:

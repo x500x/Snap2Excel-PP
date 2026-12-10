@@ -9,6 +9,7 @@
 | 依赖 | 说明 / 来源 |
 | --- | --- |
 | Paddle Inference 3.2.2 (Windows CPU, VS2019 x64) | [paddle_inference.zip](https://paddle-inference-lib.bj.bcebos.com/3.2.2/cxx_c/Windows/CPU/x86-64_avx-mkl-vs2019/paddle_inference.zip) |
+| CUDA GPU 版 Paddle Inference（可选） | 替换 `third_party/paddle` 为 CUDA 版预编译包，并把 CUDA / cuDNN 运行时 DLL 放到 `third_party/cuda/bin`；构建时复制到 `build\`，程序启动时按需加载 |
 | OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
 | PDFium (Windows x64 prebuilt, BSD) | 已随仓库内置在 `third_party/pdfium`（含 `bin/pdfium.dll`、`include/`、`lib/`）；如需升级或重新下载，运行 `python tools\fetch_pdfium.py` |
 | llama.cpp Windows x64 SDK（可选，VLM 后端） | 运行 `python tools\fetch_llama.py --backend vulkan` 下载 CPU / Vulkan / CUDA 运行时、头文件与导入库至 `third_party/llama`；存在 `llama.h` / `mtmd.h` / `llama.lib` / `mtmd.lib` 时自动启用原生 VLM 后端 |
@@ -20,7 +21,7 @@
 
 ### 编译命令
 
-任选以下方式之一（均会自动将 `paddle_inference.dll`、`phi.dll`、`common.dll`、`mkldnn.dll`、`mklml.dll`、`libiomp5md.dll`、`pdfium.dll` 以及从 VC++ Redistributable 取得的 `vcomp140.dll` 复制至可执行文件同级目录；检测到 `third_party/llama` 时还会复制 `ggml.dll` / `ggml-base.dll` / `libomp.dll` / `llama.dll` / `mtmd.dll`，并把完整后端插件放到 `build\llama\`）：
+任选以下方式之一（均会自动将 `paddle_inference.dll`、`phi.dll`、`common.dll`、`mkldnn.dll`、`mklml.dll`、`libiomp5md.dll`、`pdfium.dll` 以及从 VC++ Redistributable 取得的 `vcomp140.dll` 复制至可执行文件同级目录；检测到 `third_party/llama` 时还会复制 `ggml.dll` / `ggml-base.dll` / `libomp.dll` / `llama.dll` / `mtmd.dll`，并把完整后端插件放到 `build\llama\`；检测到 `third_party/cuda/bin` 时复制 CUDA / cuDNN 运行时 DLL）：
 
 ```bat
 rem 方式 1：直接使用 MSVC 命令行脚本

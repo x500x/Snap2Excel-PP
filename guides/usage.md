@@ -25,10 +25,10 @@ python tools\fetch_llama.py --backend vulkan --download-model
 ### 识别配置与软件本体自动更新
 
 - **配置清单更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。
-- **软件本体自动更新**：当前应用版本 **1.1.6**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
+- **软件本体自动更新**：当前应用版本 **1.2.0**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
 
 ```json
-{ "version": "1.1.6", "zip": "Snap2Excel-PP-win64.zip", "sha256": "<zip 的 sha256>" }
+{ "version": "1.2.0", "zip": "Snap2Excel-PP-win64.zip", "sha256": "<zip 的 sha256>" }
 ```
 
 若 `version` 高于当前版本，则下载该 zip、校验 SHA-256、解包到 `update\staging\`；**正常退出时**由自动生成的小脚本把 exe / dll 覆盖到程序目录，下次启动即为新版本（不中断当前使用，也无需手动替换运行中的 exe）。
@@ -50,7 +50,7 @@ Snap2Excel-PP.exe --models models
 ### 基本操作
 
 1. 点击 **打开文件**、**粘贴截图**（`Ctrl+V`），或直接将图片 / PDF 拖入中间预览区。
-2. 在左侧「识别配置」中选择 **识别算法**（默认 MinerU v4.4.1；Standard / Advanced 会额外显示 **VLM 推理设备**），并按需调整文本来源与模型组合（可随时点击 **恢复推荐方案** 重置为默认配置）。
+2. 在左侧「识别配置」中选择 **识别算法**（默认 MinerU v4.4.1；Standard / Advanced 会额外显示 **VLM 推理设备**）与 **OCR 推理设备**（自动 / 仅 GPU / 仅 CPU），并按需调整文本来源与模型组合（可随时点击 **恢复推荐方案** 重置为默认配置）。官方小体积主包内置 CPU 版 Paddle Inference；OCR GPU 需解压 `Snap2Excel-PP-cuda-ocr.zip`，VLM GPU 需解压 `Snap2Excel-PP-cuda-vlm.zip`（或直接用完整 CUDA 包）。
 3. 点击 **开始识别**，结果表格将实时显示在右侧区域。
 4. 点击 **导出 XLSX**、**写入 WPS** 或 **复制表格 (TSV)** 获取结果。
 
@@ -114,6 +114,8 @@ Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
 
 ## 3. 使用命令行（CLI）
 
+> **发布包从 1.2.0 起不再附带独立的 `Snap2Excel-PP-cli.exe`**：日常使用与单张脚本化调用请用 `Snap2Excel-PP.exe`（见上一节的 `--image --run --export`）。下面的批量 / 清单 CLI 参数仍保留在源码中，需要时用 `build.bat` 构建 `Snap2Excel-PP-cli.exe`。
+
 ```bat
 Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
@@ -148,6 +150,10 @@ Snap2Excel-PP-cli.exe a.png b.png --models models
   - `--algorithm mineru`（或 `--mineru`）：MinerU v4.4.1 C++ 移植，默认；
   - `--algorithm standard`（或 `--mineru-standard`）：电子版 PDF 走文本层，其余用 MinerU2.5-Pro VLM；
   - `--algorithm advanced`（或 `--mineru-advanced`）：全部图片 / PDF 页走 VLM。
+- **OCR 推理设备**（源码构建的 CLI）：
+  - `--ocr-device auto|gpu|cpu`：PP-OCR / SLANet / PP-LCNet / RT-DETR 的推理设备，默认 `auto`（有 CUDA 版 Paddle 与 NVIDIA GPU 时优先 GPU，否则 CPU）；
+  - `--ocr-gpu-id <n>`：CUDA 设备序号，默认 `0`。
+  - 说明：官方发布包内置 CPU 版 Paddle Inference；OCR GPU 模式需要自行替换为 CUDA 版 `paddle_inference` 并放置对应 CUDA / cuDNN 运行时 DLL。
 - **VLM 选项**（仅 Standard / Advanced 生效）：
   - `--vlm-device auto|gpu|cpu`：推理设备，默认 `auto`（优先 GPU，失败回退 CPU）；
   - `--vlm-model <gguf>` / `--vlm-mmproj <gguf>`：显式指定解码器与视觉投影权重；

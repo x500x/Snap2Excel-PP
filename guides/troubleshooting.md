@@ -2,10 +2,11 @@
 
 ## 系统与硬件要求
 
-Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`paddle_inference.dll`、`phi.dll`、`mkldnn.dll`、`common.dll`、`mklml.dll`、`libiomp5md.dll`、`vcomp140.dll`、`pdfium.dll`，以及 VLM 用的 `llama.dll` / `mtmd.dll` / `ggml*.dll` / `libomp.dll` 与 `llama\` 后端目录），解压即用，**无需安装 Visual C++ 运行库**。其中 `vcomp140.dll` 是 `mkldnn.dll` 依赖的 OpenMP 运行时，随包分发可避免系统运行库缺失或版本不符时启动失败（`0xc0000142`，`STATUS_DLL_INIT_FAILED`）。
+Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`paddle_inference.dll`、`phi.dll`、`mkldnn.dll`、`common.dll`、`mklml.dll`、`libiomp5md.dll`、`vcomp140.dll`、`pdfium.dll`、`ggml.dll`、`ggml-base.dll`、`libomp.dll`、`MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`，以及 VLM 用的 `llama.dll` / `mtmd.dll` 与 `llama\` 后端目录），解压即用，**无需安装 Visual C++ 运行库**。其中 `vcomp140.dll` 是 `mkldnn.dll` 依赖的 OpenMP 运行时；`pdfium.dll` 与 `ggml.dll` 是 exe 的普通导入，缺失会导致程序无法启动。
 
 - **本地识别硬件要求**：CPU 必须支持 **AVX 指令集**（2011 年后的 Intel / AMD 处理器基本都支持）。在虚拟机 / 云桌面 / 远程桌面上运行时，需要在宿主机或虚拟化平台**开启 AVX（及 XSAVE）透传**，否则本地推理引擎无法加载。仅使用腾讯云识别图片时不需要 AVX，也不需要本机推理 DLL；识别 PDF 仍需 `pdfium.dll` 在本地渲染页面。
-- **VLM 硬件要求（MinerU Standard / Advanced）**：CPU 模式同样要求 AVX；GPU 加速可选，支持 Vulkan 与 CUDA，显存不足或驱动不支持时自动回退 CPU。VLM 权重（Q8_0 约 1.2 GB）首次使用时下载，CPU 推理建议至少 8 GB 可用内存。
+- **OCR 推理设备**：官方小体积主包内置 **CPU 版** Paddle Inference；GUI 的「OCR 推理设备」可选自动 / 仅 GPU / 仅 CPU。选择「仅 GPU（CUDA）」需要解压 `Snap2Excel-PP-cuda-ocr.zip`（GPU 版 Paddle + CUDA 11.8 / cuDNN 8.9），或直接使用 `Snap2Excel-PP-win64-cuda-full.zip`；否则会提示内置的是 CPU 版 Paddle。
+- **VLM 硬件要求（MinerU Standard / Advanced）**：CPU 模式同样要求 AVX；GPU 加速可选，支持 Vulkan 与 CUDA，显存不足或驱动不支持时自动回退 CPU。VLM 权重（Q8_0 约 1.2 GB）首次使用时下载，CPU 推理建议至少 8 GB 可用内存。可选 `Snap2Excel-PP-cuda-vlm.zip` 为 VLM 提供 CUDA 后端；`Snap2Excel-PP-cuda-ocr.zip` 为 OCR / 表格模型提供 GPU 版 Paddle。
 
 ### 企业版与受控环境注意事项
 

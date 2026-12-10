@@ -1,10 +1,17 @@
 """Verify a Snap2Excel-PP build/release folder before packaging.
 
-Checks, all of which have caused field failures (0xC0000142, "应用程序无法正常启动"):
-  1. All 9 binaries are present (both exes + the 7 runtime DLLs).
+Checks, all of which have caused field failures (0xC0000142 / 0xC0000135,
+"应用程序无法正常启动"):
+  1. The main bundle's startup/runtime files are present: the GUI exe, the Paddle
+     runtime DLLs, PDFium, the ggml loader chain, the llama VLM DLLs, the MSVC
+     runtime, and the llama CPU/Vulkan backend plugins.
   2. Every binary is a 64-bit AMD64 image (no stray x86 or wrong-arch DLL).
-  3. paddle_inference.dll is in the exes' *delay* import table and absent from the
+  3. paddle_inference.dll is in the exe's *delay* import table and absent from the
      regular import table, i.e. the /DELAYLOAD fix is actually in the linked binary.
+
+The separate Snap2Excel-PP-cli.exe is no longer shipped in the release package; the
+GUI exe is the only binary. The CUDA backend overlay is a separate asset and is not
+checked here.
 
 Usage:
     python tools/verify_release_bundle.py [--dir build]
@@ -18,7 +25,6 @@ import sys
 
 REQUIRED = [
     "Snap2Excel-PP.exe",
-    "Snap2Excel-PP-cli.exe",
     "paddle_inference.dll",
     "phi.dll",
     "common.dll",
@@ -26,8 +32,17 @@ REQUIRED = [
     "mklml.dll",
     "libiomp5md.dll",
     "vcomp140.dll",
+    "pdfium.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "libomp.dll",
+    "llama.dll",
+    "mtmd.dll",
+    "MSVCP140.dll",
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
 ]
-EXES = ["Snap2Excel-PP.exe", "Snap2Excel-PP-cli.exe"]
+EXES = ["Snap2Excel-PP.exe"]
 DELAYED_DLL = b"paddle_inference.dll"
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
@@ -144,6 +159,31 @@ def main():
             failures += 1
         else:
             print(f"[ok] {name}: AMD64")
+
+    # llama.cpp loads its compute backends from llama\ at runtime. The main bundle
+    # ships the CPU variants + Vulkan; without them VLM inference cannot start.
+    llama_dir = folder / "llama"
+    cpu_plugins = sorted(llama_dir.glob("ggml-cpu-*.dll")) if llama_dir.is_dir() else []
+    if not cpu_plugins:
+        print("[X] missing: llama\\ggml-cpu-*.dll (CPU backend)")
+        failures += 1
+    else:
+        print(f"[ok] llama\\ggml-cpu-*.dll: {len(cpu_plugins)} plugin(s)")
+    vulkan_plugin = llama_dir / "ggml-vulkan.dll"
+    if not vulkan_plugin.is_file():
+        print("[X] missing: llama\\ggml-vulkan.dll (Vulkan backend)")
+        failures += 1
+    else:
+        try:
+            pe = PE(vulkan_plugin)
+            if pe.machine != IMAGE_FILE_MACHINE_AMD64:
+                print(f"[X] llama\\ggml-vulkan.dll: machine 0x{pe.machine:04X}")
+                failures += 1
+            else:
+                print("[ok] llama\\ggml-vulkan.dll: AMD64")
+        except (ValueError, IndexError, struct.error) as e:
+            print(f"[X] llama\\ggml-vulkan.dll: unreadable PE ({e})")
+            failures += 1
 
     for name in EXES:
         path = folder / name
