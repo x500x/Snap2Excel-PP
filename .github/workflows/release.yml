@@ -109,7 +109,7 @@ jobs:
           path: |
             third_party/llama
             build/llama-cuda
-          key: llama-sdk-b13132-v1
+          key: llama-sdk-b13132-v2
 
       - name: Provision llama.cpp SDKs
         if: steps.cache-llama.outputs.cache-hit != 'true'

@@ -93,10 +93,16 @@ def download_file(url: str, dest: pathlib.Path) -> None:
     print(f"[OK] Saved {dest} ({dest.stat().st_size} bytes)", flush=True)
 
 
-def _pick_asset(release: dict, patterns) -> dict | None:
+def _pick_asset(release: dict, patterns, exclude_prefix: str = "",
+                require_prefix: str = "") -> dict | None:
     for pat in patterns:
         for asset in release.get("assets", []):
-            if asset.get("name", "").endswith(pat):
+            name = asset.get("name", "")
+            if exclude_prefix and name.startswith(exclude_prefix):
+                continue
+            if require_prefix and not name.startswith(require_prefix):
+                continue
+            if name.endswith(pat):
                 return asset
     return None
 
@@ -105,10 +111,9 @@ def _resolve_release(backend: str, tag: str) -> tuple[str, dict]:
     patterns = BACKEND_PATTERNS[backend]
     if tag:
         release = json.loads(download_bytes(f"{GITHUB_API_RELEASES}/tags/{tag}").decode("utf-8"))
-        chosen = _pick_asset(release, patterns)
-        if not chosen:
+        if not _pick_asset(release, patterns, exclude_prefix="cudart-"):
             raise SystemExit(f"Release {tag} has no asset matching {patterns}")
-        return release.get("tag_name", tag), chosen
+        return release.get("tag_name", tag), release
     # /releases/latest can point at a metadata-only stub, so page through recent
     # releases and return the newest asset that actually matches the backend.
     for page in range(1, 6):
@@ -116,19 +121,14 @@ def _resolve_release(backend: str, tag: str) -> tuple[str, dict]:
         if not releases:
             break
         for release in releases:
-            chosen = _pick_asset(release, patterns)
-            if chosen:
-                return release.get("tag_name", ""), chosen
+            if _pick_asset(release, patterns, exclude_prefix="cudart-"):
+                return release.get("tag_name", ""), release
     raise SystemExit(f"Could not find any Windows x64 llama.cpp asset matching {patterns}")
 
 
-def fetch_llama_runtime(backend: str, dest: pathlib.Path, tag: str) -> tuple[str, str]:
-    print(f"Resolving llama.cpp ({backend}) release...", flush=True)
-    resolved_tag, chosen = _resolve_release(backend, tag)
-
-    url = chosen["browser_download_url"]
-    print(f"Downloading {chosen['name']} ({chosen.get('size', 0)} bytes)...", flush=True)
-    data = download_bytes(url)
+def _extract_asset(asset: dict, dest: pathlib.Path) -> None:
+    print(f"Downloading {asset['name']} ({asset.get('size', 0)} bytes)...", flush=True)
+    data = download_bytes(asset["browser_download_url"])
     dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         for info in zf.infolist():
@@ -138,6 +138,25 @@ def fetch_llama_runtime(backend: str, dest: pathlib.Path, tag: str) -> tuple[str
             if not base:
                 continue
             (dest / base).write_bytes(zf.read(info))
+
+
+def fetch_llama_runtime(backend: str, dest: pathlib.Path, tag: str) -> tuple[str, str]:
+    print(f"Resolving llama.cpp ({backend}) release...", flush=True)
+    resolved_tag, release = _resolve_release(backend, tag)
+    patterns = BACKEND_PATTERNS[backend]
+    chosen = _pick_asset(release, patterns, exclude_prefix="cudart-")
+    if not chosen:
+        raise SystemExit(f"Release {resolved_tag} has no asset matching {patterns}")
+    _extract_asset(chosen, dest)
+
+    # CUDA releases ship the CUDA runtime (cudart/cuBLAS) as a separate
+    # "cudart-llama-..." asset; the main llama zip only has ggml-cuda.dll.
+    if backend == "cuda":
+        cudart = _pick_asset(release, patterns, require_prefix="cudart-")
+        if cudart:
+            _extract_asset(cudart, dest)
+        else:
+            print("[warn] no cudart-llama CUDA runtime asset found", flush=True)
     print(f"[OK] llama.cpp ({backend}) runtime extracted to {dest}", flush=True)
     return resolved_tag, chosen["name"]
 
