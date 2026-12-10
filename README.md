@@ -20,7 +20,7 @@
 | `Snap2Excel-PP-win64.zip` | 108.7 MB | **小体积主包**：GUI（双模，支持 `--image` 脚本化调用）、全部推理运行时、CPU + Vulkan 后端 |
 | `Snap2Excel-PP-cuda-vlm.zip` | 755.8 MB | **CUDA VLM 加速包**：解压到程序目录，为 MinerU Standard / Advanced 提供 CUDA 后端 |
 | `Snap2Excel-PP-cuda-ocr.zip` | 约 1.7 GB | **CUDA OCR 加速包**：GPU 版 Paddle Inference + CUDA 11.8 / cuDNN 8.9，解压到程序目录 |
-| `Snap2Excel-PP-win64-cuda-full.zip` | 约 2.4 GB | **完整 CUDA 包**：主包 + VLM GPU + OCR GPU，解压即用（超过 2 GB 时提供 `.7z`） |
+| `Snap2Excel-PP-win64-cuda-full.7z` | 约 1.3 GB | **完整 CUDA 包（7z）**：主包 + VLM GPU + OCR GPU，解压即用 |
 
 **3 步开始使用（无需编译、无需安装 Python 或 VC++ 运行库）：**
 
