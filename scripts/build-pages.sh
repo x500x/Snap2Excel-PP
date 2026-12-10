@@ -75,7 +75,10 @@ if [ "${FETCHED}" = "true" ]; then
       Snap2Excel-PP-cuda-vlm.zip Snap2Excel-PP-cuda-ocr.zip \
       Snap2Excel-PP-win64-cuda-full.zip Snap2Excel-PP-win64-cuda-full.7z; do
     size="$(asset_size "${name}")"
+    # HEAD on a missing asset can return a tiny error-page Content-Length (e.g. 9);
+    # skip those so a stale .zip name cannot shadow the real .7z asset.
     if [ -z "${size}" ] || [ "${size}" = "0" ]; then continue; fi
+    if [ "${size}" -lt 1024 ] && [ "${name}" != "update.json" ]; then continue; fi
     [ -n "${ASSETS_JSON}" ] && ASSETS_JSON="${ASSETS_JSON},"
     ASSETS_JSON="${ASSETS_JSON}
     { \"name\": \"${name}\", \"size\": ${size} }"
