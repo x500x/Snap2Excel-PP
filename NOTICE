@@ -1,0 +1,129 @@
+Snap2Excel-PP
+Copyright (c) 2026 the Snap2Excel-PP authors
+
+This product includes software developed by third parties. The notices below
+are provided in accordance with the terms of the respective licenses. Full
+license texts are in the LICENSE file and in the third_party/ directories
+named under each component.
+
+================================================================================
+MinerU
+================================================================================
+
+MinerU v4.4.1 (tag mineru-4.4.1-released)
+https://github.com/opendatalab/MinerU
+
+Copyright OpenDataLab (Shanghai Artificial Intelligence Laboratory) and
+contributors.
+
+Licensed under the MinerU Open Source License (Apache License 2.0 plus
+additional terms), reproduced in full in the LICENSE file.
+
+The following files are C++17 ports of MinerU source code, modified for
+Snap2Excel-PP:
+
+  src/mineru_table.h
+  src/mineru_table.cpp
+  src/mineru_vlm.h
+  src/mineru_vlm.cpp
+
+================================================================================
+PaddleOCR, Paddle Inference and PaddlePaddle
+================================================================================
+
+https://github.com/PaddlePaddle/PaddleOCR
+https://github.com/PaddlePaddle/Paddle
+
+Copyright (c) PaddlePaddle Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0.
+
+================================================================================
+OpenCV
+================================================================================
+
+OpenCV 5.0.0
+https://opencv.org
+
+Copyright (C) 2000-2015, Intel Corporation, all rights reserved.
+Copyright (C) 2009-2011, Willow Garage Inc., all rights reserved.
+Copyright (C) 2015, OpenCV Foundation, all rights reserved.
+
+Licensed under the Apache License, Version 2.0. Third-party component
+licenses are in third_party/opencv5_install/etc/licenses/.
+
+================================================================================
+PDFium
+================================================================================
+
+https://pdfium.googlesource.com/pdfium/
+
+Copyright 2014 The PDFium Authors.
+Original code copyright 2014 Foxit Software Inc.
+http://www.foxitsoftware.com
+
+Licensed under the BSD 3-Clause License. The full text and the licenses of
+bundled third-party components are in third_party/pdfium/licenses/.
+
+================================================================================
+llama.cpp / ggml
+================================================================================
+
+https://github.com/ggml-org/llama.cpp
+
+Copyright (c) 2023-2026 The ggml authors
+
+Licensed under the MIT License.
+
+================================================================================
+Clipper
+================================================================================
+
+Clipper 6.4.2
+http://www.angusj.com/delphi/clipper.php
+
+Copyright Angus Johnson 2010-2017
+
+Licensed under the Boost Software License, Version 1.0.
+
+================================================================================
+JSON for Modern C++ (nlohmann/json)
+================================================================================
+
+nlohmann/json 3.11.3
+https://github.com/nlohmann/json
+
+SPDX-FileCopyrightText: 2013-2023 Niels Lohmann
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License.
+
+================================================================================
+miniz
+================================================================================
+
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+
+Licensed under the MIT License. Full text: third_party/miniz/LICENSE.
+
+================================================================================
+microtar
+================================================================================
+
+Copyright (c) 2017 rxi
+
+Licensed under the MIT License. Full text: third_party/microtar/LICENSE.
+
+================================================================================
+Model weights
+================================================================================
+
+The model files used by Snap2Excel-PP are not part of this source repository.
+They are downloaded separately at runtime and remain subject to their own
+upstream licenses:
+
+  - MinerU2.5-Pro-1.2B (OpenDataLab)
+  - PP-OCR, PP-LCNet, SLANet_plus and RT-DETR-L models (PaddlePaddle)
+
+Refer to each model's distribution page for its license terms.

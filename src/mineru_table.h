@@ -1,3 +1,8 @@
+// Based on MinerU v4.4.1 (https://github.com/opendatalab/MinerU,
+// tag mineru-4.4.1-released). Ported to C++17 and modified for Snap2Excel-PP.
+// Licensed under the MinerU Open Source License (Apache License 2.0 with
+// additional terms); see the LICENSE and NOTICE files.
+
 #pragma once
 // C++17 port of MinerU's PP-OCR-based table recognition pipeline:
 //   - PaddleTable (SLANet_plus): TableMatch, adapt_slanet_plus, decode_logic_points

@@ -1,3 +1,8 @@
+// Based on MinerU v4.4.1 (https://github.com/opendatalab/MinerU,
+// tag mineru-4.4.1-released). Ported to C++17 and modified for Snap2Excel-PP.
+// Licensed under the MinerU Open Source License (Apache License 2.0 with
+// additional terms); see the LICENSE and NOTICE files.
+
 #pragma once
 // C++17 MinerU2.5-Pro-1.2B VLM table recognition backend for MinerU Standard / Advanced.
 //

@@ -1,6 +1,6 @@
 # Snap2Excel-PP
 
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.2.2%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![Release](https://img.shields.io/badge/Version-1.2.0-2ea44f) ![License](https://img.shields.io/badge/License-AGPL%20v3-blue)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6) ![C++](https://img.shields.io/badge/C%2B%2B-Win32%20%2F%20Direct2D-00599C) ![Paddle Inference](https://img.shields.io/badge/Paddle%20Inference-3.2.2%20FP32-2932E1) ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8) ![Release](https://img.shields.io/badge/Version-1.2.0-2ea44f) ![License](https://img.shields.io/badge/License-MinerU%20Open%20Source-blue)
 
 **Snap2Excel-PP** 是一款默认完全离线的 Windows 表格识别工具：把截图、照片、剪贴板或多页 PDF 里的表格，直接还原为可编辑的 Excel（`.xlsx`）。内置四档识别算法——默认的 **MinerU v4.4.1 C++ 移植**（PP-OCR + SLANet_plus TableMatch + 有线表结构重建）、与 PaddleX / PaddleOCR 逐单元格对齐的**自研流水线**，以及基于 **MinerU2.5-Pro-1.2B 视觉语言模型（VLM）** 的 Standard / Advanced 混合与全量模式。底层使用 Paddle Inference C++ 推理，**逐单元格**还原文字、合并单元格、列宽与行高；提供原生 Win32 + Direct2D 图形界面，同一个 `Snap2Excel-PP.exe` 也支持 `--image --run --export` 脚本化调用，运行时零 Python 依赖。
 
@@ -91,4 +91,4 @@
 
 ## 许可证
 
-本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）开源许可。
+本项目采用 [MinerU Open Source License](LICENSE)（Apache License 2.0 + MinerU 附加条款）开源许可。第三方组件的版权与许可声明见 [NOTICE](NOTICE)。
