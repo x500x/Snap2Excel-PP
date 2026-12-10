@@ -18,7 +18,9 @@
 
 #include <intrin.h>
 
+#include <atomic>
 #include <cstdio>
+#include <functional>
 #include <string>
 
 namespace tr {
@@ -74,7 +76,9 @@ inline HMODULE loadDllChecked(const wchar_t* path, DWORD* error, DWORD* exceptio
 
 // Returns an empty string when the local Paddle runtime is usable; otherwise a Chinese
 // message naming the failing component and the likely cause.
-inline std::wstring checkLocalRuntime() {
+inline std::wstring checkLocalRuntime(
+    const std::function<void(const std::wstring&)>& onLoadingDll = nullptr,
+    const std::atomic<bool>* cancel = nullptr) {
   const wchar_t* const kAvxMessage =
       L"当前 CPU 或虚拟机未启用 AVX 指令集，本地识别引擎无法运行。"
       L"请改用腾讯云表格识别；或在支持 AVX 的设备上运行"
@@ -95,6 +99,7 @@ inline std::wstring checkLocalRuntime() {
   };
   const std::wstring dir = moduleDir();
   for (const DllSpec& spec : kDlls) {
+    if (cancel && cancel->load()) return L"";
     const wchar_t* name = spec.name;
     const std::wstring path = dir.empty() ? std::wstring(name) : dir + L"\\" + name;
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -102,6 +107,7 @@ inline std::wstring checkLocalRuntime() {
       return std::wstring(L"程序目录缺少本地推理组件 ") + name +
              L"。请完整解压发布包（不要只复制 exe），或重新下载后再试。";
     }
+    if (onLoadingDll) onLoadingDll(name);
     DWORD error = 0;
     DWORD exception = 0;
     if (loadDllChecked(path.c_str(), &error, &exception) != nullptr) continue;

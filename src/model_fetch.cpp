@@ -52,9 +52,11 @@ bool fileSizeOf(const std::wstring& path, long long& out) {
   return true;
 }
 
-// Return lowercase hex sha256 of a file. ok=false if it cannot be hashed.
-std::string sha256Hex(const std::wstring& path, bool& ok) {
+// Return lowercase hex sha256 of a file. ok=false if it cannot be hashed or was cancelled.
+std::string sha256Hex(const std::wstring& path, bool& ok,
+                      const std::atomic<bool>* cancel = nullptr) {
   ok = false;
+  if (cancel && cancel->load()) return {};
   HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) return {};
@@ -68,7 +70,7 @@ std::string sha256Hex(const std::wstring& path, bool& ok) {
       DWORD read = 0;
       bool hashed = true;
       while (ReadFile(f, buf.data(), (DWORD)buf.size(), &read, nullptr) && read > 0) {
-        if (!CryptHashData(hash, buf.data(), read, 0)) {
+        if ((cancel && cancel->load()) || !CryptHashData(hash, buf.data(), read, 0)) {
           hashed = false;
           break;
         }
@@ -1704,8 +1706,14 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
     if (spec->size > 0 && fileSizeOf(tarPath, sz) && sz == spec->size) {
       haveTar = true;
       if (!spec->sha256.empty()) {
+        if (progress) progress(-1, L"正在校验本地缓存 " + label + L"…");
         bool ok = false;
-        if (!iequalsAscii(sha256Hex(tarPath, ok), spec->sha256) || !ok) {
+        const std::string h = sha256Hex(tarPath, ok, cancel);
+        if (cancel && cancel->load()) {
+          error = L"已取消";
+          return false;
+        }
+        if (!ok || !iequalsAscii(h, spec->sha256)) {
           DeleteFileW(tarPath.c_str());
           haveTar = false;
         }
@@ -1740,8 +1748,13 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
         const bool sizeOk = spec->size <= 0 || (fileSizeOf(tarPath, got) && got == spec->size);
         bool hashOk = true;
         if (sizeOk && !spec->sha256.empty()) {
+          if (progress) progress(-1, L"正在校验模型 " + label + L"…");
           bool hashed = false;
-          const std::string h = sha256Hex(tarPath, hashed);
+          const std::string h = sha256Hex(tarPath, hashed, cancel);
+          if (cancel && cancel->load()) {
+            error = L"已取消";
+            return false;
+          }
           hashOk = hashed && iequalsAscii(h, spec->sha256);
         }
         if (sizeOk && hashOk) break;
@@ -1816,13 +1829,16 @@ std::vector<std::wstring> buildVlmCandidateUrls(const std::vector<std::string>& 
   return out;
 }
 
-bool vlmFileVerified(const std::wstring& path, const VlmFileSpec& spec) {
+bool vlmFileVerified(const std::wstring& path, const VlmFileSpec& spec,
+                     const FetchProgress& progress, const std::wstring& label,
+                     const std::atomic<bool>* cancel) {
   long long sz = 0;
   if (!fileSizeOf(path, sz) || sz <= 0) return false;
   if (spec.size > 0 && sz != spec.size) return false;
   if (!spec.sha256.empty()) {
+    if (progress) progress(-1, L"正在校验本地模型 " + label + L"…");
     bool ok = false;
-    const std::string h = sha256Hex(path, ok);
+    const std::string h = sha256Hex(path, ok, cancel);
     if (!ok || !iequalsAscii(h, spec.sha256)) return false;
   }
   return true;
@@ -1868,7 +1884,11 @@ bool ensureVlmModels(const VlmCatalog& vlm, const std::wstring& modelsDir,
               : rawLabel;
 
       // Reuse already-installed verified file.
-      if (vlmFileVerified(finalPath, file)) continue;
+      if (vlmFileVerified(finalPath, file, progress, label, cancel)) continue;
+      if (cancel && cancel->load()) {
+        error = L"已取消";
+        return false;
+      }
 
       const std::vector<std::wstring> candidateUrls = buildVlmCandidateUrls(file.urls);
       bool fileOk = false;
@@ -1902,7 +1922,11 @@ bool ensureVlmModels(const VlmCatalog& vlm, const std::wstring& modelsDir,
         bool hashOk = true;
         if (sizeOk && !file.sha256.empty()) {
           bool hashed = false;
-          const std::string h = sha256Hex(stagePath, hashed);
+          const std::string h = sha256Hex(stagePath, hashed, cancel);
+          if (cancel && cancel->load()) {
+            error = L"已取消";
+            return false;
+          }
           hashOk = hashed && iequalsAscii(h, file.sha256);
         }
         if (sizeOk && hashOk) {

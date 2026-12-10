@@ -174,9 +174,12 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   // On CUDA GPU, avoid spawning up to 12 Predictor::Clone() workers or running OCR and
   // table branches simultaneously (both multiply VRAM usage and cause stream contention).
   // CPU mode keeps the full multi-core HardwareProfile concurrency untouched.
+  // Skip Paddle GPU probing for backends that never touch paddle_inference.dll so VLM and
+  // Tencent Cloud runs do not trigger delay-loading Paddle or initializing nvcuda.dll.
+  const bool needsPaddle = !dirs.useTencentOcr && !isMinerUVlmAlgorithm(dirs.tableAlgorithm);
   const bool useGpuRuntime =
-      (paddleDev == PaddleDevice::Gpu) ||
-      (paddleDev == PaddleDevice::Auto && paddleGpuAvailable(gpuId));
+      needsPaddle && ((paddleDev == PaddleDevice::Gpu) ||
+                      (paddleDev == PaddleDevice::Auto && paddleGpuAvailable(gpuId)));
   if (useGpuRuntime) {
     impl_->hwProfile.allowParallelBranches = false;
     impl_->hwProfile.recWorkers = 1;

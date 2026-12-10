@@ -4549,18 +4549,8 @@ void startRecognition() {
 
   if (g->worker.joinable()) g->worker.join();
   const std::wstring modelsDir = g->modelsDir;
-  g->worker = std::thread([dirs, image8, missingModels, modelsDir]() {
+  g->worker = std::thread([dirs, image8, missingModels, modelsDir, expectDownload]() {
     try {
-      // Check the local engine before downloading models: the DLL is delay-loaded, so
-      // this is its first load attempt and the only place the reason (no AVX, missing
-      // vcomp140.dll, policy-blocked DLL) can be reported as an ordinary error instead of
-      // a loader crash. Runs on the worker thread because loading ~190 MB of DLLs would
-      // otherwise freeze the window.
-      if (!dirs.useTencentOcr && !tr::isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
-        const std::wstring runtimeError = tr::checkLocalRuntime();
-        if (!runtimeError.empty()) throw std::runtime_error(wideToUtf8(runtimeError));
-      }
-
       auto postProgress = [](ProgressPhase phase, int pct, const std::wstring& stage) {
         auto* upd = new ProgressUpdate{pct, phase, stage};
         if (!PostMessageW(g->hwnd, WM_APP_PROGRESS, 0, (LPARAM)upd)) delete upd;
@@ -4572,12 +4562,31 @@ void startRecognition() {
         postProgress(ProgressPhase::Recognition, pct, stage);
       };
 
+      // Check the local engine before downloading models: the DLL is delay-loaded, so
+      // this is its first load attempt and the only place the reason (no AVX, missing
+      // vcomp140.dll, policy-blocked DLL) can be reported as an ordinary error instead of
+      // a loader crash. Runs on the worker thread because loading ~190 MB of DLLs would
+      // otherwise freeze the window.
+      if (!dirs.useTencentOcr && !tr::isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
+        const ProgressPhase initPhase =
+            expectDownload ? ProgressPhase::ModelDownload : ProgressPhase::Recognition;
+        postProgress(initPhase, -1, L"正在检查本地推理引擎…");
+        const std::wstring runtimeError = tr::checkLocalRuntime(
+            [&](const std::wstring& dllName) {
+              postProgress(initPhase, -1, L"正在加载本地推理引擎 (" + dllName + L")…");
+            },
+            &g->cancel);
+        if (g->cancel) throw tr::Cancelled();
+        if (!runtimeError.empty()) throw std::runtime_error(wideToUtf8(runtimeError));
+      }
+
       tr::ModelCatalog catalog;
       const bool haveCatalog = tr::loadModelCatalog(catalog);
 
       // Download the selected/required base models.
       if (!missingModels.empty()) {
         if (!haveCatalog) throw std::runtime_error("内置模型清单读取失败");
+        downloadProgress(-1, L"正在检查缺失模型…");
         std::wstring err;
         if (!tr::ensureModels(catalog, modelsDir, missingModels, downloadProgress, &g->cancel,
                               err)) {
@@ -4600,6 +4609,7 @@ void startRecognition() {
           tr::VlmOptions vlmProbe = dirs.vlm;
           std::string probeErr;
           if (tr::mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmProbe, probeErr)) return true;
+          downloadProgress(-1, L"正在检查 VLM 运行时与模型…");
           if (!tr::mineru::checkVlmRuntime(dirs.modelsRoot, dirs.vlm, error)) return false;
           if (!haveCatalog || catalog.vlm.sources.empty()) {
             error = "内置模型清单未配置 MinerU VLM 下载源";
