@@ -9,8 +9,8 @@
   "table_algorithms": [
     { "label": "自研算法", "value": "self" },
     { "label": "MinerU v4.4.1（推荐）", "value": "mineru", "default": true },
-    { "label": "MinerU Standard（VLM 混合）", "value": "mineru-standard" },
-    { "label": "MinerU Advanced（VLM 全量）", "value": "mineru-advanced" }
+    { "label": "MinerU2.5-Pro Standard（VLM 混合）", "value": "mineru-standard" },
+    { "label": "MinerU2.5-Pro Advanced（VLM 全量）", "value": "mineru-advanced" }
   ],
   "ocr_sources": [
     { "label": "本地模型（默认）", "value": "local", "default": true },

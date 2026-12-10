@@ -13,7 +13,7 @@
 如需离线、批量预下载，或给 CLI 使用，可运行：
 
 ```bat
-rem Paddle 本地模型（自研 / MinerU 基础版共用）
+rem Paddle 本地模型（自研 / MinerU v4.4.1 基础版共用）
 python tools\fetch_models.py
 
 rem llama.cpp 运行时 + MinerU2.5-Pro GGUF 权重（Standard / Advanced 需要）
@@ -163,7 +163,7 @@ Snap2Excel-PP-cli.exe a.png b.png --models models
   - `--enhance-color-rules`：**彩色表格线检测**——额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建；
   - `--enhance-watermark`：**水印去除**——识别前擦除覆盖在表格上的大面积半透明水印（如页脚「第 1 页」），避免水印被当成单元格文字；
   - `--enhance`：等价于同时开启以上全部 6 项增强。
-- **PDF 识别选项**（使用内置 PDFium 加载与高 DPI 渲染；电子版 PDF 在自研 / MinerU Standard 下直接读取文本层精确重建表格，MinerU 基础版 / Advanced 与扫描件走渲染 + OCR；默认开启跨页表格合并，适合银行流水明细）：
+- **PDF 识别选项**（使用内置 PDFium 加载与高 DPI 渲染；电子版 PDF 在自研 / MinerU Standard 下直接读取文本层精确重建表格，MinerU v4.4.1 基础版 / Advanced 与扫描件走渲染 + OCR；默认开启跨页表格合并，适合银行流水明细）：
   - `--pdf-pages <spec>`：指定 1-based 页码范围（如 `1-5,8`、`2-`，默认全部页面）；
   - `--pdf-password <pwd>`：加密 PDF 打开密码（也可通过环境变量 `SNAP2EXCEL_PDF_PASSWORD` 传入）；
   - `--pdf-dpi <72..400>`：页面渲染分辨率（默认 `200` DPI，兼顾密集流水字形清晰度与内存）；

@@ -54,7 +54,7 @@ Windows 10 1803+ / Windows 11 x64。程序**自带全部运行时依赖**（`pad
 | 无法读取 PDF：`<原因>` | 文件损坏、不是有效 PDF，或 PDFium 加载失败 | 用 PDF 阅读器确认文件可打开；必要时重新导出 |
 | PDF 页码范围无效：`<原因>` | 页码范围超出总页数或语法错误 | 使用 `1-3,5`、`2-` 这类 1-based 写法，并确认不超过总页数 |
 | MinerU VLM 模型不可用 / VLM 下载失败 | 未下载 MinerU2.5-Pro GGUF，或网络 / 磁盘空间不足 | 保持联网让程序自动下载，或运行 `python tools\fetch_llama.py --backend vulkan --download-model` |
-| 缺少 llama.cpp 运行时（llama.dll / mtmd.dll / ggml*.dll） | 发布包不完整，或只复制了 exe | 完整解压发布包（含 `llama\` 目录）；或改用自研 / MinerU 基础版 / 腾讯云 |
+| 缺少 llama.cpp 运行时（llama.dll / mtmd.dll / ggml*.dll） | 发布包不完整，或只复制了 exe | 完整解压发布包（含 `llama\` 目录）；或改用自研 / MinerU v4.4.1 基础版 / 腾讯云 |
 | 扫描件红章压字导致个别单元格不一致 | 红色业务章不透明覆盖交易文字，底层笔画已丢失 | 无法通过 OCR 恢复；保留原扫描件或向出具方索取电子版 |
 | 导出失败 / cannot write xlsx | 目标路径不可写、文件被 Excel/WPS 占用 | 关闭已打开的同名文件，或换保存位置 |
 | 当前 CPU 或虚拟机未启用 AVX 指令集… | 处理器无 AVX，或虚拟机 / 云桌面未开启 AVX 透传 | 换支持 AVX 的设备，或在虚拟化平台开启 AVX；也可改用腾讯云识别 |

@@ -2438,7 +2438,7 @@ void syncControlStates() {
       tl->tooltip = L"腾讯云模式由云端直接处理，不使用本地 PDF 文本层";
     } else if (!algoSupportsTextLayer) {
       tl->tooltip =
-          L"当前算法始终走渲染识别；切换为「自研」或「MinerU 标准版」时优先提取电子 PDF 文本层";
+          L"当前算法始终走渲染识别；切换为「自研」或「MinerU2.5-Pro 标准版」时优先提取电子 PDF 文本层";
     } else {
       tl->tooltip = L"电子版 PDF 优先直接提取原生文本层；关闭则强制渲染后 OCR";
     }
@@ -9080,13 +9080,13 @@ void onSelectComboItem(int comboIdx, int item) {
     saveHotkeySettings();
     if (g->tableAlgorithm == tr::TableAlgorithm::MinerU) {
       setInfoBar(InfoSeverity::Info,
-                 L"已切换至 MinerU Basic 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
+                 L"已切换至 MinerU v4.4.1 Basic 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
     } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerUStandard) {
       setInfoBar(InfoSeverity::Info,
-                 L"已切换至 MinerU Standard（电子 PDF 优先提取原生文本层表格，图片/扫描件走 VLM，支持 CPU/GPU）。");
+                 L"已切换至 MinerU2.5-Pro Standard（电子 PDF 优先提取原生文本层表格，图片/扫描件走 VLM，支持 CPU/GPU）。");
     } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerUAdvanced) {
       setInfoBar(InfoSeverity::Info,
-                 L"已切换至 MinerU Advanced（图片与 PDF 全部走 MinerU2.5-Pro VLM 端到端识别，支持 CPU/GPU）。");
+                 L"已切换至 MinerU2.5-Pro Advanced（图片与 PDF 全部走 VLM 端到端识别，支持 CPU/GPU）。");
     } else {
       setInfoBar(InfoSeverity::Info, L"已切换至自研算法（PP-OCR + 单元格检测 + 网格重建）。");
     }

@@ -61,7 +61,7 @@ python tools\verify_release_bundle.py --dir build
 
 > 发布包还必须包含 `pdfium.dll`（PDF 预览 / 渲染 / 文本层）与 llama.cpp 运行时（`ggml.dll`、`ggml-base.dll`、`libomp.dll`、`llama.dll`、`mtmd.dll` 及 `llama\` 后端插件目录，供 VLM 使用）。`verify_release_bundle.py` 目前只校验 Paddle 侧的 9 个核心二进制。
 
-## 2. 默认推荐模型组合（自研 / MinerU 基础版）
+## 2. 默认推荐模型组合（自研 / MinerU v4.4.1 基础版）
 
 以下组合经过逐单元格一致性验证，为自研算法默认配置（MinerU v4.4.1 复用同一套 PP-OCR / `SLANet_plus` 模型）：
 
@@ -85,7 +85,7 @@ rem 2. 在仓库根目录运行：
 python tools\verify_golden.py
 ```
 
-脚本会对 `verify\` 下的每张图片 / PDF 运行 CLI（固定 `--algorithm self`），把实际结果写到 `out\verify_actual\`，再与 `verify\<图片名>.xlsx` 逐单元格比对；MinerU 与 VLM 算法单独验收。
+脚本会对 `verify\` 下的每张图片 / PDF 运行 CLI（固定 `--algorithm self`），把实际结果写到 `out\verify_actual\`，再与 `verify\<图片名>.xlsx` 逐单元格比对；MinerU v4.4.1 与 VLM 算法单独验收。
 
 ```text
 skip (not strict): verify/bank_statement_complex_terminal_scan_2p.pdf — 扫描件无文本层且红章压字…
@@ -130,7 +130,7 @@ Snap2Excel-PP/
 │   ├── pdf_render.h/.cpp    # PDFium 加载、密码打开与高 DPI 页面渲染（预览 + 识别）
 │   ├── pdf_text.h/.cpp      # 电子版 PDF 原生文本层 → 表格（全角符号 / 换行 / 单元格定位）
 │   ├── pdf_merge.h          # 跨页续表合并、去重表头、过滤页码页脚、CellSpan 重锚定
-│   ├── mineru_table.h/.cpp  # MinerU PP-OCR 表格流水线 C++ 移植（TableMatch / TableRecover / 跨格切分）
+│   ├── mineru_table.h/.cpp  # MinerU v4.4.1 PP-OCR 表格流水线 C++ 移植（TableMatch / TableRecover / 跨格切分）
 │   ├── mineru_vlm.h/.cpp    # MinerU2.5-Pro VLM（llama.cpp / 远程 OpenAI 兼容服务）+ OTSL→HTML
 │   ├── recognizer.h/.cpp    # 可复用的端到端识别流水线（CLI 与 GUI 共用，含 PDF / 算法分派）
 │   ├── cloud_ocr.h/.cpp     # 可选云端 OCR（PaddleOCR AI Studio 异步任务 API）
@@ -188,7 +188,7 @@ Snap2Excel-PP/
 | RT-DETR 把上下相邻两格检测成一个跨行框 | token 结构规整且每格为 1×1 时，若某个检测框与两个以上网格格大半重叠，判定为误合并，改用结构模型 bbox 重建网格。 |
 | RT-DETR 在表格范围外多检出一行 | token 各行等宽时，按行中心 y 过滤到结构 bbox 纵向范围内，使检测行与 token 行一一对应，避免整行文字被挤进上一行。 |
 
-### 与 Python 版 PaddleX / MinerU 对齐时的 20 条关键实现细节
+### 与 Python 版 PaddleX / MinerU v4.4.1 对齐时的 20 条关键实现细节
 
 以下细节并非精度取舍，任何一处偏差均可能导致 C++ 与 Python 输出不一致：
 

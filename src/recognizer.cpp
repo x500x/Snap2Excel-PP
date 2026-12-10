@@ -964,7 +964,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
       CloudOcr cloudOcr(dirs.cloudToken, dirs.cloudModel);
       ocrBoxes = cloudOcr.run(bgr, ocrReport, cancel);
     } else {
-      ocrReport(8, L"正在检测文本区域（MinerU）…");
+      ocrReport(8, L"正在检测文本区域（MinerU v4.4.1）…");
       if (!ocr)
         ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                             engineOpts.rec, hwProfile.recWorkers,
@@ -996,7 +996,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   // Table branch: PP-LCNet table classifier + SLANet_plus structure recognition.
   // Unlike the self-developed pipeline, MinerU does not require RT-DETR cell detectors.
   auto runTableBranch = [&](const std::function<void(int, const std::wstring&)>& tblReport) {
-    tblReport(56, L"正在判断表格类型（MinerU）…");
+    tblReport(56, L"正在判断表格类型（MinerU v4.4.1）…");
     if (!cls) {
       StageTimer lt("load_cls");
       cls = std::make_unique<ClsModel>(dirs.tableCls, engineOpts.cls);
@@ -1010,7 +1010,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     if (!reuseModels) cls.reset();
     checkBranch();
 
-    tblReport(72, L"正在解析表格结构（MinerU SLANet）…");
+    tblReport(72, L"正在解析表格结构（MinerU v4.4.1 SLANet）…");
     if (!structure) {
       StageTimer lt("load_struct");
       structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
@@ -1072,7 +1072,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     checkCancel(cancel);
   }
 
-  report(88, L"正在执行 MinerU 表格匹配…");
+  report(88, L"正在执行 MinerU v4.4.1 表格匹配…");
   std::vector<mineru::OcrItem> ocrItems = mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
 
   // Stage 1: MinerU PaddleTable (SLANet_plus TableMatch) — base wireless result.
@@ -1093,7 +1093,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   const bool tryWired = (tableCls == "wired_table") ||
                         (tableCls == "wireless_table" && clsScore < 0.9);
   if (tryWired) {
-    report(93, L"正在执行 MinerU 有线表重建…");
+    report(93, L"正在执行 MinerU v4.4.1 有线表重建…");
     mineru::BlankCellRecFn blankRecFn;
     if (!dirs.useCloudOcr && !dirs.rec.empty()) {
       blankRecFn = [&](const std::vector<cv::Mat>& crops) {
@@ -1161,7 +1161,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
         if (cancel && cancel->load()) throw Cancelled();
         throw std::runtime_error(err.empty() ? "MinerU VLM 模型不可用" : err);
       }
-      if (progress) progress(5, L"正在加载 MinerU VLM 模型…");
+      if (progress) progress(5, L"正在加载 MinerU2.5-Pro VLM 模型…");
     }
   }
 
