@@ -224,6 +224,12 @@ class OcrPipeline {
 
   void setRefine(bool refine) { refine_ = refine; }
 
+  // True for images so tall that DB detection must run on horizontal bands (see
+  // detectTextPolys). Callers also use this to enable rule-based table recovery.
+  static bool isExtremeTall(int rows, int cols) {
+    return rows >= 3000 && (double)rows >= 3.0 * (double)cols;
+  }
+
   struct RunOptions {
     bool isPdfPage = false;         // PDF-tuned det resolution, zero-blur crop, blank skip & parallel refinement
     int pdfDetLimit = 1600;         // DB det long-side limit for cropped PDF pages
@@ -265,12 +271,11 @@ class OcrPipeline {
       std::vector<double> scores;
       {
         StageTimer rt("run_det");
-        polys = det_->run(bgr, &scores);
+        polys = detectTextPolys(bgr, cancel, refinePolys, &scores);
       }
       if (!reuseModels_) det_.reset();
     }
     if (cancel && cancel->load()) return {};
-    if (refinePolys) polys = refinePolys(bgr, polys);
     polys = sortQuadBoxes(polys);
 
     // Compute median text box height to protect narrow single-glyph cells from false
@@ -453,6 +458,59 @@ class OcrPipeline {
   }
 
  private:
+  // DB detection resizes the long side to limitSideLen, so an extreme-aspect image
+  // (e.g. an 11k-px scrolling screenshot) collapses to ~200 px wide and every glyph
+  // disappears before detection. For such images detection runs on full-width bands;
+  // each band's long side stays near the image width (0.8-0.9 scale), and the polygons
+  // are translated back to full-image coordinates so every downstream stage is unchanged.
+  static constexpr int kDetTileCoreHeight = 1024;  // rows owned by one band
+  static constexpr int kDetTilePad = 256;          // context above/below the core
+
+  // Returns DB polygons in full-image coordinates. `refinePolys` runs on the image the
+  // polygons were detected on, before the band offset is added.
+  std::vector<std::vector<cv::Point>> detectTextPolys(
+      const cv::Mat& bgr, const std::atomic<bool>* cancel,
+      const PolyRefiner& refinePolys, std::vector<double>* scores) {
+    if (!isExtremeTall(bgr.rows, bgr.cols)) {
+      std::vector<std::vector<cv::Point>> out = det_->run(bgr, scores);
+      if (cancel && cancel->load()) return {};
+      if (refinePolys) out = refinePolys(bgr, out);
+      return out;
+    }
+
+    const int H = bgr.rows;
+    // splitPolygonsAtGridRules returns early when the image's long side is <= 1600, so
+    // narrow tall images keep the old whole-image refine to preserve behavior.
+    const bool refinePerBand = bgr.cols > 1600;
+    std::vector<std::vector<cv::Point>> out;
+    for (int coreTop = 0; coreTop < H; coreTop += kDetTileCoreHeight) {
+      if (cancel && cancel->load()) return {};
+      const int coreBot = std::min(H, coreTop + kDetTileCoreHeight);
+      const int bandTop = std::max(0, coreTop - kDetTilePad);
+      const int bandBot = std::min(H, coreBot + kDetTilePad);
+      const cv::Mat band = bgr.rowRange(bandTop, bandBot);
+      std::vector<double> bandScores;
+      std::vector<std::vector<cv::Point>> bp = det_->run(band, &bandScores);
+      if (refinePerBand && refinePolys) bp = refinePolys(band, bp);
+      for (auto& poly : bp) {
+        if (poly.empty()) continue;
+        int yMin = poly[0].y, yMax = poly[0].y;
+        for (const auto& p : poly) {
+          yMin = std::min(yMin, p.y);
+          yMax = std::max(yMax, p.y);
+        }
+        // Core intervals partition [0,H), so a centre-in-core test assigns every text
+        // line to exactly one band and drops duplicate detections from the padded seams.
+        const double cy = (double)bandTop + (yMin + yMax) * 0.5;
+        if (cy < (double)coreTop || cy >= (double)coreBot) continue;
+        for (auto& p : poly) p.y += bandTop;
+        out.push_back(std::move(poly));
+      }
+    }
+    if (!refinePerBand && refinePolys) out = refinePolys(bgr, out);
+    return out;
+  }
+
   std::string detDir_;
   std::string recDir_;
   bool reuseModels_ = false;

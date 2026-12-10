@@ -1287,13 +1287,18 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         ocrOpt.pdfDetLimit =
             hwProfile.lowMemory ? 1280 : (hwProfile.highMemory ? 1920 : 1600);
       }
-      ocrBoxes = ocr->run(bgr, onRecProgress, cancel,
-                          [colorRules, gridSens](const cv::Mat& img,
-                                                 const std::vector<std::vector<cv::Point>>& polys) {
-                            return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules,
-                                                                          gridSens);
-                          },
-                          ocrOpt);
+      // Grid-rule splitting repairs text lines that a downscaled detection merged across
+      // a column rule. Extreme-aspect images are now detected on bands at ~0.85 scale, so
+      // their lines are already clean; splitting them only fragments the text and hurts
+      // the rule-based recovery below. Skip it there.
+      OcrPipeline::PolyRefiner splitAtRules;
+      if (!OcrPipeline::isExtremeTall(bgr.rows, bgr.cols)) {
+        splitAtRules = [colorRules, gridSens](const cv::Mat& img,
+                                              const std::vector<std::vector<cv::Point>>& polys) {
+          return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules, gridSens);
+        };
+      }
+      ocrBoxes = ocr->run(bgr, onRecProgress, cancel, splitAtRules, ocrOpt);
       if (!reuseModels) ocr.reset();
     }
   };
@@ -1554,6 +1559,61 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
                                           &wirelessRebuilt)) {
         result = std::move(wirelessRebuilt);
+      }
+    }
+
+    // Extreme-aspect screenshots: the SLANet token grid collapses on the full image, so
+    // the layers above either under-segment or fall back to one row per OCR text line.
+    // MinerU's image-rule recovery builds the grid from the table's own rules at full
+    // resolution and groups those lines into real cells. Reuse it as a fallback, and
+    // accept only when it groups rows without losing recognised text.
+    if (OcrPipeline::isExtremeTall(bgr.rows, bgr.cols)) {
+      const std::vector<mineru::OcrItem> ocrItems =
+          mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
+      // Re-recognize empty cells from their pixels, as MinerU does; tiled OCR can miss a
+      // small glyph whose box fell between bands, and the cell crop still has it.
+      mineru::BlankCellRecFn blankRecFn;
+      if (!dirs.useCloudOcr && !dirs.rec.empty()) {
+        blankRecFn = [&](const std::vector<cv::Mat>& crops) {
+          if (!ocr)
+            ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels,
+                                                engineOpts.det, engineOpts.rec,
+                                                hwProfile.recWorkers,
+                                                hwProfile.detHighResLimit,
+                                                dirs.enhance.refineLowConf);
+          auto res = ocr->recognizeCrops(crops, cancel);
+          if (!reuseModels) ocr.reset();
+          return res;
+        };
+      }
+      const mineru::WiredTableOutput wiredOut =
+          mineru::runWiredTableRecognition(bgr, ocrItems, dirs.enhance.colorRules,
+                                           dirs.gridSensitivity, blankRecFn);
+      checkCancel(cancel);
+      if (!wiredOut.predHtml.empty()) {
+        std::vector<mineru::Rect4> rects;
+        rects.reserve(wiredOut.cellPolygons.size());
+        for (const auto& poly : wiredOut.cellPolygons) {
+          double x0 = std::min({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
+          double y0 = std::min({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
+          double x1 = std::max({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
+          double y1 = std::max({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
+          rects.push_back({x0, y0, x1, y1});
+        }
+        TableResult recovered = mineru::buildTableResultFromHtml(
+            wiredOut.predHtml, wiredOut.logicPoints, rects, "wired_table");
+        const int selfRows = (int)result.grid.size();
+        const int recoveredRows = (int)recovered.grid.size();
+        const int recoveredCols =
+            recovered.grid.empty() ? 0 : (int)recovered.grid[0].size();
+        const bool groupedRows = recoveredRows > 0 && recoveredRows < selfRows;
+        const bool selfUnderSegmented = selfRows < (int)(ocrRows * 0.85);
+        const bool keepsText =
+            wired_detail::textCharCount(recovered.grid) >=
+            (int)(wired_detail::textCharCount(result.grid) * 0.90);
+        if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented) && keepsText) {
+          result = std::move(recovered);
+        }
       }
     }
   }
