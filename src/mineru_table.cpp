@@ -1106,9 +1106,52 @@ std::vector<Poly4x2> extractWiredCellPolygons(const cv::Mat& bgr, bool colorRule
     for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
     for (int x = xFirst; x <= xLast; ++x) colKeep[(size_t)x] = colProj[(size_t)x] >= colThresh;
 
-    const std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProj, rowKeep, 6);
     const std::vector<int> xs = wired_detail::clusterProjectionPeaks(colProj, colKeep, 8);
-    if (ys.size() < 3 || xs.size() < 3) return {};
+    if (xs.size() < 3) return {};
+
+    // A merged cell (e.g. a person's gender/age spanning several stacked award rows)
+    // leaves a horizontal rule only inside the award column, so the full-width projection
+    // drops it and those sub-rows collapse into one. Add every row that spans most of a
+    // single column band as a boundary candidate; the DSU below keeps it where the line
+    // exists and merges across it where it does not.
+    std::vector<int> rowProjForCluster = rowProj;
+    std::vector<char> rowKeepAll = rowKeep;
+    std::vector<int> bandCount((size_t)h, 0);
+    for (size_t ci = 0; ci + 1 < xs.size(); ++ci) {
+      const int x0 = xs[ci], x1 = xs[ci + 1];
+      const int bandW = x1 - x0;
+      if (bandW < 24) continue;
+      // A real partial rule spans the whole band; character strokes do not.
+      const int need = static_cast<int>(bandW * 0.9);
+      for (int y = yFirst; y <= yLast; ++y) {
+        const uchar* p = hMask.ptr<uchar>(y);
+        int count = 0;
+        for (int x = x0; x < x1; ++x) count += p[x] ? 1 : 0;
+        bandCount[(size_t)y] = count;
+      }
+      // Tolerate 1-2 px of anti-aliasing/slant by looking at adjacent rows.
+      for (int y = yFirst; y <= yLast; ++y) {
+        const int best = std::max({bandCount[(size_t)y],
+                                   y > yFirst ? bandCount[(size_t)y - 1] : 0,
+                                   y < yLast ? bandCount[(size_t)y + 1] : 0});
+        if (best >= need) {
+          rowKeepAll[(size_t)y] = 1;
+          if (rowProjForCluster[(size_t)y] < 1) rowProjForCluster[(size_t)y] = 1;
+        }
+      }
+    }
+    std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProjForCluster, rowKeepAll, 6);
+    if (ys.size() < 3) return {};
+    // The bottom rule can sit on the image edge and be missed by line extraction,
+    // dropping the last row. Extend to the image edge when the last line is within one
+    // row pitch of it; an empty margin row is later trimmed as a noise edge.
+    {
+      std::vector<int> gaps;
+      for (size_t i = 1; i < ys.size(); ++i) gaps.push_back(ys[i] - ys[i - 1]);
+      std::sort(gaps.begin(), gaps.end());
+      const int medGap = gaps.empty() ? 0 : gaps[gaps.size() / 2];
+      if (ys.back() < h - 1 && h - 1 - ys.back() <= std::max(8, medGap)) ys.push_back(h - 1);
+    }
 
     const int R = static_cast<int>(ys.size()) - 1;
     const int C = static_cast<int>(xs.size()) - 1;
@@ -1126,10 +1169,20 @@ std::vector<Poly4x2> extractWiredCellPolygons(const cv::Mat& bgr, bool colorRule
           if (cov < kMergeEdgeThresh) dsu.unite(r * C + c, r * C + (c + 1));
         }
         if (r + 1 < R) {
-          const double cov = wired_detail::borderCoverage(
-              hMask, gray, false, xs[(size_t)c], ys[(size_t)r + 1],
-              xs[(size_t)c + 1] - xs[(size_t)c], kEdgeGrad);
-          if (cov < kMergeEdgeThresh) dsu.unite(r * C + c, (r + 1) * C + c);
+          // Use the actual rule segment instead of raw mask coverage: a text line or
+          // watermark crossing a wide column can look like a border to borderCoverage
+          // and wrongly split a merged cell. A real rule spans most of the band.
+          const int y = ys[(size_t)r + 1];
+          const int x0 = xs[(size_t)c], x1 = xs[(size_t)c + 1];
+          const int need = std::max(3, static_cast<int>((x1 - x0) * 0.6));
+          bool line = false;
+          for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1) && !line; ++yy) {
+            const uchar* p = hMask.ptr<uchar>(yy);
+            int count = 0;
+            for (int x = x0; x < x1; ++x) count += p[x] ? 1 : 0;
+            line = count >= need;
+          }
+          if (!line) dsu.unite(r * C + c, (r + 1) * C + c);
         }
       }
     }
