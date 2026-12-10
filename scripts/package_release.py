@@ -202,9 +202,14 @@ def main() -> int:
     write_zip(STAGE, MAIN_ZIP, STAGE_NAME)
 
     # VLM CUDA overlay (built directly from the llama CUDA release).
+    llama_cuda = args.llama_cuda_dir
+    for name in VLM_CUDA:
+        if not (llama_cuda / name).is_file():
+            print(f"[X] missing llama CUDA DLL: {llama_cuda / name}", file=sys.stderr)
+            return 1
     write_zip_files(
         VLM_ZIP,
-        [(BUILD / "llama" / name, f"llama/{name}") for name in VLM_CUDA],
+        [(llama_cuda / name, f"llama/{name}") for name in VLM_CUDA],
     )
     append_text(VLM_ZIP, "README-CUDA-VLM.txt", VLM_README)
 
@@ -214,7 +219,6 @@ def main() -> int:
     else:
         gpu_lib = args.paddle_gpu_lib
         cuda_runtime = args.cuda_runtime
-        llama_cuda = args.llama_cuda_dir
         for name in GPU_PADDLE:
             if not (gpu_lib / name).is_file():
                 print(f"[X] missing CUDA Paddle DLL: {gpu_lib / name}", file=sys.stderr)

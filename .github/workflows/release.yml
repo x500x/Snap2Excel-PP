@@ -167,9 +167,11 @@ jobs:
             if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
             & $seven x $zip "-o$tmp" -y | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "7z extract failed" }
-            $src = Join-Path $tmp "Snap2Excel-PP-$env:VERSION-cuda-full"
-            & $seven a -t7z -mx=6 "build/release/Snap2Excel-PP-win64-cuda-full.7z" "$src" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "7z compression failed" }
+            Push-Location $tmp
+            & $seven a -t7z -mx=6 "..\Snap2Excel-PP-win64-cuda-full.7z" "Snap2Excel-PP-$env:VERSION-cuda-full" | Out-Null
+            $rc = $LASTEXITCODE
+            Pop-Location
+            if ($rc -ne 0) { throw "7z compression failed" }
             Remove-Item -Recurse -Force $tmp
             Remove-Item $zip
             $sums = "build/release/SHA256SUMS.txt"
