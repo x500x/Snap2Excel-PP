@@ -6,7 +6,10 @@ Outputs (under build/release/):
   Snap2Excel-PP-cuda-vlm.zip           CUDA overlay for the VLM backend
   Snap2Excel-PP-cuda-ocr.zip           CUDA overlay for Paddle OCR (GPU Paddle + CUDA/cuDNN)
   Snap2Excel-PP-win64-cuda-full.zip    complete bundle (main + both CUDA backends)
-  update.json                          self-update manifest (main zip only)
+  Snap2Excel-PP-diff-<from>-to-<ver>-<variant>.zip
+                                       optional per-variant differential update zips
+                                       (when --prev-release-dir is supplied)
+  update.json                          self-update manifest (multi-variant + diffs)
   config.json / models.json            manifests fetched by the GUI
   SHA256SUMS.txt                       checksums for all release assets
 
@@ -18,7 +21,8 @@ Usage:
     python scripts/package_release.py \
         --paddle-gpu-lib out/cuda_paddle/extract/paddle/lib \
         --cuda-runtime out/cuda_paddle/runtime \
-        --llama-cuda-dir build/llama-cuda
+        --llama-cuda-dir build/llama-cuda \
+        --prev-release-dir build/prev-release
 """
 import argparse
 import hashlib
@@ -30,6 +34,11 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_diff
+
 BUILD = ROOT / "build"
 RELEASE = BUILD / "release"
 VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.2.0")
@@ -52,6 +61,13 @@ MSVC = ["MSVCP140.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"]
 VLM_CUDA = ["ggml-cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
 GPU_PADDLE = ["paddle_inference.dll", "phi.dll", "common.dll", "mkldnn.dll",
               "mklml.dll", "libiomp5md.dll"]
+
+VARIANT_LABELS = {
+    "win64": "标准版 (CPU + Vulkan)",
+    "cuda-vlm": "CUDA VLM 加速版",
+    "cuda-ocr": "CUDA OCR 加速版",
+    "cuda-full": "完整 CUDA 版",
+}
 
 VLM_README = f"""Snap2Excel-PP CUDA VLM 加速包 {VERSION}
 ===========================================
@@ -188,6 +204,10 @@ def main() -> int:
     ap.add_argument("--llama-cuda-dir", type=Path, default=BUILD / "llama-cuda")
     ap.add_argument("--skip-cuda", action="store_true",
                     help="Only build the main + VLM assets (no CUDA OCR/full).")
+    ap.add_argument("--prev-release-dir", type=Path, default=None,
+                    help="Optional directory holding previous release zips for diff generation.")
+    ap.add_argument("--prev-version", default="",
+                    help="Override previous version string when --prev-release-dir is used.")
     args = ap.parse_args()
 
     if not (BUILD / "Snap2Excel-PP.exe").is_file():
@@ -201,6 +221,14 @@ def main() -> int:
     build_main(STAGE)
     write_zip(STAGE, MAIN_ZIP, STAGE_NAME)
 
+    # Track current release file trees per variant (lazy FileSource, zero extra disk copy).
+    win64_tree = {
+        path.relative_to(STAGE).as_posix(): build_diff.FileSource(path=path)
+        for path in sorted(STAGE.rglob("*"))
+        if path.is_file()
+    }
+    curr_trees = {"win64": win64_tree}
+
     # VLM CUDA overlay (built directly from the llama CUDA release).
     llama_cuda = args.llama_cuda_dir
     for name in VLM_CUDA:
@@ -212,6 +240,13 @@ def main() -> int:
         [(llama_cuda / name, f"llama/{name}") for name in VLM_CUDA],
     )
     append_text(VLM_ZIP, "README-CUDA-VLM.txt", VLM_README)
+
+    vlm_overlay = {f"llama/{name}": build_diff.FileSource(path=llama_cuda / name)
+                   for name in VLM_CUDA}
+    vlm_overlay["README-CUDA-VLM.txt"] = build_diff.FileSource(raw=VLM_README.encode("utf-8"))
+    cuda_vlm_tree = dict(win64_tree)
+    cuda_vlm_tree.update(vlm_overlay)
+    curr_trees["cuda-vlm"] = cuda_vlm_tree
 
     # CUDA OCR overlay + full package.
     if args.skip_cuda:
@@ -237,6 +272,19 @@ def main() -> int:
         write_zip_files(OCR_ZIP, ocr_entries)
         append_text(OCR_ZIP, "README-CUDA-OCR.txt", OCR_README)
 
+        ocr_overlay = {name: build_diff.FileSource(path=gpu_lib / name) for name in GPU_PADDLE}
+        for dll in cuda_dlls:
+            ocr_overlay[dll.name] = build_diff.FileSource(path=dll)
+        ocr_overlay["README-CUDA-OCR.txt"] = build_diff.FileSource(raw=OCR_README.encode("utf-8"))
+
+        cuda_ocr_tree = dict(win64_tree)
+        cuda_ocr_tree.update(ocr_overlay)
+        curr_trees["cuda-ocr"] = cuda_ocr_tree
+
+        cuda_full_tree = dict(cuda_ocr_tree)
+        cuda_full_tree.update(vlm_overlay)
+        curr_trees["cuda-full"] = cuda_full_tree
+
         # Full bundle: main stage + GPU Paddle + CUDA/cuDNN + VLM CUDA. Build the
         # archive directly so we never duplicate ~4 GB on disk.
         replaced = set(GPU_PADDLE)
@@ -252,15 +300,86 @@ def main() -> int:
         write_zip_files(FULL_ZIP, full_entries)
         append_text(FULL_ZIP, f"{STAGE_NAME}-cuda-full/README-CUDA-FULL.txt", FULL_README)
 
-    # Manifests and release notes.
+    # Modular package metadata for multi-variant full fallback updates.
+    packages = {
+        "win64": {
+            "zip": MAIN_ZIP.name,
+            "sha256": sha256(MAIN_ZIP),
+            "size": MAIN_ZIP.stat().st_size,
+        },
+        "cuda-vlm": {
+            "zip": VLM_ZIP.name,
+            "sha256": sha256(VLM_ZIP),
+            "size": VLM_ZIP.stat().st_size,
+        },
+    }
+    if not args.skip_cuda:
+        packages["cuda-ocr"] = {
+            "zip": OCR_ZIP.name,
+            "sha256": sha256(OCR_ZIP),
+            "size": OCR_ZIP.stat().st_size,
+        }
+
+    variant_pkg_order = {
+        "win64": ["win64"],
+        "cuda-vlm": ["win64", "cuda-vlm"],
+    }
+    if not args.skip_cuda:
+        variant_pkg_order["cuda-ocr"] = ["win64", "cuda-ocr"]
+        variant_pkg_order["cuda-full"] = ["win64", "cuda-ocr", "cuda-vlm"]
+
+    # Clean up any stale diff zips from earlier local runs.
+    for old_diff in RELEASE.glob("Snap2Excel-PP-diff-*.zip"):
+        old_diff.unlink()
+
+    # Optional differential packages against the previous release.
+    diff_assets = []
+    variant_diffs = {k: [] for k in variant_pkg_order}
+    if args.prev_release_dir and args.prev_release_dir.is_dir():
+        prev_ver = args.prev_version or build_diff.infer_version_from_release_dir(
+            args.prev_release_dir) or ""
+        if prev_ver and prev_ver != VERSION:
+            prev_trees = build_diff.load_variant_trees_from_release_dir(args.prev_release_dir)
+            for variant, pkg_ids in variant_pkg_order.items():
+                if variant not in prev_trees or variant not in curr_trees:
+                    continue
+                full_limit = sum(packages[pid]["size"] for pid in pkg_ids)
+                diff_zip = RELEASE / f"Snap2Excel-PP-diff-{prev_ver}-to-{VERSION}-{variant}.zip"
+                diff_info = build_diff.build_variant_diff(
+                    prev_ver, VERSION, variant,
+                    prev_trees[variant], curr_trees[variant],
+                    diff_zip, full_size_limit=full_limit,
+                )
+                if diff_info:
+                    variant_diffs[variant].append(diff_info)
+                    diff_assets.append(diff_info["zip"])
+                    print(f"[diff] {diff_info['zip']} ({diff_info['size']/1e6:.2f} MB vs "
+                          f"{full_limit/1e6:.1f} MB full)")
+        else:
+            print(f"[i] skipping diff generation (prev_version={prev_ver!r}, current={VERSION!r})")
+
+    variants = {}
+    for variant, pkg_ids in variant_pkg_order.items():
+        variants[variant] = {
+            "label": VARIANT_LABELS[variant],
+            "packages": pkg_ids,
+            "diffs": variant_diffs[variant],
+        }
+
+    # Manifests and release notes. Keep top-level version/zip/sha256 first so legacy
+    # clients and scripts/build-pages.sh's sed helper continue to read them directly.
     for name in ("config.json", "models.json"):
         shutil.copy2(ROOT / "resources" / name, RELEASE / name)
     if (ROOT / "RELEASE_NOTES.md").is_file():
         shutil.copy2(ROOT / "RELEASE_NOTES.md", RELEASE / "RELEASE_NOTES.md")
     update = {
         "version": VERSION,
+        "tag": f"v{VERSION}",
         "zip": MAIN_ZIP.name,
-        "sha256": sha256(MAIN_ZIP),
+        "sha256": packages["win64"]["sha256"],
+        "size": packages["win64"]["size"],
+        "packages": packages,
+        "variants": variants,
     }
     (RELEASE / "update.json").write_text(
         json.dumps(update, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -268,13 +387,14 @@ def main() -> int:
     assets = [MAIN_ZIP.name, VLM_ZIP.name]
     if not args.skip_cuda:
         assets += [OCR_ZIP.name, FULL_ZIP.name]
+    assets += diff_assets
     assets += ["update.json", "config.json", "models.json"]
     sums = [f"{sha256(RELEASE / name)}  {name}" for name in assets]
     (RELEASE / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
     for name in assets:
         p = RELEASE / name
-        print(f"{name:45s} {p.stat().st_size/1e6:9.1f} MB")
+        print(f"{name:55s} {p.stat().st_size/1e6:9.1f} MB")
     print(f"stage: {STAGE}")
     return 0
 

@@ -144,15 +144,37 @@ jobs:
         shell: cmd
         run: python scripts\fetch_cuda_ocr.py
 
+      - name: Fetch previous release for differential packages
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PREV_TAG="$(gh release list --exclude-drafts --exclude-pre-releases --limit 10 --json tagName --jq "[.[] | select(.tagName != \"$TAG\")][0].tagName // empty")"
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous published release found; skipping differential packages."
+            exit 0
+          fi
+          echo "Previous release tag: $PREV_TAG"
+          mkdir -p build/prev-release
+          for asset in update.json Snap2Excel-PP-win64.zip Snap2Excel-PP-cuda-vlm.zip Snap2Excel-PP-cuda-ocr.zip; do
+            gh release download "$PREV_TAG" --pattern "$asset" --dir build/prev-release || true
+          done
+          ls -lh build/prev-release || true
+
       - name: Package release assets
         shell: cmd
         env:
           SNAP2EXCEL_VERSION: ${{ env.VERSION }}
         run: |
+          set "DIFF_ARGS="
+          if exist build\prev-release\Snap2Excel-PP-win64.zip set "DIFF_ARGS=--prev-release-dir build\prev-release"
           python scripts\package_release.py ^
             --paddle-gpu-lib out\cuda_paddle\paddle-gpu-lib ^
             --cuda-runtime out\cuda_paddle\runtime ^
-            --llama-cuda-dir build\llama-cuda
+            --llama-cuda-dir build\llama-cuda %DIFF_ARGS%
+          if errorlevel 1 exit /b 1
+          if exist build\prev-release rmdir /s /q build\prev-release
 
       - name: Select full bundle format
         shell: pwsh
@@ -198,20 +220,45 @@ jobs:
             echo "::warning::verify/ is gitignored; run tools/verify_golden.py locally before publishing."
           fi
 
+      - name: Collect release file list
+        id: release-files
+        shell: bash
+        run: |
+          {
+            echo "artifact_files<<EOF"
+            echo "build/release/Snap2Excel-PP-win64.zip"
+            echo "build/release/Snap2Excel-PP-cuda-vlm.zip"
+            echo "build/release/Snap2Excel-PP-cuda-ocr.zip"
+            for f in build/release/Snap2Excel-PP-diff-*.zip; do
+              [ -f "$f" ] && echo "$f"
+            done
+            echo "build/release/update.json"
+            echo "build/release/config.json"
+            echo "build/release/models.json"
+            echo "build/release/SHA256SUMS.txt"
+            echo "build/release/RELEASE_NOTES.md"
+            echo "EOF"
+            echo "gh_files<<EOF"
+            echo "build/release/Snap2Excel-PP-win64.zip"
+            echo "build/release/Snap2Excel-PP-cuda-vlm.zip"
+            echo "build/release/Snap2Excel-PP-cuda-ocr.zip"
+            echo "build/release/${FULL_ASSET}"
+            for f in build/release/Snap2Excel-PP-diff-*.zip; do
+              [ -f "$f" ] && echo "$f"
+            done
+            echo "build/release/update.json"
+            echo "build/release/config.json"
+            echo "build/release/models.json"
+            echo "build/release/SHA256SUMS.txt"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Upload release assets
         uses: actions/upload-artifact@v4
         with:
           name: Snap2Excel-PP-${{ env.VERSION }}-assets
           if-no-files-found: error
-          path: |
-            build/release/Snap2Excel-PP-win64.zip
-            build/release/Snap2Excel-PP-cuda-vlm.zip
-            build/release/Snap2Excel-PP-cuda-ocr.zip
-            build/release/update.json
-            build/release/config.json
-            build/release/models.json
-            build/release/SHA256SUMS.txt
-            build/release/RELEASE_NOTES.md
+          path: ${{ steps.release-files.outputs.artifact_files }}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -223,15 +270,7 @@ jobs:
           draft: ${{ env.DRAFT == 'true' }}
           prerelease: false
           fail_on_unmatched_files: true
-          files: |
-            build/release/Snap2Excel-PP-win64.zip
-            build/release/Snap2Excel-PP-cuda-vlm.zip
-            build/release/Snap2Excel-PP-cuda-ocr.zip
-            build/release/${{ env.FULL_ASSET }}
-            build/release/update.json
-            build/release/config.json
-            build/release/models.json
-            build/release/SHA256SUMS.txt
+          files: ${{ steps.release-files.outputs.gh_files }}
 
       # Releases created with GITHUB_TOKEN do not emit a workflow-triggering
       # "release: published" event, so refresh both sites explicitly.

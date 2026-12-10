@@ -110,28 +110,85 @@ bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
                              const std::wstring& dir, const std::atomic<bool>* cancel,
                              bool& updated, std::wstring& error);
 
+// Distribution variants produced by scripts/package_release.py.
+enum class PackageVariant {
+  Win64,     // standard CPU + Vulkan bundle
+  CudaVlm,   // standard + CUDA VLM overlay (llama\ggml-cuda.dll)
+  CudaOcr,   // standard + CUDA OCR overlay (GPU Paddle + CUDA 11.8 / cuDNN 8.9)
+  CudaFull,  // standard + both CUDA OCR and CUDA VLM
+};
+
+// Detect which package variant is installed in `dir` by inspecting its runtime DLLs.
+PackageVariant detectInstalledVariant(const std::wstring& dir);
+std::string variantId(PackageVariant v);
+std::wstring variantDisplayName(PackageVariant v);
+
+// One modular full release zip asset listed under `packages` in update.json.
+struct ReleasePackageAsset {
+  std::string id;      // e.g. "win64", "cuda-vlm", "cuda-ocr"
+  std::string zip;     // release asset basename
+  std::string sha256;  // 64-char hex SHA-256
+  long long size = 0;  // archive size in bytes (0 = unknown)
+};
+
+// One differential update archive listed under `variants.<id>.diffs` in update.json.
+struct SoftwareDiffInfo {
+  std::string fromVersion;  // base version this diff applies to (e.g. "1.2.0")
+  std::string zip;          // differential zip asset basename
+  std::string sha256;       // 64-char hex SHA-256
+  long long size = 0;       // archive size in bytes (0 = unknown)
+};
+
+// Per-variant update recipe listed under `variants.<id>` in update.json.
+struct SoftwareVariantInfo {
+  std::string id;                       // "win64", "cuda-vlm", "cuda-ocr", "cuda-full"
+  std::string label;                    // human-readable Chinese label
+  std::vector<std::string> packageIds;  // ordered modular packages for full fallback
+  std::vector<SoftwareDiffInfo> diffs;  // available differential patches
+};
+
 // Metadata describing a newer software release parsed from `<manifestAsset>` (update.json).
 struct SoftwareUpdateInfo {
   std::string version;  // e.g. "1.2.0"
   std::string tag;      // optional GitHub release tag, e.g. "v1.2.0" (defaults to "v"+version)
-  std::string zip;      // release asset basename, e.g. "Snap2Excel-PP-win64.zip"
-  std::string sha256;   // 64-char hex SHA-256 of the zip archive
+  std::string zip;      // legacy main release asset basename, e.g. "Snap2Excel-PP-win64.zip"
+  std::string sha256;   // 64-char hex SHA-256 of the main zip archive
+  long long size = 0;   // main zip size in bytes (0 = unknown)
   std::string notes;    // optional release summary (empty when omitted in update.json)
+
+  // Extended multi-variant & differential catalog (optional; empty on legacy manifests).
+  std::vector<ReleasePackageAsset> packages;
+  std::vector<SoftwareVariantInfo> variants;
+
+  // Resolved update plan for the local installation (populated by checkSoftwareUpdate).
+  std::string installedVariant;        // e.g. "win64", "cuda-vlm", "cuda-ocr", "cuda-full"
+  std::wstring installedVariantLabel;  // human-readable label for UI display
+  std::string baseVersion;             // on-disk installed version used for diff matching
+  bool hasDiff = false;                // true when a matching differential patch is available
+  SoftwareDiffInfo selectedDiff;       // active differential patch (when hasDiff == true)
+  std::vector<ReleasePackageAsset> fullPackages;  // ordered full fallback packages for this variant
+  long long fullTotalSize = 0;         // sum of fullPackages sizes (0 when unknown)
 };
 
 // Compare two dotted numeric version strings (<0 if a < b, 0 if equal, >0 if a > b).
 int compareVersions(const std::string& a, const std::string& b);
 
 // Check the latest release's `<manifestAsset>` (update.json) without downloading the zip.
-// Returns true and fills `outInfo` when a version newer than `currentVersion` is found;
-// returns false with empty `error` when already up to date or cancelled.
+// Returns true and fills `outInfo` (including the resolved variant & differential plan)
+// when a version newer than `currentVersion` is found; returns false with empty `error`
+// when already up to date or cancelled.
+// `installedVersion` is the actual running version on disk used for matching differential
+// patches (when empty, defaults to `currentVersion`).
 bool checkSoftwareUpdate(const std::string& owner, const std::string& repo,
                          const std::string& manifestAsset, const std::string& currentVersion,
                          const std::wstring& dir, const std::atomic<bool>* cancel,
-                         SoftwareUpdateInfo& outInfo, std::wstring& error);
+                         SoftwareUpdateInfo& outInfo, std::wstring& error,
+                         const std::string& installedVersion = "");
 
-// Download, SHA-256 verify, and extract a previously discovered `info` package into
-// dir\update\staging, reporting progress via `progress`. Returns true if staged.
+// Download, SHA-256 verify, and stage a previously discovered `info` release into
+// dir\update\staging (preferring the matching differential patch when available and
+// automatically falling back to the installed variant's full packages if needed),
+// reporting progress via `progress`. Returns true if staged.
 bool downloadAndStageSoftwareUpdate(const std::string& owner, const std::string& repo,
                                     const SoftwareUpdateInfo& info, const std::wstring& dir,
                                     const FetchProgress& progress,
@@ -156,8 +213,9 @@ void cleanupObsoleteStagedUpdate(const std::wstring& dir, const std::string& cur
 std::wstring stagedSoftwareVersion(const std::wstring& dir);
 
 // Spawn a detached helper that waits for `pid` to exit, copies the staged files over
-// `dir`, then removes the staging area (and optionally relaunches the updated exe when
-// `relaunch` is true). Call just before the app exits.
+// `dir`, deletes any obsolete files listed in update\delete.txt, then removes the
+// staging area (and optionally relaunches the updated exe when `relaunch` is true).
+// Call just before the app exits.
 bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid, bool relaunch = false);
 
 }  // namespace tr

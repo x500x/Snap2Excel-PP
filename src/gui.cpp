@@ -6294,17 +6294,37 @@ void paintUpdateDialog() {
                              g->updatePhase == UpdateDialogPhase::Downloading ||
                              g->updatePhase == UpdateDialogPhase::Ready);
 
+  const std::wstring variantLabel =
+      !g->availableUpdate.installedVariantLabel.empty()
+          ? g->availableUpdate.installedVariantLabel
+          : tr::variantDisplayName(tr::detectInstalledVariant(tr::exeDir()));
+
+  auto formatBytesW = [](long long bytes) -> std::wstring {
+    if (bytes <= 0) return L"";
+    wchar_t buf[32];
+    if (bytes >= 1000LL * 1000 * 1000) {
+      swprintf_s(buf, L"%.2f GB", (double)bytes / 1e9);
+    } else if (bytes >= 1000LL * 1000) {
+      swprintf_s(buf, L"%.1f MB", (double)bytes / 1e6);
+    } else if (bytes >= 1000LL) {
+      swprintf_s(buf, L"%.1f KB", (double)bytes / 1e3);
+    } else {
+      swprintf_s(buf, L"%lld B", bytes);
+    }
+    return buf;
+  };
+
   if (showTargetVer) {
-    drawText(L"当前版本", g->fmtCaption,
-             D2D1::RectF(verCard.left + 16.0f, verCard.top + 8.0f, verCard.left + 120.0f,
+    const float midX = (verCard.left + verCard.right) * 0.5f;
+    drawText(L"当前版本 · " + variantLabel, g->fmtCaption,
+             D2D1::RectF(verCard.left + 16.0f, verCard.top + 8.0f, midX - 20.0f,
                          verCard.top + 24.0f),
              g->theme.textTertiary);
     drawText(L"v" APP_VERSION_W, g->fmtBodyStrong,
-             D2D1::RectF(verCard.left + 16.0f, verCard.top + 26.0f, verCard.left + 140.0f,
+             D2D1::RectF(verCard.left + 16.0f, verCard.top + 26.0f, midX - 20.0f,
                          verCard.top + 48.0f),
              g->theme.textPrimary);
 
-    const float midX = (verCard.left + verCard.right) * 0.5f;
     drawText(L"→", g->fmtDialogTitle,
              D2D1::RectF(midX - 18.0f, verCard.top + 14.0f, midX + 18.0f, verCard.bottom - 14.0f),
              g->theme.textTertiary);
@@ -6328,7 +6348,7 @@ void paintUpdateDialog() {
     drawText(newVerPill, g->fmtBodyStrong,
              D2D1::RectF(pill.left + 9.0f, pill.top, pill.right - 6.0f, pill.bottom), pillFg);
   } else {
-    drawText(L"当前版本  v" APP_VERSION_W, g->fmtBodyStrong,
+    drawText(L"当前版本  v" APP_VERSION_W L"  ·  " + variantLabel, g->fmtBodyStrong,
              D2D1::RectF(verCard.left + 16.0f, verCard.top + 10.0f, verCard.right - 16.0f,
                          verCard.top + 30.0f),
              g->theme.textPrimary);
@@ -6381,10 +6401,20 @@ void paintUpdateDialog() {
              D2D1::RectF(bodyL, bodyT, bodyR, bodyT + 20.0f), g->theme.textSecondary);
     paintProgressTrack(bodyT + 30.0f, true, 0.0f, g->theme.accent);
   } else if (g->updatePhase == UpdateDialogPhase::Available) {
-    const std::wstring notes =
-        g->availableUpdate.notes.empty()
-            ? L"检测到可用的新版本。点击「立即下载更新」后将通过多节点加速下载并自动校验 SHA-256（支持断点续传）。"
-            : utf8ToWide(g->availableUpdate.notes);
+    std::wstring summary;
+    if (g->availableUpdate.hasDiff) {
+      const std::wstring diffSz = formatBytesW(g->availableUpdate.selectedDiff.size);
+      summary = L"将使用差分增量更新" + (diffSz.empty() ? L"" : (L"（约 " + diffSz + L"）")) +
+                L"，仅下载变更内容并保留当前「" + variantLabel + L"」组件。";
+    } else {
+      const std::wstring fullSz = formatBytesW(g->availableUpdate.fullTotalSize);
+      summary = L"将更新为对应版本「" + variantLabel + L"」" +
+                (fullSz.empty() ? L"" : (L"（完整包约 " + fullSz + L"）")) +
+                L"，通过多节点加速下载并自动校验 SHA-256（支持断点续传）。";
+    }
+    const std::wstring notes = g->availableUpdate.notes.empty()
+                                   ? summary
+                                   : (summary + L"\n" + utf8ToWide(g->availableUpdate.notes));
     drawText(notes, g->fmtCellWrap, D2D1::RectF(bodyL, bodyT, bodyR, bodyB),
              g->theme.textSecondary);
   } else if (g->updatePhase == UpdateDialogPhase::Downloading) {
@@ -8095,7 +8125,7 @@ void startUpdateCheck(bool manual) {
     if (!g->updateCancel.load()) {
       tr::SoftwareUpdateInfo info;
       if (tr::checkSoftwareUpdate(owner, repo, softwareManifest, effectiveVersion, appDir,
-                                  &g->updateCancel, info, checkError)) {
+                                  &g->updateCancel, info, checkError, appVersion)) {
         outcome->hasSoftwareUpdate = true;
         outcome->softwareInfo = std::move(info);
       }

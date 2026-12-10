@@ -25,13 +25,10 @@ python tools\fetch_llama.py --backend vulkan --download-model
 ### 识别配置与软件本体自动更新
 
 - **配置清单更新**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义；两者构建时内嵌进 exe 作为默认值。每次启动时 GUI 会在后台静默检查本仓库 GitHub **最新 Release** 中的 `config.json` / `models.json`（仅版本号更高才下载），保存到 exe 同目录，**下次启动生效**；网络失败不影响使用。
-- **软件本体自动更新**：当前应用版本 **1.2.0**（见 exe 文件属性 / 窗口标题）。启动时还会检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改），格式为：
-
-```json
-{ "version": "1.2.0", "zip": "Snap2Excel-PP-win64.zip", "sha256": "<zip 的 sha256>" }
-```
-
-若 `version` 高于当前版本，则下载该 zip、校验 SHA-256、解包到 `update\staging\`；**正常退出时**由自动生成的小脚本把 exe / dll 覆盖到程序目录，下次启动即为新版本（不中断当前使用，也无需手动替换运行中的 exe）。
+- **软件本体自动更新（支持多版本识别与差分增量更新）**：当前应用版本 **1.2.0**（见 exe 文件属性 / 窗口标题）。启动时会根据程序目录中的运行时自动识别当前安装版本（`标准版 (CPU + Vulkan)`、`CUDA VLM 加速版`、`CUDA OCR 加速版` 或 `完整 CUDA 版`），并检查最新 Release 的 `update.json`（文件名可在 `config.json` 的 `github.software.manifest` 中修改）。`update.json` 保留顶层 `version` / `zip` / `sha256` 字段以兼容旧版，同时声明各模块化包（`packages`）与各安装变体（`variants`）及其差分补丁清单（`diffs`）。
+  - **优先差分增量更新**：若发布清单中包含与当前安装版本和变体匹配的差分包（`Snap2Excel-PP-diff-<旧版本>-to-<新版本>-<变体>.zip`），程序只下载变更文件与 S2ED 二进制差分补丁，校验基准文件与还原结果的 SHA-256 后暂存到 `update\staging\`，未变更的 CUDA / Paddle / llama 运行时 DLL 保持不动。
+  - **自动回退对应完整包**：若跨版本升级或本地基准文件被修改导致差分校验不匹配，程序会自动切换为当前变体对应的完整包组合（如 `完整 CUDA 版` 依次合并主包 + CUDA OCR + CUDA VLM），不会用 CPU 版 DLL 覆盖已安装的 CUDA 运行时。
+  - **无感替换**：暂存完成后，点击「立即重启并更新」或在**正常退出时**由自动生成的脚本将 `update\staging\` 覆盖到程序目录，并按需清理已移除的旧文件（`update\delete.txt`）。
 
 - **更新提醒**：发现新版本并暂存后会立即提示；之后只要窗口在托盘里，每次最小化到托盘（每次会话首次）会弹出「新版本 X 已就绪」的气泡，托盘右键菜单也会把该条显示为「新版本 X 已就绪（退出后更新）」。窗口正常显示时不再弹气泡通知，只在窗口内顶部的信息条提示。
 - **GitHub 镜像加速**：更新清单、配置清单与更新 zip 都从 GitHub 下载。直连不通或过慢时，程序会自动使用一组公共 GitHub 加速镜像（节点列表收录自 `sheep-programmer/mobilegh` 与 `Ray-lea/Argus`），并用**目标文件本身的分片**同时测速：每个镜像先下载一小段真实文件，选出最快的一个，再由它用多连接分段下载剩余部分；某个镜像中途失败会自动换下一个。清单属于可信输入：直连 GitHub 与镜像同时尝试，直连副本可直接采用；镜像副本只有在**两个独立镜像内容完全一致**时才采用，避免单个第三方镜像篡改更新地址或哈希；更新 zip 仍以清单中的 SHA-256 校验。
