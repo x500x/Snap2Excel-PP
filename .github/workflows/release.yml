@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: "release-${{ github.ref }}"
@@ -231,3 +232,15 @@ jobs:
             build/release/config.json
             build/release/models.json
             build/release/SHA256SUMS.txt
+
+      # Releases created with GITHUB_TOKEN do not emit a workflow-triggering
+      # "release: published" event, so refresh both sites explicitly.
+      - name: Trigger site deployments
+        if: env.DRAFT == 'false'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run pages.yml
+          gh workflow run cloudflare-pages.yml
