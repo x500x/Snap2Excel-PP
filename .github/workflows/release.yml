@@ -28,14 +28,26 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
+        shell: pwsh
+        run: |
+          $paths = @(
+            "C:\Program Files\dotnet",
+            "C:\Program Files\Android",
+            "C:\Program Files\Java",
+            "C:\Program Files\Microsoft SDKs\Azure",
+            "C:\Program Files (x86)\Microsoft SDKs\Azure",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\PyPy",
+            "C:\hostedtoolcache\windows\go",
+            "C:\hostedtoolcache\windows\node"
+          )
+          foreach ($p in $paths) {
+            if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue }
+          }
+          Get-ChildItem "C:\hostedtoolcache\windows" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "Java_*" } |
+            ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
+          Get-PSDrive C | Select-Object Used,Free
 
       - name: Checkout
         uses: actions/checkout@v4
