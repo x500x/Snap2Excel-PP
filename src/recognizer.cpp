@@ -570,6 +570,125 @@ inline bool recoverWideTableByRules(const cv::Mat& bgr, const std::vector<OcrBox
          tryTier(wired_detail::MaskTier::High);
 }
 
+// Wireless tables have no gridlines to count columns, so the structure model sometimes
+// crams two adjacent columns into one (each row's cells merged). Re-derive columns from
+// the horizontal positions of the OCR boxes themselves: 1-D cluster the box centres (from
+// narrow boxes only, so a full-width title does not bridge gutters), cluster rows from the
+// vertical centres, then re-bin every box into the resulting grid. Only commits when it
+// yields MORE columns than the current grid (a genuine column recovery) and keeps the text.
+inline std::vector<double> cluster1DCenters(std::vector<double> v, double gapThresh) {
+  std::vector<double> centers;
+  if (v.empty()) return centers;
+  std::sort(v.begin(), v.end());
+  double sum = v[0], last = v[0];
+  int cnt = 1;
+  for (size_t i = 1; i < v.size(); ++i) {
+    if (v[i] - last <= gapThresh) {
+      sum += v[i];
+      ++cnt;
+    } else {
+      centers.push_back(sum / cnt);
+      sum = v[i];
+      cnt = 1;
+    }
+    last = v[i];
+  }
+  centers.push_back(sum / cnt);
+  return centers;
+}
+
+inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes,
+                                       const TableResult& outer, TableResult* out) {
+  if (bgr.empty() || ocrBoxes.size() < 6) return false;
+  const int outerRows = (int)outer.grid.size();
+  const int outerCols = outer.grid.empty() ? 0 : (int)outer.grid[0].size();
+  if (outerCols < 2) return false;
+  const double imgW = (double)bgr.cols, imgH = (double)bgr.rows;
+
+  std::vector<double> hs;
+  for (const auto& b : ocrBoxes)
+    if (!b.text.empty()) hs.push_back(b.rect.y2 - b.rect.y1);
+  double medH = 10.0;
+  if (!hs.empty()) {
+    std::sort(hs.begin(), hs.end());
+    medH = hs[hs.size() / 2];
+  }
+
+  std::vector<double> xc, yc;
+  for (const auto& b : ocrBoxes) {
+    if (b.text.empty()) continue;
+    const double w = b.rect.x2 - b.rect.x1, h = b.rect.y2 - b.rect.y1;
+    if (w < 0.35 * imgW) xc.push_back((b.rect.x1 + b.rect.x2) * 0.5);
+    if (h < 0.5 * imgH) yc.push_back((b.rect.y1 + b.rect.y2) * 0.5);
+  }
+  const std::vector<double> colC = cluster1DCenters(xc, std::max(8.0, 0.02 * imgW));
+  const std::vector<double> rowC = cluster1DCenters(yc, std::max(6.0, 0.6 * medH));
+  const int K = (int)colC.size(), R = (int)rowC.size();
+  if (K <= outerCols || K < 3) return false;   // must recover at least one column
+  if (K > outerCols * 2 + 4) return false;     // guard against overshoot
+  // Only refine COLUMNS: the row segmentation must already be correct. This prevents the
+  // refine from "fixing" an already-good table by resplitting its rows.
+  if (R != outerRows || R < 2) return false;
+
+  auto nearest = [](const std::vector<double>& c, double v) {
+    int bi = 0;
+    double bd = 1e18;
+    for (size_t i = 0; i < c.size(); ++i) {
+      const double d = std::fabs(c[i] - v);
+      if (d < bd) {
+        bd = d;
+        bi = (int)i;
+      }
+    }
+    return bi;
+  };
+
+  struct Cell {
+    std::vector<std::pair<double, double>> pos;
+    std::vector<std::string> txt;
+  };
+  std::vector<Cell> cells((size_t)R * (size_t)K);
+  for (const auto& b : ocrBoxes) {
+    if (b.text.empty()) continue;
+    const int c = nearest(colC, (b.rect.x1 + b.rect.x2) * 0.5);
+    const int r = nearest(rowC, (b.rect.y1 + b.rect.y2) * 0.5);
+    Cell& cell = cells[(size_t)r * (size_t)K + (size_t)c];
+    cell.pos.push_back({b.rect.y1, b.rect.x1});
+    cell.txt.push_back(b.text);
+  }
+
+  TableResult res;
+  res.tableCls = outer.tableCls;
+  res.grid.assign((size_t)R, std::vector<std::string>((size_t)K));
+  res.spans.assign((size_t)R, std::vector<CellSpan>((size_t)K));
+  res.colPx.assign((size_t)K, imgW / K);
+  res.rowPx.assign((size_t)R, imgH / R);
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < K; ++c) {
+      Cell& cell = cells[(size_t)r * (size_t)K + (size_t)c];
+      if (cell.txt.empty()) continue;
+      std::vector<size_t> order(cell.txt.size());
+      for (size_t q = 0; q < order.size(); ++q) order[q] = q;
+      std::stable_sort(order.begin(), order.end(), [&](size_t p, size_t q) {
+        if (cell.pos[p].first != cell.pos[q].first)
+          return cell.pos[p].first < cell.pos[q].first;
+        return cell.pos[p].second < cell.pos[q].second;
+      });
+      std::string text;
+      for (size_t q : order) {
+        if (!text.empty() && !cell.txt[q].empty()) text += " ";
+        text += cell.txt[q];
+      }
+      res.grid[(size_t)r][(size_t)c] = text;
+    }
+  }
+  const int before = wired_detail::textCharCount(outer.grid);
+  const int after = wired_detail::textCharCount(res.grid);
+  if (after < (int)(before * 0.95)) return false;
+  *out = std::move(res);
+  return true;
+}
+
 // Y coordinate separating the first text row from the second (0 when there is only
 // one). The structure model's row-0 bbox can be much shorter than the real cell when
 // that cell is empty, so the OCR rows are the reliable bound for the header.
@@ -1613,9 +1732,18 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     const int outerChars = wired_detail::textCharCount(result.grid);
     bool improved = false;
     TableResult rebuilt;
+    // Wireless tables: recover columns crammed together by the structure model, using the
+    // OCR boxes' own horizontal clustering (no gridlines exist to count them).
+    if (result.tableCls == "wireless_table") {
+      TableResult wr;
+      if (refineWirelessColumnsByOcr(bgr, ocrBoxes, result, &wr)) {
+        result = std::move(wr);
+        improved = true;
+      }
+    }
     int outerDenseRows = 0;
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
-    if (reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
+    if (!improved && reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
                                            dirs.enhance.colorRules, {}, dirs.gridSensitivity,
                                            allowRowReduction, outerDenseRows)) {
