@@ -1259,23 +1259,11 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_preprocessModeChoices = {
-    {L"自动识别（自动判定 16 类表格）", L"auto", true},
-    {L"01 超宽表（多列小字/宽幅）", L"wide", false},
-    {L"02 超长/跨页表（多行/续表）", L"long", false},
-    {L"03 密集/高密表（紧贴边框小格）", L"dense", false},
-    {L"04 合并单元格表（跨行跨列表头）", L"merged", false},
-    {L"05 嵌套表（表中表结构）", L"nested", false},
-    {L"06 斜线表头表（单/多斜线切分）", L"diagonal", false},
-    {L"07 异形/拼接复合表（列不对齐）", L"composite", false},
-    {L"08 无线/有线混合表（缺内格线）", L"hybrid", false},
-    {L"09 特殊线型表（虚线/点线/双线）", L"special_line", false},
-    {L"10 浅色线/断线表（低对比/断裂）", L"faint_line", false},
-    {L"11 强干扰/遮挡表（公章/水印/批注）", L"occluded", false},
-    {L"12 彩底/斑马纹表（深底白字/彩纹）", L"zebra", false},
-    {L"13 复杂内容混排表（公式/勾选/嵌图）", L"mixed_content", false},
-    {L"14 旋转/竖排表（90°旋转/竖排字）", L"rotated", false},
-    {L"15 形变/畸变表（透视/弯曲/阴影）", L"warped", false},
-    {L"16 多表紧邻/并排表（多表防误并）", L"multi_table", false},
+    {L"智能自适应（模型优先 + 按需修复）", L"auto", true},
+    {L"原图直出（纯神经网络，不做 CV 改图）", L"raw", false},
+    {L"扫描/拍照增强（纠偏 + 匀光）", L"scan", false},
+    {L"水印/红章清理（去水印 + 去红章）", L"interference", false},
+    {L"深色/彩底增强（反色 + 彩色格线）", L"dark", false},
     {L"自定义（按下方开关组合）", L"manual", false},
 };
 
@@ -7880,9 +7868,13 @@ void loadHotkeySettings() {
   if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
     g->enhance = tr::EnhanceOptions::allEnabled();
   }
-  if (readDword(kPreprocessModeValue, v) &&
-      v <= static_cast<DWORD>(tr::PreprocessMode::MultiTableAdjacent)) {
-    g->enhance.mode = static_cast<tr::PreprocessMode>(v);
+  if (readDword(kPreprocessModeValue, v)) {
+    if (v <= static_cast<DWORD>(tr::PreprocessMode::DarkColor)) {
+      g->enhance.mode = static_cast<tr::PreprocessMode>(v);
+    } else {
+      // Migrate legacy 16-scene registry values cleanly to model-first Auto mode.
+      g->enhance.mode = tr::PreprocessMode::Auto;
+    }
   }
   if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
   if (readDword(kXlsxVisualStyleValue, v)) g->xlsxVisualStyle = (v != 0);
@@ -9355,7 +9347,7 @@ void onSelectComboItem(int comboIdx, int item) {
     if (mode == tr::PreprocessMode::Auto) {
       g->enhance.mode = tr::PreprocessMode::Auto;
       setInfoBar(InfoSeverity::Info,
-                 L"预处理模式已切换为「自动识别」：识别前将自动判断场景并显示检测结果，再执行对应预处理。");
+                 L"已切换为「智能自适应」：优先原图交给神经网络识别，仅在检测到确凿画质问题时按需修复。");
     } else if (mode == tr::PreprocessMode::Manual) {
       g->enhance.mode = tr::PreprocessMode::Manual;
       setInfoBar(InfoSeverity::Info, L"预处理模式已切换为「自定义」，按下方勾选的单项开关执行。");

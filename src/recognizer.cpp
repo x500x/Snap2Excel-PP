@@ -1548,18 +1548,17 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
   };
 
   if (enhance.mode == PreprocessMode::Auto) {
-    report(2, L"正在识别图像预处理模式…");
+    report(2, L"正在评估图像质量…");
     const PreprocessDetectionResult det = detectPreprocessMode(bgrIn, isPdfPage);
     out.resolvedMode = det.detectedMode;
     out.refineLowConf = det.enableRefineLowConf;
     out.colorRules = det.enableColorRules;
-    out.gridSensitivity = det.gridSensitivity;
-    out.modeLabel = std::string("自动识别 → ") + det.modeNameZh;
+    out.gridSensitivity = GridSensitivity::Auto;
+    out.modeLabel = det.modeNameZh;
     out.modeDetail = det.reasonZh;
 
-    std::wstring msg = L"已识别模式：" + widenUtf8(det.modeNameZh);
+    std::wstring msg = widenUtf8(det.modeNameZh);
     if (!det.reasonZh.empty()) msg += L"（" + widenUtf8(det.reasonZh) + L"）";
-    msg += L"，正在预处理…";
     report(4, msg);
     TR_LOG_INFO("preprocess",
                 "mode=auto detected=%s reason=%s p85=%d uneven=%d skew=%.2f wm=%d stamp=%d color=%d",
@@ -2200,7 +2199,33 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     }
     int outerDenseRows = 0;
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
-    if (!improved && reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
+    // Model-first quality gate: in RawModel mode skip CV grid replacement completely;
+    // in Auto mode only let OpenCV wired_grid replace the neural (SLANet+RT-DETR) result
+    // when the neural output shows concrete structural degradation (collapsed rows/cols,
+    // severe over-segmentation, or significant dropped OCR boxes). Manual mode preserves
+    // the original path for bit-for-bit Golden Test parity.
+    bool allowCvGridOverride = true;
+    if (dirs.enhance.mode == PreprocessMode::RawModel) {
+      allowCvGridOverride = false;
+    } else if (dirs.enhance.mode == PreprocessMode::Auto) {
+      int nonEmptyOcr = 0;
+      for (const auto& b : ocrBoxes) {
+        if (!b.text.empty()) ++nonEmptyOcr;
+      }
+      const double ocrCoverage =
+          nonEmptyOcr > 0 ? (double)matchedOcr / (double)nonEmptyOcr : 1.0;
+      const bool rowsCollapsed = outerRows < (int)(ocrRows * 0.85);
+      const bool colsCollapsed = outerCols <= 1 && ocrRows >= 6;
+      const bool lowOcrCoverage = nonEmptyOcr >= 8 && ocrCoverage < 0.88;
+      allowCvGridOverride = rowsCollapsed || colsCollapsed || allowRowReduction || lowOcrCoverage;
+      if (!allowCvGridOverride) {
+        TR_LOG_INFO("pipeline",
+                    "model_first: keep neural grid (rows=%d/%d cols=%d ocr_cov=%.2f), skip CV override",
+                    outerRows, ocrRows, outerCols, ocrCoverage);
+      }
+    }
+    if (!improved && allowCvGridOverride &&
+        reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
                                            effColorRules, {}, effGridSens,
                                            allowRowReduction, outerDenseRows)) {

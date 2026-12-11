@@ -82,69 +82,32 @@ struct VlmOptions {
   bool operator!=(const VlmOptions& o) const { return !(*this == o); }
 };
 
-// Preprocessing scene mode:
-//   Manual:          Use individual EnhanceOptions toggle flags (all off by default for Golden parity)
-//   Auto:            Automatically classify the input image scene, display the detected mode,
-//                    and apply the matching preprocessing preset before recognition
-//   CleanScreenshot: Clean digital light-mode screenshot (keep pixels crisp, crop wide margins only)
-// 16 complex table modes (grouped by size/density, topology, line style, and content/warp)
-// plus Auto (CV-detected before processing) and Manual (granular checkboxes, default for Golden Test):
-//   01 UltraWide          超宽表           (wide)
-//   02 UltraLong          超长/跨页表      (long)
-//   03 Dense              密集/高密表      (dense)
-//   04 MergedCells        合并单元格表     (merged)
-//   05 NestedTable        嵌套表（表中表）  (nested)
-//   06 DiagonalHeader     斜线表头表       (diagonal)
-//   07 CompositeIrregular 异形/拼接复合表   (composite)
-//   08 HybridBorderless   无线/有线混合表   (hybrid)
-//   09 SpecialLineStyle   特殊线型表       (special_line)
-//   10 FaintBrokenLine    浅色线/断线表    (faint_line)
-//   11 HeavyInterference  强干扰/遮挡表    (occluded)
-//   12 ColorZebra         彩底/斑马纹表    (zebra)
-//   13 ComplexContent     复杂内容混排表   (mixed_content)
-//   14 RotatedVertical    旋转/竖排表      (rotated)
-//   15 WarpedDistorted    形变/畸变表      (warped)
-//   16 MultiTableAdjacent 多表紧邻/并排表   (multi_table)
+// Preprocessing mode (model-first, orthogonal image-quality gating instead of brittle
+// 16-class OpenCV scene heuristics):
+//   Manual:       Honor individual EnhanceOptions flags (all off by default for Golden parity)
+//   Auto:         Model-first adaptive mode: orthogonal, conservative image-quality checks
+//                 (wide margins / dark mode / strong skew / watermark / red stamp / uneven scan)
+//                 without guessing table topology or forcing aggressive CV grid overrides
+//   RawModel:     Pure neural path: zero pixel-mutating OpenCV preprocessing, low-conf OCR refine only
+//   ScanPhoto:    Scanned / photographed page: margin crop + deskew + illumination normalize + refine
+//   Interference: Heavy stamp / watermark: watermark & red-stamp suppression + refine
+//   DarkColor:    Dark-mode / colored rules: dark-mode invert + colored grid rules + refine
 enum class PreprocessMode {
   Manual = 0,
   Auto = 1,
-  UltraWide = 2,
-  UltraLong = 3,
-  Dense = 4,
-  MergedCells = 5,
-  NestedTable = 6,
-  DiagonalHeader = 7,
-  CompositeIrregular = 8,
-  HybridBorderless = 9,
-  SpecialLineStyle = 10,
-  FaintBrokenLine = 11,
-  HeavyInterference = 12,
-  ColorZebra = 13,
-  ComplexContent = 14,
-  RotatedVertical = 15,
-  WarpedDistorted = 16,
-  MultiTableAdjacent = 17,
+  RawModel = 2,
+  ScanPhoto = 3,
+  Interference = 4,
+  DarkColor = 5,
 };
 
 inline const char* preprocessModeKey(PreprocessMode m) {
   switch (m) {
     case PreprocessMode::Auto: return "auto";
-    case PreprocessMode::UltraWide: return "wide";
-    case PreprocessMode::UltraLong: return "long";
-    case PreprocessMode::Dense: return "dense";
-    case PreprocessMode::MergedCells: return "merged";
-    case PreprocessMode::NestedTable: return "nested";
-    case PreprocessMode::DiagonalHeader: return "diagonal";
-    case PreprocessMode::CompositeIrregular: return "composite";
-    case PreprocessMode::HybridBorderless: return "hybrid";
-    case PreprocessMode::SpecialLineStyle: return "special_line";
-    case PreprocessMode::FaintBrokenLine: return "faint_line";
-    case PreprocessMode::HeavyInterference: return "occluded";
-    case PreprocessMode::ColorZebra: return "zebra";
-    case PreprocessMode::ComplexContent: return "mixed_content";
-    case PreprocessMode::RotatedVertical: return "rotated";
-    case PreprocessMode::WarpedDistorted: return "warped";
-    case PreprocessMode::MultiTableAdjacent: return "multi_table";
+    case PreprocessMode::RawModel: return "raw";
+    case PreprocessMode::ScanPhoto: return "scan";
+    case PreprocessMode::Interference: return "interference";
+    case PreprocessMode::DarkColor: return "dark";
     case PreprocessMode::Manual:
     default: return "manual";
   }
@@ -152,23 +115,11 @@ inline const char* preprocessModeKey(PreprocessMode m) {
 
 inline const char* preprocessModeNameZh(PreprocessMode m) {
   switch (m) {
-    case PreprocessMode::Auto: return "自动识别";
-    case PreprocessMode::UltraWide: return "超宽表";
-    case PreprocessMode::UltraLong: return "超长/跨页表";
-    case PreprocessMode::Dense: return "密集/高密表";
-    case PreprocessMode::MergedCells: return "合并单元格表";
-    case PreprocessMode::NestedTable: return "嵌套表（表中表）";
-    case PreprocessMode::DiagonalHeader: return "斜线表头表";
-    case PreprocessMode::CompositeIrregular: return "异形/拼接复合表";
-    case PreprocessMode::HybridBorderless: return "无线/有线混合表";
-    case PreprocessMode::SpecialLineStyle: return "特殊线型表";
-    case PreprocessMode::FaintBrokenLine: return "浅色线/断线表";
-    case PreprocessMode::HeavyInterference: return "强干扰/遮挡表";
-    case PreprocessMode::ColorZebra: return "彩底/斑马纹表";
-    case PreprocessMode::ComplexContent: return "复杂内容混排表";
-    case PreprocessMode::RotatedVertical: return "旋转/竖排表";
-    case PreprocessMode::WarpedDistorted: return "形变/畸变表";
-    case PreprocessMode::MultiTableAdjacent: return "多表紧邻/并排表";
+    case PreprocessMode::Auto: return "智能自适应";
+    case PreprocessMode::RawModel: return "原图直出（纯模型）";
+    case PreprocessMode::ScanPhoto: return "扫描/拍照增强";
+    case PreprocessMode::Interference: return "水印/红章清理";
+    case PreprocessMode::DarkColor: return "深色/彩底增强";
     case PreprocessMode::Manual:
     default: return "自定义";
   }
@@ -190,68 +141,40 @@ inline bool parsePreprocessMode(const std::string& raw, PreprocessMode& out) {
     out = PreprocessMode::Auto;
     return true;
   }
-  if (s == "wide" || s == "ultra_wide" || s == "01" || s == "1") {
-    out = PreprocessMode::UltraWide;
+  if (s == "raw" || s == "model" || s == "neural" || s == "clean" || s == "standard") {
+    out = PreprocessMode::RawModel;
     return true;
   }
-  if (s == "long" || s == "ultra_long" || s == "multipage" || s == "02" || s == "2") {
-    out = PreprocessMode::UltraLong;
+  if (s == "scan" || s == "scanned" || s == "photo" || s == "camera" ||
+      s == "warped" || s == "distorted" || s == "faint_line" || s == "broken_line" ||
+      s == "10" || s == "15") {
+    out = PreprocessMode::ScanPhoto;
     return true;
   }
-  if (s == "dense" || s == "high_density" || s == "03" || s == "3") {
-    out = PreprocessMode::Dense;
+  if (s == "interference" || s == "occluded" || s == "watermark" ||
+      s == "stamp" || s == "seal" || s == "11") {
+    out = PreprocessMode::Interference;
     return true;
   }
-  if (s == "merged" || s == "merged_cells" || s == "clean" || s == "standard" || s == "04" || s == "4") {
-    out = PreprocessMode::MergedCells;
+  if (s == "dark" || s == "dark_mode" || s == "color" || s == "zebra" ||
+      s == "color_zebra" || s == "12") {
+    out = PreprocessMode::DarkColor;
     return true;
   }
-  if (s == "nested" || s == "nested_table" || s == "05" || s == "5") {
-    out = PreprocessMode::NestedTable;
-    return true;
-  }
-  if (s == "diagonal" || s == "diagonal_header" || s == "slash" || s == "06" || s == "6") {
-    out = PreprocessMode::DiagonalHeader;
-    return true;
-  }
-  if (s == "composite" || s == "irregular" || s == "stitched" || s == "07" || s == "7") {
-    out = PreprocessMode::CompositeIrregular;
-    return true;
-  }
-  if (s == "hybrid" || s == "borderless" || s == "wireless" || s == "08" || s == "8") {
-    out = PreprocessMode::HybridBorderless;
-    return true;
-  }
-  if (s == "special_line" || s == "dashed" || s == "dotted" || s == "09" || s == "9") {
-    out = PreprocessMode::SpecialLineStyle;
-    return true;
-  }
-  if (s == "faint_line" || s == "broken_line" || s == "scan" || s == "scanned" || s == "10") {
-    out = PreprocessMode::FaintBrokenLine;
-    return true;
-  }
-  if (s == "occluded" || s == "interference" || s == "watermark" || s == "stamp" || s == "seal" || s == "11") {
-    out = PreprocessMode::HeavyInterference;
-    return true;
-  }
-  if (s == "zebra" || s == "color_zebra" || s == "color" || s == "dark" || s == "dark_mode" || s == "12") {
-    out = PreprocessMode::ColorZebra;
-    return true;
-  }
-  if (s == "mixed_content" || s == "complex_content" || s == "complex" || s == "13") {
-    out = PreprocessMode::ComplexContent;
-    return true;
-  }
-  if (s == "rotated" || s == "vertical" || s == "rotate" || s == "14") {
-    out = PreprocessMode::RotatedVertical;
-    return true;
-  }
-  if (s == "warped" || s == "distorted" || s == "photo" || s == "camera" || s == "15") {
-    out = PreprocessMode::WarpedDistorted;
-    return true;
-  }
-  if (s == "multi_table" || s == "adjacent" || s == "side_by_side" || s == "16") {
-    out = PreprocessMode::MultiTableAdjacent;
+  // Backward-compatibility aliases for removed 16-scene topology keys: route to Auto.
+  if (s == "wide" || s == "ultra_wide" || s == "long" || s == "ultra_long" ||
+      s == "multipage" || s == "dense" || s == "high_density" || s == "merged" ||
+      s == "merged_cells" || s == "nested" || s == "nested_table" || s == "diagonal" ||
+      s == "diagonal_header" || s == "slash" || s == "composite" || s == "irregular" ||
+      s == "stitched" || s == "hybrid" || s == "borderless" || s == "wireless" ||
+      s == "special_line" || s == "dashed" || s == "dotted" || s == "mixed_content" ||
+      s == "complex_content" || s == "complex" || s == "rotated" || s == "vertical" ||
+      s == "rotate" || s == "multi_table" || s == "adjacent" || s == "side_by_side" ||
+      s == "01" || s == "1" || s == "02" || s == "2" || s == "03" || s == "3" ||
+      s == "04" || s == "4" || s == "05" || s == "5" || s == "06" || s == "6" ||
+      s == "07" || s == "7" || s == "08" || s == "8" || s == "09" || s == "9" ||
+      s == "13" || s == "14" || s == "16") {
+    out = PreprocessMode::Auto;
     return true;
   }
   return false;
@@ -306,45 +229,22 @@ struct EnhanceOptions {
     o.autoOrient = keepAutoOrient;
     o.mode = m;
     switch (m) {
-      case PreprocessMode::UltraWide:
-      case PreprocessMode::UltraLong:
-      case PreprocessMode::Dense:
-      case PreprocessMode::MergedCells:
-      case PreprocessMode::NestedTable:
-      case PreprocessMode::CompositeIrregular:
-      case PreprocessMode::MultiTableAdjacent:
-        o.cropMargins = true;
+      case PreprocessMode::RawModel:
         o.refineLowConf = true;
         break;
-      case PreprocessMode::DiagonalHeader:
-      case PreprocessMode::HybridBorderless:
-      case PreprocessMode::SpecialLineStyle:
-      case PreprocessMode::FaintBrokenLine:
-      case PreprocessMode::ComplexContent:
-        o.cropMargins = true;
-        o.colorRules = true;
-        o.refineLowConf = true;
-        break;
-      case PreprocessMode::HeavyInterference:
-        o.cropMargins = true;
-        o.removeWatermark = true;
-        o.colorRules = true;
-        o.refineLowConf = true;
-        break;
-      case PreprocessMode::ColorZebra:
-        o.cropMargins = true;
-        o.invertDarkMode = true;
-        o.colorRules = true;
-        o.refineLowConf = true;
-        break;
-      case PreprocessMode::RotatedVertical:
-        o.cropMargins = true;
-        o.autoOrient = true;
-        o.refineLowConf = true;
-        break;
-      case PreprocessMode::WarpedDistorted:
+      case PreprocessMode::ScanPhoto:
         o.cropMargins = true;
         o.deskew = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::Interference:
+        o.cropMargins = true;
+        o.removeWatermark = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::DarkColor:
+        o.cropMargins = true;
+        o.invertDarkMode = true;
         o.colorRules = true;
         o.refineLowConf = true;
         break;

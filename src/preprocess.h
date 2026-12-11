@@ -32,7 +32,7 @@ struct PreprocessOptions {
 };
 
 struct PreprocessDetectionResult {
-  PreprocessMode detectedMode = PreprocessMode::MergedCells;
+  PreprocessMode detectedMode = PreprocessMode::Auto;
   PreprocessOptions preprocessOpt{false, false, false, false, false, false};
   bool enableRefineLowConf = false;
   bool enableColorRules = false;
@@ -1410,403 +1410,41 @@ inline std::string formatDeg1(double deg) {
   return std::string(buf);
 }
 
-inline std::vector<int> clusterLinePositions(const std::vector<int>& indices, int minGap = 4) {
-  std::vector<int> centers;
-  if (indices.empty()) return centers;
-  int runStart = indices[0];
-  int prev = indices[0];
-  for (size_t i = 1; i < indices.size(); ++i) {
-    if (indices[i] - prev <= minGap) {
-      prev = indices[i];
-    } else {
-      centers.push_back((runStart + prev) / 2);
-      runStart = indices[i];
-      prev = indices[i];
-    }
-  }
-  centers.push_back((runStart + prev) / 2);
-  return centers;
-}
-
-struct TableStructureProbes {
-  int hLines = 0;
-  int vLines = 0;
-  double medianRowGap = 0.0;
-  double medianColGap = 0.0;
-  bool hasDiagonalHeader = false;
-  bool hasNestedBox = false;
-  bool hasCompositeMismatch = false;
-  bool hasMergedSpans = false;
-  bool hasMultiTable = false;
-  bool hasSpecialLineStyle = false;
-  bool hasFaintBrokenLine = false;
-  bool hasZebraStripes = false;
-  bool hasComplexContent = false;
-  bool hasVerticalTextBias = false;
-};
-
-inline TableStructureProbes probeTableStructureFast(const cv::Mat& smallBgr, int bgP85) {
-  TableStructureProbes st;
-  if (smallBgr.empty() || smallBgr.rows < 48 || smallBgr.cols < 48) return st;
-
-  const int sh = smallBgr.rows;
-  const int sw = smallBgr.cols;
-  cv::Mat gray;
-  cv::cvtColor(smallBgr, gray, cv::COLOR_BGR2GRAY);
-
-  // Binary edge/ink map via adaptive threshold (handles both crisp and low-contrast tables).
-  cv::Mat bin;
-  cv::adaptiveThreshold(gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY_INV, 15, 7);
-
-  // Horizontal and vertical line extraction via morphological opening.
-  const int hKernW = std::max(14, sw / 18);
-  const int vKernH = std::max(14, sh / 18);
-  cv::Mat hMask, vMask;
-  cv::morphologyEx(bin, hMask, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hKernW, 1)));
-  cv::morphologyEx(bin, vMask, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vKernH)));
-
-  std::vector<int> hIdx, vIdx;
-  int fullSpanH = 0;
-  int partialH = 0;
-  for (int y = 0; y < sh; ++y) {
-    const int nz = cv::countNonZero(hMask.row(y));
-    if (nz >= std::max(16, (int)(sw * 0.22))) {
-      hIdx.push_back(y);
-      if (nz >= (int)(sw * 0.65)) ++fullSpanH;
-      else ++partialH;
-    }
-  }
-  int fullSpanV = 0;
-  int partialV = 0;
-  for (int x = 0; x < sw; ++x) {
-    const int nz = cv::countNonZero(vMask.col(x));
-    if (nz >= std::max(16, (int)(sh * 0.22))) {
-      vIdx.push_back(x);
-      if (nz >= (int)(sh * 0.65)) ++fullSpanV;
-      else ++partialV;
-    }
-  }
-
-  const std::vector<int> hCenters = clusterLinePositions(hIdx, 4);
-  const std::vector<int> vCenters = clusterLinePositions(vIdx, 4);
-  st.hLines = (int)hCenters.size();
-  st.vLines = (int)vCenters.size();
-
-  if (hCenters.size() >= 3) {
-    std::vector<int> gaps;
-    for (size_t i = 1; i < hCenters.size(); ++i) gaps.push_back(hCenters[i] - hCenters[i - 1]);
-    std::sort(gaps.begin(), gaps.end());
-    st.medianRowGap = (double)gaps[gaps.size() / 2];
-  }
-  if (vCenters.size() >= 3) {
-    std::vector<int> gaps;
-    for (size_t i = 1; i < vCenters.size(); ++i) gaps.push_back(vCenters[i] - vCenters[i - 1]);
-    std::sort(gaps.begin(), gaps.end());
-    st.medianColGap = (double)gaps[gaps.size() / 2];
-  }
-
-  // 1. Diagonal header probe: look for 20..70 deg segments in top-left 38%x38% region.
-  {
-    const cv::Rect roi(0, 0, std::max(24, (sw * 38) / 100), std::max(24, (sh * 38) / 100));
-    cv::Mat edges;
-    cv::Canny(gray(roi), edges, 50, 150);
-    std::vector<cv::Vec4i> segs;
-    cv::HoughLinesP(edges, segs, 1.0, CV_PI / 180.0, 18,
-                    std::max(14.0, std::min(roi.width, roi.height) * 0.16), 4.0);
-    int diagHits = 0;
-    for (const auto& s : segs) {
-      const double dx = std::fabs((double)(s[2] - s[0]));
-      const double dy = std::fabs((double)(s[3] - s[1]));
-      if (dx < 8.0 || dy < 8.0) continue;
-      const double deg = std::atan2(dy, dx) * 180.0 / CV_PI;
-      if (deg >= 20.0 && deg <= 70.0) ++diagHits;
-    }
-    st.hasDiagonalHeader = (diagHits >= 1);
-  }
-
-  // 2. Special line style (dashed/dotted): count high-frequency horizontal runs on non-solid rows.
-  {
-    int dashedRows = 0;
-    for (int y = 4; y < sh - 4; y += 2) {
-      const uchar* rp = bin.ptr<uchar>(y);
-      int transitions = 0;
-      int ink = 0;
-      uchar prev = 0;
-      for (int x = 0; x < sw; ++x) {
-        const uchar cur = rp[x] ? 1 : 0;
-        ink += cur;
-        if (cur != prev) ++transitions;
-        prev = cur;
-      }
-      if (transitions >= 28 && ink >= sw / 6 && ink <= (sw * 3) / 4 &&
-          cv::countNonZero(hMask.row(y)) < sw / 3) {
-        ++dashedRows;
-      }
-    }
-    st.hasSpecialLineStyle = (dashedRows >= 3);
-  }
-
-  // 3. Faint / broken lines: low contrast along detected lines vs background p85.
-  if (st.hLines >= 2 || st.vLines >= 2) {
-    cv::Mat lineMask;
-    cv::bitwise_or(hMask, vMask, lineMask);
-    const int nz = cv::countNonZero(lineMask);
-    if (nz >= 40) {
-      const double meanLineGray = cv::mean(gray, lineMask)[0];
-      if ((double)bgP85 - meanLineGray < 46.0 || (bgP85 < 242 && (double)bgP85 - meanLineGray < 60.0)) {
-        st.hasFaintBrokenLine = true;
-      }
-    }
-  } else {
-    // Try looser adaptive threshold to see if very faint lines exist that strict threshold missed.
-    cv::Mat faintBin, faintH;
-    cv::adaptiveThreshold(gray, faintBin, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY_INV, 15, 3);
-    cv::morphologyEx(faintBin, faintH, cv::MORPH_OPEN,
-                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hKernW, 1)));
-    if (cv::countNonZero(faintH) > sw * 2) st.hasFaintBrokenLine = true;
-  }
-
-  // 4. Composite / irregular stitched table: compare vertical line X clusters in top vs bottom half.
-  if (sh >= 80 && st.hLines >= 3) {
-    std::vector<int> topV, botV;
-    const int midY = sh / 2;
-    for (int x = 0; x < sw; ++x) {
-      if (cv::countNonZero(vMask.col(x).rowRange(0, midY)) >= std::max(12, midY / 4)) topV.push_back(x);
-      if (cv::countNonZero(vMask.col(x).rowRange(midY, sh)) >= std::max(12, (sh - midY) / 4))
-        botV.push_back(x);
-    }
-    const auto topC = clusterLinePositions(topV, 5);
-    const auto botC = clusterLinePositions(botV, 5);
-    if (topC.size() >= 3 && botC.size() >= 3) {
-      int unmatched = 0;
-      for (int tx : topC) {
-        bool hit = false;
-        for (int bx : botC) {
-          if (std::abs(tx - bx) <= 6) {
-            hit = true;
-            break;
-          }
-        }
-        if (!hit) ++unmatched;
-      }
-      const double mismatch = (double)unmatched / (double)topC.size();
-      if (mismatch >= 0.45 && std::abs((int)topC.size() - (int)botC.size()) >= 1) {
-        st.hasCompositeMismatch = true;
-      }
-    }
-  }
-
-  // 5. Merged cells: notable mix of partial-span and full-span internal lines.
-  if (st.hLines >= 3 && st.vLines >= 3 && (partialH >= 2 || partialV >= 2)) {
-    st.hasMergedSpans = true;
-  }
-
-  // 6. Nested table & multi-table adjacent via grid-union contours.
-  {
-    cv::Mat grid;
-    cv::bitwise_or(hMask, vMask, grid);
-    cv::dilate(grid, grid, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
-    std::vector<std::vector<cv::Point>> contours;
-    std::vector<cv::Vec4i> hierarchy;
-    cv::findContours(grid, contours, hierarchy, cv::RETR_TREE, cv::CHAIN_APPROX_SIMPLE);
-    const double imgArea = (double)sw * (double)sh;
-    int largeTopLevel = 0;
-    for (size_t i = 0; i < contours.size(); ++i) {
-      const cv::Rect br = cv::boundingRect(contours[i]);
-      const double area = (double)br.width * (double)br.height;
-      const double frac = area / imgArea;
-      if (hierarchy[i][3] < 0 && frac >= 0.08 && br.width >= sw / 4 && br.height >= sh / 5) {
-        ++largeTopLevel;
-      }
-      // Nested child box inside a parent box that itself is inside a larger outer frame.
-      if (hierarchy[i][3] >= 0 && frac >= 0.03 && frac <= 0.42 &&
-          br.width >= 36 && br.height >= 28) {
-        int parent = hierarchy[i][3];
-        if (parent >= 0 && hierarchy[parent][3] >= 0) {
-          st.hasNestedBox = true;
-        }
-      }
-    }
-    if (largeTopLevel >= 2) st.hasMultiTable = true;
-  }
-
-  // 7. Color / zebra-striped rows: alternating row luminance/chroma bands.
-  if (hCenters.size() >= 5) {
-    int altCount = 0;
-    std::vector<double> rowLums;
-    std::vector<double> rowChromas;
-    for (size_t i = 0; i + 1 < hCenters.size(); ++i) {
-      const int y0 = hCenters[i] + 2;
-      const int y1 = hCenters[i + 1] - 2;
-      if (y1 - y0 < 4) continue;
-      cv::Rect band(std::max(0, sw / 10), y0, std::max(1, (sw * 8) / 10), y1 - y0);
-      cv::Scalar mb = cv::mean(smallBgr(band));
-      const double lum = 0.114 * mb[0] + 0.587 * mb[1] + 0.299 * mb[2];
-      const double ch = std::max({mb[0], mb[1], mb[2]}) - std::min({mb[0], mb[1], mb[2]});
-      rowLums.push_back(lum);
-      rowChromas.push_back(ch);
-    }
-    for (size_t i = 2; i < rowLums.size(); ++i) {
-      const double d1 = rowLums[i] - rowLums[i - 1];
-      const double d0 = rowLums[i - 1] - rowLums[i - 2];
-      if ((d1 * d0 < 0.0 && std::fabs(d1) >= 8.0 && std::fabs(d0) >= 8.0) ||
-          (rowChromas[i] >= 18.0 && std::fabs(rowChromas[i] - rowChromas[i - 1]) >= 10.0)) {
-        ++altCount;
-      }
-    }
-    if (altCount >= 2) st.hasZebraStripes = true;
-  }
-
-  // 8. Complex mixed content (QR/barcode/embedded images/heavy wrapped text): dense square blocks.
-  {
-    cv::Mat textOnly;
-    cv::Mat linesUnion;
-    cv::bitwise_or(hMask, vMask, linesUnion);
-    cv::dilate(linesUnion, linesUnion, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
-    cv::subtract(bin, linesUnion, textOnly);
-
-    const int block = std::max(16, std::min(sw, sh) / 12);
-    int denseSquareBlocks = 0;
-    for (int y = 0; y + block <= sh; y += block) {
-      for (int x = 0; x + block <= sw; x += block) {
-        const double fill =
-            (double)cv::countNonZero(textOnly(cv::Rect(x, y, block, block))) /
-            (double)(block * block);
-        if (fill >= 0.36 && fill <= 0.78) ++denseSquareBlocks;
-      }
-    }
-    if (denseSquareBlocks >= 2) st.hasComplexContent = true;
-
-    // 9. Vertical/rotated text bias: compare vertical vs horizontal Sobel gradient energy on text.
-    cv::Mat gx, gy;
-    cv::Sobel(gray, gx, CV_32F, 1, 0, 3);
-    cv::Sobel(gray, gy, CV_32F, 0, 1, 3);
-    const double sumGx = cv::sum(cv::abs(gx))[0];
-    const double sumGy = cv::sum(cv::abs(gy))[0];
-    if (st.vLines > st.hLines * 2 + 2 && sumGx > sumGy * 1.35) {
-      st.hasVerticalTextBias = true;
-    }
-  }
-
-  return st;
-}
-
 }  // namespace preprocess_detail
 
-// Resolves a user-selected preset mode (one of the 16 complex table modes) into concrete
-// CV preprocessing, OCR refinement, and grid-sensitivity options.
+// Resolves an explicit preset mode into orthogonal image-quality options.
+// Never forces GridSensitivity::High so CV gridlines cannot blindly override neural models.
 inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
                                                          bool isPdfPage = false) {
   PreprocessDetectionResult res;
   res.detectedMode = mode;
   res.modeKey = preprocessModeKey(mode);
   res.modeNameZh = preprocessModeNameZh(mode);
+  res.gridSensitivity = GridSensitivity::Auto;
   switch (mode) {
-    case PreprocessMode::UltraWide:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
+    case PreprocessMode::RawModel:
+      res.preprocessOpt = {false, false, false, false, false, false};
       res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "超宽多列小字表：裁剪留白 + 低置信度二次精识";
+      res.enableColorRules = false;
+      res.reasonZh = "跳过 OpenCV 像素改写与 CV 格线强接管，仅做低置信度 OCR 二次精识";
       break;
-    case PreprocessMode::UltraLong:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::Auto;
-      res.reasonZh = "超长/跨页表：保留长表分段识别 + 低置信度精识";
-      break;
-    case PreprocessMode::Dense:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "高密紧凑表：高敏网格切分 + 小单元格二次精识";
-      break;
-    case PreprocessMode::MergedCells:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "合并单元格表：自适应网格 + 跨行跨列结构还原";
-      break;
-    case PreprocessMode::NestedTable:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "嵌套表（表中表）：高敏细粒度网格 + 低置信度精识";
-      break;
-    case PreprocessMode::DiagonalHeader:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "斜线表头表：彩色/斜线表头保护 + 低置信度精识";
-      break;
-    case PreprocessMode::CompositeIrregular:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "异形/拼接复合表：高敏非对齐列检测 + 精识";
-      break;
-    case PreprocessMode::HybridBorderless:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "无线/有线混合表：高敏边界检测 + 彩色格线增强";
-      break;
-    case PreprocessMode::SpecialLineStyle:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "特殊线型表（虚线/点线/双线）：高敏格线连接 + 彩色线检测";
-      break;
-    case PreprocessMode::FaintBrokenLine:
+    case PreprocessMode::ScanPhoto:
       res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage};
       res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "浅色/断线表：匀光增对比 + 高敏格线与彩色线检测";
+      res.enableColorRules = false;
+      res.reasonZh = "扫描/拍照增强：去留白 + 倾斜校正 + 阴影匀光 + 低置信度精识";
       break;
-    case PreprocessMode::HeavyInterference:
-      res.preprocessOpt = {!isPdfPage, false, false, true, true, !isPdfPage};
+    case PreprocessMode::Interference:
+      res.preprocessOpt = {!isPdfPage, false, false, true, true, false};
       res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "强干扰/遮挡表：去水印 + 去红章 + 匀光去干扰";
+      res.enableColorRules = false;
+      res.reasonZh = "干扰清理：去水印 + 去红章 + 低置信度精识";
       break;
-    case PreprocessMode::ColorZebra:
+    case PreprocessMode::DarkColor:
       res.preprocessOpt = {!isPdfPage, true, false, false, false, false};
       res.enableRefineLowConf = true;
       res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "彩底/斑马纹表：深底自动反色 + 彩色格线检测 + 精识";
-      break;
-    case PreprocessMode::ComplexContent:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "复杂内容混排表：多行/勾选框/公式低置信度精识";
-      break;
-    case PreprocessMode::RotatedVertical:
-      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "旋转/竖排表：自动页面方向校正 + 纠偏与精识";
-      break;
-    case PreprocessMode::WarpedDistorted:
-      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage};
-      res.enableRefineLowConf = true;
-      res.enableColorRules = true;
-      res.gridSensitivity = GridSensitivity::High;
-      res.reasonZh = "形变/畸变表：去留白 + 倾斜校正 + 阴影匀光 + 高敏网格";
-      break;
-    case PreprocessMode::MultiTableAdjacent:
-      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
-      res.enableRefineLowConf = true;
-      res.gridSensitivity = GridSensitivity::Adaptive;
-      res.reasonZh = "多表紧邻/并排表：裁剪外留白 + 多区域自适应切分";
+      res.reasonZh = "深色/彩底增强：深色反色 + 彩色格线感知 + 低置信度精识";
       break;
     case PreprocessMode::Auto:
     case PreprocessMode::Manual:
@@ -1817,35 +1455,41 @@ inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
   return res;
 }
 
-// Fast pure-CV classifier for Auto mode (~3-12 ms on typical captures).
-// Inspects aspect ratio, luminance/zebra shading, lighting unevenness, skew angle,
-// watermarks/red stamps, and structural grid topology to match one of the 16 table modes,
-// returning both the human-readable mode/reason (displayed before processing) and tailored options.
+// Model-first, orthogonal image-quality gating for Auto mode.
+// Replaces the brittle 16-class OpenCV topology classifier:
+//   1. Never guesses table topology (diagonal/nested/dashed/merged/etc.) from a thumbnail.
+//   2. Evaluates independent image-quality defects orthogonally (dark mode, wide margins,
+//      strong skew, watermark, red stamp, neutral-paper illumination gradient) so multiple
+//      real defects compose cleanly instead of masking each other in an if/else-if tree.
+//   3. Excludes colored headers/zebra cells when measuring background unevenness so clean
+//      digital screenshots never trigger destructive scan normalization.
+//   4. Keeps GridSensitivity::Auto and relies on neural OCR confidence for low-conf refinement.
 inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
                                                       bool isPdfPage = false) {
   PreprocessDetectionResult res;
-  res.detectedMode = PreprocessMode::MergedCells;
-  res.modeKey = preprocessModeKey(PreprocessMode::MergedCells);
-  res.modeNameZh = preprocessModeNameZh(PreprocessMode::MergedCells);
+  res.detectedMode = PreprocessMode::Auto;
+  res.modeKey = preprocessModeKey(PreprocessMode::Auto);
+  res.modeNameZh = preprocessModeNameZh(PreprocessMode::Auto);
+  res.gridSensitivity = GridSensitivity::Auto;
+  res.enableRefineLowConf = true;
+
   if (bgr.empty() || bgr.type() != CV_8UC3 || bgr.rows < 48 || bgr.cols < 48) {
-    res.reasonZh = "图像尺寸较小，按常规有线表处理";
+    res.reasonZh = "原图直出（模型优先）";
     return res;
   }
 
   const int h = bgr.rows, w = bgr.cols;
-  const double aspectW = (double)w / (double)h;
-  const double aspectH = (double)h / (double)w;
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
 
-  // 1. Strided global luminance & chroma statistics + 4x4 local background unevenness.
+  // 1. Strided global luminance & neutral-paper 4x4 background unevenness.
+  // Colored cells (chroma >= 24) and dark ink (gv < 140) are excluded from cellSamples so
+  // colored headers or zebra-striped digital tables are NOT misclassified as uneven scans.
   const int stepY = std::max(1, h / 128);
   const int stepX = std::max(1, w / 128);
   std::vector<uchar> samples;
   samples.reserve(128 * 128);
-  std::vector<uchar> brightChromas;
-  brightChromas.reserve(8192);
-  std::vector<uchar> cellSamples[16];
+  std::vector<uchar> neutralCellSamples[16];
   int brightCount = 0;
   int totalCount = 0;
   for (int y = 0; y < h; y += stepY) {
@@ -1855,32 +1499,20 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
     for (int x = 0; x < w; x += stepX) {
       const uchar gv = gp[x];
       samples.push_back(gv);
-      const int cx = std::min(3, (x * 4) / w);
-      cellSamples[cy * 4 + cx].push_back(gv);
-      if (gv > 150) {
-        ++brightCount;
-        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
-        brightChromas.push_back((uchar)(std::max({b, g, r}) - std::min({b, g, r})));
-      }
+      if (gv > 150) ++brightCount;
       ++totalCount;
+      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+      const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+      if (gv >= 140 && chroma < 24) {
+        const int cx = std::min(3, (x * 4) / w);
+        neutralCellSamples[cy * 4 + cx].push_back(gv);
+      }
     }
   }
+
   const int med = preprocess_detail::medianByte(samples);
   const double brightRatio = totalCount > 0 ? (double)brightCount / (double)totalCount : 1.0;
-
-  if (med < 105 && brightRatio < 0.35) {
-    res.hasDarkBackground = true;
-    res.hasWideMargins = !isPdfPage && preprocess_detail::probeWideSolidMargins(gray);
-    res.detectedMode = PreprocessMode::ColorZebra;
-    res.modeKey = preprocessModeKey(PreprocessMode::ColorZebra);
-    res.modeNameZh = preprocessModeNameZh(PreprocessMode::ColorZebra);
-    res.preprocessOpt = {res.hasWideMargins, true, false, false, false, false};
-    res.enableColorRules = true;
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    res.reasonZh = "深色底纹/深底白字（亮度中位数 " + std::to_string(med) + "）";
-    return res;
-  }
+  res.hasDarkBackground = (med < 105 && brightRatio < 0.35);
 
   std::vector<uchar> sortedLum = samples;
   const size_t i85 = (sortedLum.size() * 85) / 100;
@@ -1888,179 +1520,79 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
   const int p85 = (int)sortedLum[i85];
   res.bgLuminanceP85 = p85;
 
-  const int bgChroma = brightChromas.empty() ? 0 : preprocess_detail::medianByte(brightChromas);
-
   int minCellP85 = 255, maxCellP85 = 0, validCells = 0;
   for (int i = 0; i < 16; ++i) {
-    auto& cs = cellSamples[i];
-    if (cs.size() < 16) continue;
+    auto& cs = neutralCellSamples[i];
+    if (cs.size() < 24) continue;
     const size_t ci85 = (cs.size() * 85) / 100;
     std::nth_element(cs.begin(), cs.begin() + (std::ptrdiff_t)ci85, cs.end());
     const int cp85 = (int)cs[ci85];
-    if (cp85 >= 140) {
-      minCellP85 = std::min(minCellP85, cp85);
-      maxCellP85 = std::max(maxCellP85, cp85);
-      ++validCells;
-    }
+    minCellP85 = std::min(minCellP85, cp85);
+    maxCellP85 = std::max(maxCellP85, cp85);
+    ++validCells;
   }
-  const int bgRange = (validCells >= 6 && maxCellP85 >= minCellP85) ? (maxCellP85 - minCellP85) : 0;
+  const int bgRange = (validCells >= 8 && maxCellP85 >= minCellP85) ? (maxCellP85 - minCellP85) : 0;
   res.bgUnevenness = bgRange;
 
-  // 2. Wide solid margins & skew angle.
+  // 2. Orthogonal geometry probes (margins & skew). Never early-return on dark mode so
+  // padded or tilted dark-mode captures still get cropped/deskewed when genuinely needed.
   res.hasWideMargins = !isPdfPage && preprocess_detail::probeWideSolidMargins(gray);
   res.skewAngleDeg = isPdfPage ? 0.0 : preprocess_detail::probeSkewAngleDeg(gray);
   const double absSkew = std::fabs(res.skewAngleDeg);
+  const bool needDeskew = !isPdfPage && absSkew >= 0.8;
 
-  // 3. Downscaled probes for visual interference, color rules, and table topology.
-  const double scale = std::min(1.0, 560.0 / (double)std::max(h, w));
-  cv::Mat smallBgr;
-  if (scale < 1.0) {
-    cv::resize(bgr, smallBgr,
-               cv::Size(std::max(1, (int)std::lround(w * scale)),
-                        std::max(1, (int)std::lround(h * scale))),
-               0, 0, cv::INTER_AREA);
-  } else {
-    smallBgr = bgr;
+  // 3. Orthogonal interference & color probes on a downscaled copy (light-background images only).
+  if (!res.hasDarkBackground) {
+    const double scale = std::min(1.0, 560.0 / (double)std::max(h, w));
+    cv::Mat smallBgr;
+    if (scale < 1.0) {
+      cv::resize(bgr, smallBgr,
+                 cv::Size(std::max(1, (int)std::lround(w * scale)),
+                          std::max(1, (int)std::lround(h * scale))),
+                 0, 0, cv::INTER_AREA);
+    } else {
+      smallBgr = bgr;
+    }
+    res.hasRedStamp = preprocess_detail::probeRedStampFast(smallBgr);
+    res.hasWatermark = preprocess_detail::probeWatermarkFast(smallBgr, p85);
+    res.hasColorRules = !res.hasRedStamp && preprocess_detail::probeColorTableFast(smallBgr);
   }
-  res.hasRedStamp = preprocess_detail::probeRedStampFast(smallBgr);
-  res.hasWatermark = preprocess_detail::probeWatermarkFast(smallBgr, p85);
-  res.hasColorRules = !res.hasRedStamp && preprocess_detail::probeColorTableFast(smallBgr);
-  const preprocess_detail::TableStructureProbes st =
-      preprocess_detail::probeTableStructureFast(smallBgr, p85);
 
-  auto appendReason = [&](std::string& dst, const std::string& part) {
+  // 4. Conservative neutral-paper illumination normalization gate (avoids washing out clean tables).
+  const bool needNormalizeScan =
+      !isPdfPage && !res.hasDarkBackground &&
+      ((bgRange >= 34) || (bgRange >= 24 && p85 < 232));
+
+  res.preprocessOpt.cropMargins = res.hasWideMargins;
+  res.preprocessOpt.invertDarkMode = res.hasDarkBackground;
+  res.preprocessOpt.deskew = needDeskew;
+  res.preprocessOpt.removeWatermark = res.hasWatermark;
+  res.preprocessOpt.removeRedStamp = res.hasRedStamp;
+  res.preprocessOpt.normalizeScan = needNormalizeScan;
+  res.enableColorRules = res.hasColorRules || res.hasDarkBackground;
+  res.enableRefineLowConf = true;
+  res.gridSensitivity = GridSensitivity::Auto;
+
+  auto appendReason = [&](const std::string& part) {
     if (part.empty()) return;
-    if (!dst.empty()) dst += "、";
-    dst += part;
+    if (!res.reasonZh.empty()) res.reasonZh += " + ";
+    res.reasonZh += part;
   };
+  if (res.hasWideMargins) appendReason("裁剪宽留白");
+  if (res.hasDarkBackground) appendReason("深色反色");
+  if (needDeskew) appendReason("倾斜校正(" + preprocess_detail::formatDeg1(absSkew) + "°)");
+  if (res.hasWatermark) appendReason("去水印");
+  if (res.hasRedStamp) appendReason("去红章");
+  if (needNormalizeScan) appendReason("阴影匀光");
 
-  // 4. Priority-ordered classification across the 16 table modes.
-  const bool isWarped =
-      (bgRange >= 26) || (bgRange >= 16 && absSkew >= 1.2) ||
-      (absSkew >= 2.0 && p85 < 248) || (p85 < 220 && bgChroma >= 14);
-  const bool isDense =
-      (st.hLines >= 14 && st.vLines >= 8) ||
-      (st.hLines >= 10 && st.medianRowGap > 0.0 && st.medianRowGap <= 18.0 &&
-       st.vLines >= 6 && st.medianColGap > 0.0 && st.medianColGap <= 48.0);
-  const bool isHybrid =
-      ((st.hLines >= 3 && st.vLines <= 1) || (st.vLines >= 3 && st.hLines <= 1) ||
-       (st.hLines <= 1 && st.vLines <= 1));
-
-  if (isWarped) {
-    res.detectedMode = PreprocessMode::WarpedDistorted;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, res.hasWatermark,
-                         res.hasRedStamp, !isPdfPage && p85 < 248};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::High;
-    if (bgRange >= 16) appendReason(res.reasonZh, "光照/阴影不均(差值 " + std::to_string(bgRange) + ")");
-    if (absSkew >= 0.6) appendReason(res.reasonZh, "倾斜 " + preprocess_detail::formatDeg1(absSkew) + "°");
-    if (p85 < 225) appendReason(res.reasonZh, "底色偏暗(p85=" + std::to_string(p85) + ")");
-  } else if (res.hasRedStamp || res.hasWatermark) {
-    res.detectedMode = PreprocessMode::HeavyInterference;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, res.hasWatermark,
-                         res.hasRedStamp, !isPdfPage && p85 < 244};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    if (res.hasRedStamp) appendReason(res.reasonZh, "检测到红色印章/批注");
-    if (res.hasWatermark) appendReason(res.reasonZh, "检测到半透明水印");
-  } else if (st.hasVerticalTextBias) {
-    res.detectedMode = PreprocessMode::RotatedVertical;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, "检测到竖向排布/90°旋转梯度特征");
-  } else if (st.hasMultiTable) {
-    res.detectedMode = PreprocessMode::MultiTableAdjacent;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, "检测到多组独立表格外框紧邻/并排");
-  } else if (st.hasDiagonalHeader) {
-    res.detectedMode = PreprocessMode::DiagonalHeader;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, "左上角表头检测到对角斜线分隔");
-  } else if (st.hasNestedBox) {
-    res.detectedMode = PreprocessMode::NestedTable;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::High;
-    appendReason(res.reasonZh, "检测到外框单元格内嵌套子表结构");
-  } else if (st.hasCompositeMismatch) {
-    res.detectedMode = PreprocessMode::CompositeIrregular;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::High;
-    appendReason(res.reasonZh, "上下区域竖线列对齐显著不一致");
-  } else if (st.hasSpecialLineStyle) {
-    res.detectedMode = PreprocessMode::SpecialLineStyle;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::High;
-    appendReason(res.reasonZh, "检测到虚线/点线等断续特殊线型");
-  } else if (st.hasFaintBrokenLine || (p85 >= 165 && p85 < 242 && bgRange >= 10)) {
-    res.detectedMode = PreprocessMode::FaintBrokenLine;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, !isPdfPage && p85 < 248};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::High;
-    appendReason(res.reasonZh, "检测到低对比度浅色线或扫描断线");
-  } else if (st.hasZebraStripes || res.hasColorRules) {
-    res.detectedMode = PreprocessMode::ColorZebra;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, st.hasZebraStripes ? "检测到交替斑马纹/彩色底纹" : "检测到彩色表头或边框");
-  } else if (aspectW >= 2.5 || st.vLines >= 14) {
-    res.detectedMode = PreprocessMode::UltraWide;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, "宽幅多列表格（宽高比 " + preprocess_detail::formatDeg1(aspectW) + "，列线 " +
-                                   std::to_string(st.vLines) + "）");
-  } else if (aspectH >= 2.1 || (isPdfPage && st.hLines >= 18)) {
-    res.detectedMode = PreprocessMode::UltraLong;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::Auto;
-    appendReason(res.reasonZh, "纵向超长/跨页表格（高宽比 " + preprocess_detail::formatDeg1(aspectH) + "）");
-  } else if (isDense) {
-    res.detectedMode = PreprocessMode::Dense;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.gridSensitivity = GridSensitivity::High;
-    appendReason(res.reasonZh, "高密紧凑网格（横线 " + std::to_string(st.hLines) + " / 竖线 " +
-                                   std::to_string(st.vLines) + "）");
-  } else if (isHybrid) {
-    res.detectedMode = PreprocessMode::HybridBorderless;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::High;
-    appendReason(res.reasonZh, "内部横/竖线缺失，呈无线或混合表特征");
-  } else if (st.hasComplexContent) {
-    res.detectedMode = PreprocessMode::ComplexContent;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = true;
-    res.enableColorRules = true;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, "单元格含密集文本块/二维码或混排元素");
+  if (!res.preprocessOpt.any()) {
+    res.modeNameZh = "原图直出（模型优先）";
+    res.reasonZh = res.enableColorRules
+                       ? "图像清晰，不做像素改写，仅开启彩色格线感知与低置信度精识"
+                       : "图像清晰，不做像素改写，直接由神经网络识别";
   } else {
-    res.detectedMode = PreprocessMode::MergedCells;
-    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
-    res.enableRefineLowConf = st.hasMergedSpans;
-    res.gridSensitivity = GridSensitivity::Adaptive;
-    appendReason(res.reasonZh, st.hasMergedSpans ? "检测到跨行/跨列局部中断线" : "标准有线/合并单元格结构");
+    res.modeNameZh = "智能自适应";
   }
-
-  res.modeKey = preprocessModeKey(res.detectedMode);
-  res.modeNameZh = preprocessModeNameZh(res.detectedMode);
   return res;
 }
 
