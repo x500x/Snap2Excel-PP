@@ -596,7 +596,469 @@ inline cv::Mat maybeNormalizeScannedPage(const cv::Mat& bgr, PreprocessInfo* inf
   return out;
 }
 
+// Removes repeating diagonal translucent watermarks (e.g. "CONFIDENTIAL", "ARCHIVED",
+// "内部机密 严禁外传") without touching clean tables, faint horizontal/vertical grid lines,
+// or shaded cells. Gated by directional projection (Radon) variance: a repeating diagonal
+// watermark exhibits a strong projection peak along its slant angle (15..75 deg), whereas
+// axis-aligned table content peaks at 0/90 deg.
+inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 160 || w < 160) return bgr;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  // Estimate page background luminance (90th percentile on a strided sample).
+  const int stepY = std::max(1, h / 128);
+  const int stepX = std::max(1, w / 128);
+  std::vector<uchar> samples;
+  samples.reserve(128 * 128);
+  for (int y = 0; y < h; y += stepY) {
+    const uchar* p = gray.ptr<uchar>(y);
+    for (int x = 0; x < w; x += stepX) samples.push_back(p[x]);
+  }
+  if (samples.size() < 64) return bgr;
+  const size_t i90 = (samples.size() * 90) / 100;
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i90, samples.end());
+  const int bgLum = (int)samples[i90];
+  if (bgLum < 220) return bgr;
+
+  cv::Mat darkMask = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat wmCand = cv::Mat::zeros(h, w, CV_8U);
+  const int wmHi = bgLum - 12;
+  for (int y = 0; y < h; ++y) {
+    const uchar* bp = bgr.ptr<uchar>(y);
+    const uchar* gp = gray.ptr<uchar>(y);
+    uchar* dp = darkMask.ptr<uchar>(y);
+    uchar* wp = wmCand.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+      const int mx = std::max({b, g, r});
+      const int mn = std::min({b, g, r});
+      const int chroma = mx - mn;
+      const int gv = gp[x];
+      if (gv < 120 && chroma < 40) {
+        dp[x] = 255;
+      } else if (gv >= 165 && gv <= wmHi && chroma <= 25) {
+        wp[x] = 255;
+      }
+    }
+  }
+
+  cv::Mat darkDil;
+  cv::dilate(darkMask, darkDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+  wmCand.setTo(0, darkDil);
+
+  // Exclude axis-aligned faint grid lines and solid shaded cell fills.
+  cv::Mat hline, vline, solid;
+  cv::morphologyEx(wmCand, hline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(21, 1)));
+  cv::morphologyEx(wmCand, vline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 21)));
+  cv::morphologyEx(wmCand, solid, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+  cv::dilate(solid, solid, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(13, 13)));
+
+  cv::Mat wmClean = wmCand.clone();
+  wmClean.setTo(0, hline);
+  wmClean.setTo(0, vline);
+  wmClean.setTo(0, solid);
+
+  // Fast directional projection (Radon variance) on a <= 400 px downscaled copy.
+  const double scale = std::min(1.0, 400.0 / (double)std::max(h, w));
+  const int sw = std::max(16, (int)std::lround(w * scale));
+  const int sh = std::max(16, (int)std::lround(h * scale));
+  cv::Mat smallMask;
+  cv::resize(wmClean, smallMask, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+  cv::Mat smallBin;
+  cv::threshold(smallMask, smallBin, 30, 1, cv::THRESH_BINARY);
+  if (cv::countNonZero(smallBin) < 150) return bgr;
+
+  const cv::Point2f center((float)sw * 0.5f, (float)sh * 0.5f);
+  double bestDiagVar = 0.0;
+  double hvMaxVar = 0.0;
+  cv::Mat rot;
+  for (int ang = -75; ang <= 90; ang += 5) {
+    cv::Mat M = cv::getRotationMatrix2D(center, (double)ang, 1.0);
+    cv::warpAffine(smallBin, rot, M, cv::Size(sw, sh), cv::INTER_NEAREST, cv::BORDER_CONSTANT, 0);
+    double sum = 0.0, sumSq = 0.0;
+    for (int y = 0; y < sh; ++y) {
+      const uchar* rp = rot.ptr<uchar>(y);
+      int rowSum = 0;
+      for (int x = 0; x < sw; ++x) rowSum += rp[x];
+      sum += (double)rowSum;
+      sumSq += (double)rowSum * (double)rowSum;
+    }
+    const double mean = sum / (double)sh;
+    const double var = std::max(0.0, sumSq / (double)sh - mean * mean);
+    if (std::abs(ang) <= 10 || std::abs(ang) >= 80) {
+      hvMaxVar = std::max(hvMaxVar, var);
+    } else {
+      bestDiagVar = std::max(bestDiagVar, var);
+    }
+  }
+
+  const double ratio = bestDiagVar / std::max(1e-6, hvMaxVar);
+  if (ratio <= 1.35 || bestDiagVar <= 80.0) return bgr;
+
+  // Confirmed diagonal translucent watermark. Erase watermark pixels + 1-px antialiased
+  // fringe while strictly guarding dark text/rules and H/V grid lines.
+  cv::Mat eraseMask;
+  cv::dilate(wmClean, eraseMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+  cv::Mat darkGuard;
+  cv::dilate(darkMask, darkGuard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  eraseMask.setTo(0, darkGuard);
+  eraseMask.setTo(0, hline);
+  eraseMask.setTo(0, vline);
+  if (cv::countNonZero(eraseMask) == 0) return bgr;
+
+  // Local morphological dilation preserves white paper as well as pastel cell highlights.
+  cv::Mat localBg;
+  cv::dilate(bgr, localBg, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15)));
+  cv::Mat out = bgr.clone();
+  localBg.copyTo(out, eraseMask);
+  if (info) info->watermarkRemoved = true;
+  return out;
+}
+
+// Removes high-chroma interference overlays (official stamps, red/blue handwritten
+// annotations, ovals, strikethroughs, wavy lines, checkmarks) while preserving both
+// underlying dark table text and legitimate non-overlapping colored table text/fills.
+//
+// Two-stage geometric gate:
+//   Stage 1 (image gate): activates ONLY when at least one thin high-chroma stroke
+//     component physically crosses a neutral dark table grid line (present on both sides)
+//     AND actually covers neutral dark text, with >= 85% free colored pixels (excludes
+//     ClearType subpixel fringes, colored headers, zebra fills, and embedded diagrams).
+//     A strikethrough must also run through dark text rather than along a table border.
+//   Stage 2 (dominant-channel restoration): for each crossing or text-overlapping colored
+//     component, replaces colored pixels using the ink's dominant RGB channel so the ink
+//     disappears into the local background while alpha-blended black text underneath is
+//     recovered cleanly.
+inline cv::Mat maybeRemoveColoredOverlays(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 120 || w < 120) return bgr;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  // Per-channel saturated ink masks (0=Blue, 1=Green, 2=Red). Separating by dominant
+  // channel ensures pastel yellow highlighters never block red/blue stamps or annotations
+  // drawn on top of them, and prevents adjacent red annotations and blue checkmarks from
+  // merging into a single component with a mismatched dominant channel.
+  cv::Mat darkNeutral = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat chRaw[3];
+  int chCounts[3] = {0, 0, 0};
+  for (int c = 0; c < 3; ++c) chRaw[c] = cv::Mat::zeros(h, w, CV_8U);
+
+  for (int y = 0; y < h; ++y) {
+    const uchar* bp = bgr.ptr<uchar>(y);
+    const uchar* gp = gray.ptr<uchar>(y);
+    uchar* dnp = darkNeutral.ptr<uchar>(y);
+    uchar* cp0 = chRaw[0].ptr<uchar>(y);
+    uchar* cp1 = chRaw[1].ptr<uchar>(y);
+    uchar* cp2 = chRaw[2].ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+      const int mx = std::max({b, g, r});
+      const int mn = std::min({b, g, r});
+      const int chroma = mx - mn;
+      if (gp[x] < 150 && chroma < 30) dnp[x] = 255;
+
+      const int rDom = r - std::max(g, b);
+      const int bDom = b - std::max(r, g);
+      const int gDom = g - std::max(r, b);
+      if (rDom >= 36 && mn <= 205 && rDom * 255 >= 48 * std::max(1, r)) {
+        cp2[x] = 255;
+        ++chCounts[2];
+      } else if (bDom >= 42 && mn <= 205 && bDom * 255 >= 55 * std::max(1, b)) {
+        cp0[x] = 255;
+        ++chCounts[0];
+      } else if (gDom >= 42 && mn <= 185 && gDom * 255 >= 55 * std::max(1, g)) {
+        cp1[x] = 255;
+        ++chCounts[1];
+      }
+    }
+  }
+  if (chCounts[0] + chCounts[1] + chCounts[2] < 80) return bgr;
+
+  // Neutral dark table grid lines (H and V).
+  const int hk = std::max(30, w / 10);
+  const int vk = std::max(30, h / 8);
+  cv::Mat hlines, vlines, grid, gridDil;
+  cv::morphologyEx(darkNeutral, hlines, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::morphologyEx(darkNeutral, vlines, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  cv::bitwise_or(hlines, vlines, grid);
+  cv::dilate(grid, gridDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+
+  // Neutral dark table text (excluding grid lines).
+  cv::Mat darkText = cv::Mat::zeros(h, w, CV_8U);
+  for (int y = 0; y < h; ++y) {
+    const uchar* bp = bgr.ptr<uchar>(y);
+    const uchar* gp = gray.ptr<uchar>(y);
+    const uchar* gdp = gridDil.ptr<uchar>(y);
+    uchar* dtp = darkText.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      if (gdp[x]) continue;
+      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+      const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+      if (gp[x] < 95 && chroma < 28) dtp[x] = 255;
+    }
+  }
+  cv::Mat darkTextDil;
+  cv::dilate(darkText, darkTextDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+
+  struct EraseJob {
+    int domCh = 2;
+    cv::Rect roi;
+    cv::Mat mask;
+    cv::Size dilSize = cv::Size(3, 3);
+  };
+  std::vector<EraseJob> jobs;
+  bool hasStrongTrigger = false;
+  const int strikeK = std::max(45, w / 20);
+
+  for (int domCh = 0; domCh < 3; ++domCh) {
+    if (chCounts[domCh] < 40) continue;
+
+    // Exclude solid saturated banners/diagrams of this hue (without letting pastel
+    // cell fills/highlighters hide saturated ink overlays of another hue).
+    cv::Mat fillOpen, fillGuard;
+    cv::morphologyEx(chRaw[domCh], fillOpen, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(11, 11)));
+    cv::dilate(fillOpen, fillGuard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+
+    cv::Mat colStroke = chRaw[domCh].clone();
+    colStroke.setTo(0, fillGuard);
+    if (cv::countNonZero(colStroke) < 40) continue;
+
+    // Separate long horizontal colored strikethrough lines that cross vertical grid
+    // rules before connected-component closing, so they do not glue legitimate colored
+    // cell text (e.g. red numbers) to crossing annotations.
+    cv::Mat colHLine;
+    cv::morphologyEx(colStroke, colHLine, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(strikeK, 1)));
+    cv::Mat colStrokeNoH = colStroke.clone();
+    cv::Mat hlLabels, hlStats, hlCentroids;
+    const int nHL =
+        cv::connectedComponentsWithStats(colHLine, hlLabels, hlStats, hlCentroids, 8, CV_32S);
+    cv::Mat strikeMask = cv::Mat::zeros(h, w, CV_8U);
+    int strikePx = 0;
+    for (int i = 1; i < nHL; ++i) {
+      const int x = hlStats.at<int>(i, cv::CC_STAT_LEFT);
+      const int y = hlStats.at<int>(i, cv::CC_STAT_TOP);
+      const int bw = hlStats.at<int>(i, cv::CC_STAT_WIDTH);
+      const int bh = hlStats.at<int>(i, cv::CC_STAT_HEIGHT);
+      if (bw < strikeK) continue;
+      const cv::Rect vBox(x, std::max(0, y - 2), bw,
+                          std::min(h, y + bh + 2) - std::max(0, y - 2));
+      if (cv::countNonZero(vlines(vBox)) == 0) continue;
+      const cv::Rect box(x, y, bw, bh);
+      const cv::Mat m = (hlLabels(box) == i);
+      strikeMask(box).setTo(255, m);
+      colStrokeNoH(box).setTo(0, m);
+      strikePx += cv::countNonZero(m);
+    }
+    // A long colored horizontal run that crosses vertical rules may be a strikethrough,
+    // but a table's own colored border does exactly the same. A real strike also runs
+    // through dark text, so require that overlap before treating it as interference.
+    const int strikeOverText =
+        strikePx >= 60 ? cv::countNonZero(strikeMask & darkTextDil) : 0;
+    if (strikePx >= 60 && strikeOverText >= 12 && strikeOverText * 20 >= strikePx) {
+      hasStrongTrigger = true;
+      cv::Rect sb = cv::boundingRect(strikeMask);
+      const int pad = 12;
+      const int rx0 = std::max(0, sb.x - pad);
+      const int ry0 = std::max(0, sb.y - pad);
+      const int rx1 = std::min(w, sb.x + sb.width + pad);
+      const int ry1 = std::min(h, sb.y + sb.height + pad);
+      const cv::Rect roi(rx0, ry0, rx1 - rx0, ry1 - ry0);
+      jobs.push_back({domCh, roi, strikeMask(roi).clone(), cv::Size(3, 1)});
+    }
+
+    cv::Mat closed;
+    cv::morphologyEx(colStrokeNoH, closed, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15)));
+    cv::Mat labels, stats, centroids;
+    const int nComp =
+        cv::connectedComponentsWithStats(closed, labels, stats, centroids, 8, CV_32S);
+
+    for (int i = 1; i < nComp; ++i) {
+      const int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+      const int y = stats.at<int>(i, cv::CC_STAT_TOP);
+      const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+      const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+      const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+      if (area < 80) continue;
+
+      const cv::Rect box(x, y, bw, bh);
+      const cv::Mat subLbl = labels(box);
+      const cv::Mat subCol = colStrokeNoH(box);
+      const cv::Mat subDt = darkTextDil(box);
+      const cv::Mat subH = hlines(box);
+      const cv::Mat subV = vlines(box);
+
+      int cpx = 0, overT = 0;
+      std::vector<int> rowCounts((size_t)bh, 0);
+      std::vector<int> colCounts((size_t)bw, 0);
+      std::vector<uchar> hHas((size_t)bh, 0);
+      std::vector<uchar> vHas((size_t)bw, 0);
+
+      for (int ry = 0; ry < bh; ++ry) {
+        const int* lp = subLbl.ptr<int>(ry);
+        const uchar* cp = subCol.ptr<uchar>(ry);
+        const uchar* dp = subDt.ptr<uchar>(ry);
+        const uchar* hp = subH.ptr<uchar>(ry);
+        const uchar* vp = subV.ptr<uchar>(ry);
+        for (int rx = 0; rx < bw; ++rx) {
+          if (hp[rx]) hHas[(size_t)ry] = 1;
+          if (vp[rx]) vHas[(size_t)rx] = 1;
+          if (lp[rx] == i && cp[rx]) {
+            ++cpx;
+            ++rowCounts[(size_t)ry];
+            ++colCounts[(size_t)rx];
+            if (dp[rx]) ++overT;
+          }
+        }
+      }
+      if (cpx < 40) continue;
+      const double fill = (double)cpx / (double)std::max(1, bw * bh);
+      if (fill > 0.58) continue;
+
+      bool crossesH = false;
+      for (int ry = 0; ry < bh && !crossesH; ++ry) {
+        if (!hHas[(size_t)ry]) continue;
+        int above = 0, below = 0;
+        for (int k = std::max(0, ry - 8); k < std::max(0, ry - 1); ++k)
+          above += rowCounts[(size_t)k];
+        for (int k = std::min(bh, ry + 2); k < std::min(bh, ry + 9); ++k)
+          below += rowCounts[(size_t)k];
+        if (above >= 6 && below >= 6) crossesH = true;
+      }
+      bool crossesV = false;
+      for (int rx = 0; rx < bw && !crossesV; ++rx) {
+        if (!vHas[(size_t)rx]) continue;
+        int left = 0, right = 0;
+        for (int k = std::max(0, rx - 8); k < std::max(0, rx - 1); ++k)
+          left += colCounts[(size_t)k];
+        for (int k = std::min(bw, rx + 2); k < std::min(bw, rx + 9); ++k)
+          right += colCounts[(size_t)k];
+        if (left >= 6 && right >= 6) crossesV = true;
+      }
+
+      const double freeRatio = 1.0 - (double)overT / (double)cpx;
+      const bool crosses = crossesH || crossesV;
+      // ClearType subpixel fringes hug every dark glyph edge: after darkTextDil they
+      // still overlap 25-50% of the component. Real ink overlays (stamps, ovals, strikes)
+      // cross text or rules but only graze them, so require a high free-pixel ratio.
+      if (freeRatio < 0.85) continue;
+      // Only activate when colored ink actually covers dark text: an annotation drawn in
+      // an empty cell (or outside the table) does not corrupt OCR, and erasing a clean
+      // rectangle can even destabilise the structure model. Genuine stamps, ovals and
+      // strikes that obscure characters overlap dark text well above this floor.
+      if (crosses && overT >= 12 && cpx >= 60) {
+        hasStrongTrigger = true;
+      }
+      if (crosses || overT >= 8) {
+        const int pad = 12;
+        const int rx0 = std::max(0, x - pad);
+        const int ry0 = std::max(0, y - pad);
+        const int rx1 = std::min(w, x + bw + pad);
+        const int ry1 = std::min(h, y + bh + pad);
+        const cv::Rect roi(rx0, ry0, rx1 - rx0, ry1 - ry0);
+        cv::Mat cm = cv::Mat::zeros(roi.height, roi.width, CV_8U);
+        const int ox = x - rx0;
+        const int oy = y - ry0;
+        for (int ry = 0; ry < bh; ++ry) {
+          const int* lp = subLbl.ptr<int>(ry);
+          const uchar* cp = subCol.ptr<uchar>(ry);
+          uchar* mp = cm.ptr<uchar>(oy + ry) + ox;
+          for (int rx = 0; rx < bw; ++rx) {
+            if (lp[rx] == i && cp[rx]) mp[rx] = 255;
+          }
+        }
+        jobs.push_back({domCh, roi, std::move(cm), cv::Size(3, 3)});
+      }
+    }
+  }
+
+  if (!hasStrongTrigger || jobs.empty()) return bgr;
+
+  cv::Mat out = bgr.clone();
+  for (const auto& job : jobs) {
+    const cv::Rect& roi = job.roi;
+    const int domCh = job.domCh;
+
+    // Estimate the component's pure-ink dominant channel value (75th percentile over the
+    // un-dilated colored stroke pixels) so colored ink over paper/pastel is cleanly
+    // replaced by localBg, while ink overlapping black text recovers crisp neutral gray
+    // directly from domCh rescaled to bgDom (without dark minOther contamination).
+    std::vector<uchar> domSamples;
+    domSamples.reserve(2048);
+    for (int ry = 0; ry < roi.height; ++ry) {
+      const uchar* mp = job.mask.ptr<uchar>(ry);
+      const uchar* src = bgr.ptr<uchar>(roi.y + ry) + 3 * roi.x;
+      for (int rx = 0; rx < roi.width; ++rx) {
+        if (mp[rx]) domSamples.push_back(src[3 * rx + domCh]);
+      }
+    }
+    if (domSamples.empty()) continue;
+    const size_t i75 = (domSamples.size() * 75) / 100;
+    std::nth_element(domSamples.begin(), domSamples.begin() + (std::ptrdiff_t)i75,
+                     domSamples.end());
+    const double inkDom = std::max(1.0, (double)domSamples[i75]);
+
+    cv::Mat dilMask;
+    cv::dilate(job.mask, dilMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, job.dilSize));
+
+    cv::Mat localBg;
+    cv::dilate(bgr(roi), localBg, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15)));
+
+    for (int ry = 0; ry < roi.height; ++ry) {
+      const uchar* mp = dilMask.ptr<uchar>(ry);
+      const uchar* src = bgr.ptr<uchar>(roi.y + ry) + 3 * roi.x;
+      const uchar* bgp = localBg.ptr<uchar>(ry);
+      uchar* dst = out.ptr<uchar>(roi.y + ry) + 3 * roi.x;
+      for (int rx = 0; rx < roi.width; ++rx) {
+        if (!mp[rx]) continue;
+        const int b = src[3 * rx], g = src[3 * rx + 1], r = src[3 * rx + 2];
+        const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+        if (chroma < 18) continue;
+        const double domVal = (double)src[3 * rx + domCh];
+        const double bgDom = (double)bgp[3 * rx + domCh];
+        if (domVal >= inkDom - 26.0) {
+          dst[3 * rx] = bgp[3 * rx];
+          dst[3 * rx + 1] = bgp[3 * rx + 1];
+          dst[3 * rx + 2] = bgp[3 * rx + 2];
+        } else {
+          const int lum = std::clamp((int)std::lround(domVal * (bgDom / inkDom)), 0, 255);
+          dst[3 * rx] = (uchar)lum;
+          dst[3 * rx + 1] = (uchar)lum;
+          dst[3 * rx + 2] = (uchar)lum;
+        }
+      }
+    }
+  }
+
+  if (info) info->redStampRemoved = true;
+  return out;
+}
+
 }  // namespace preprocess_detail
+
+// Automatically suppresses strong visual interference overlays (repeating diagonal
+// translucent watermarks, colored stamps, ovals, strikethroughs, wavy lines, and
+// grid-crossing colored annotations). Strictly gated so clean tables pass through
+// byte-for-byte untouched.
+inline cv::Mat suppressTableInterference(const cv::Mat& bgr, PreprocessInfo* info = nullptr) {
+  if (bgr.empty() || bgr.type() != CV_8UC3) return bgr;
+  cv::Mat cur = bgr;
+  cur = preprocess_detail::maybeRemoveDiagonalWatermark(cur, info);
+  cur = preprocess_detail::maybeRemoveColoredOverlays(cur, info);
+  return cur;
+}
 
 inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions& opt,
                                     PreprocessInfo* info = nullptr) {

@@ -29,6 +29,319 @@
 
 namespace tr {
 
+namespace {
+
+// Pure-CV check for an unambiguous, complete wired table grid (at least 3 full-width
+// horizontal rules and 3 full-height vertical rules forming a closed rectangular frame).
+// Used to override false `wireless_table` classifications when embedded barcodes, QR
+// codes, formulas, or handwritten signatures distract the table classifier.
+bool hasStrongWiredGrid(const cv::Mat& bgr) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 80 || w < 80) return false;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat dark;
+  cv::threshold(gray, dark, 175, 255, cv::THRESH_BINARY_INV);
+
+  const int hk = std::max(40, w / 5);
+  const int vk = std::max(40, h / 5);
+  cv::Mat hMask, vMask;
+  cv::morphologyEx(dark, hMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::morphologyEx(dark, vMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+
+  // Collect horizontal line y-clusters spanning >= 60% of image width (or >= 75% of table span).
+  auto extractSpans = [](const cv::Mat& mask, bool horizontal, int minSpanPx) {
+    struct LineSpan { int pos; int a; int b; };
+    std::vector<LineSpan> raw;
+    const int outer = horizontal ? mask.rows : mask.cols;
+    const int inner = horizontal ? mask.cols : mask.rows;
+    for (int i = 0; i < outer; ++i) {
+      int lo = -1, hi = -1, cnt = 0;
+      for (int j = 0; j < inner; ++j) {
+        const uchar v = horizontal ? mask.at<uchar>(i, j) : mask.at<uchar>(j, i);
+        if (v) {
+          if (lo < 0) lo = j;
+          hi = j;
+          ++cnt;
+        }
+      }
+      if (lo >= 0 && (hi - lo + 1) >= minSpanPx && cnt >= (int)((hi - lo + 1) * 0.65)) {
+        raw.push_back({i, lo, hi});
+      }
+    }
+    std::vector<LineSpan> merged;
+    for (const auto& s : raw) {
+      if (!merged.empty() && s.pos - merged.back().pos <= 6) {
+        merged.back().a = std::min(merged.back().a, s.a);
+        merged.back().b = std::max(merged.back().b, s.b);
+      } else {
+        merged.push_back(s);
+      }
+    }
+    return merged;
+  };
+
+  const auto hLines = extractSpans(hMask, true, std::max(60, w / 2));
+  const auto vLines = extractSpans(vMask, false, std::max(60, h / 2));
+  if (hLines.size() < 3 || vLines.size() < 3) return false;
+
+  // Verify the lines form a coherent closed rectangular table frame.
+  const int tableW = hLines.front().b - hLines.front().a;
+  const int tableH = vLines.front().b - vLines.front().a;
+  if (tableW < w / 2 || tableH < h / 2) return false;
+
+  int hSpanning = 0;
+  for (const auto& hl : hLines) {
+    if (hl.b - hl.a >= (int)(tableW * 0.80)) ++hSpanning;
+  }
+  int vSpanning = 0;
+  for (const auto& vl : vLines) {
+    if (vl.b - vl.a >= (int)(tableH * 0.80)) ++vSpanning;
+  }
+  return hSpanning >= 3 && vSpanning >= 3;
+}
+
+// Visually recovers leading checkbox glyphs (■ solid square / □ hollow square) that
+// OCR detectors or recognizers frequently drop before list items inside table cells.
+// Purely geometric: checks dark non-grid connected components immediately to the left
+// of (or isolated at the left edge of) each OCR text box and verifies strict squareness,
+// corner/border completeness, and interior fill ratio before prepending ■ or □.
+void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) {
+  if (bgr.empty() || ocrBoxes.empty()) return;
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 60 || w < 60) return;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat dark;
+  cv::threshold(gray, dark, 175, 255, cv::THRESH_BINARY_INV);
+
+  const int hk = std::max(30, w / 10);
+  const int vk = std::max(30, h / 8);
+  cv::Mat hLines, vLines, grid, gridDil, ink;
+  cv::morphologyEx(dark, hLines, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::morphologyEx(dark, vLines, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  cv::bitwise_or(hLines, vLines, grid);
+  cv::dilate(grid, gridDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  cv::bitwise_and(dark, ~gridDil, ink);
+
+  cv::Mat labels, stats, centroids;
+  const int nComp = cv::connectedComponentsWithStats(ink, labels, stats, centroids, 8, CV_32S);
+
+  struct CheckboxCand {
+    int x = 0, y = 0, bw = 0, bh = 0;
+    bool solid = false;  // true = ■, false = □
+  };
+  std::vector<CheckboxCand> cands;
+  for (int i = 1; i < nComp; ++i) {
+    const int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+    const int y = stats.at<int>(i, cv::CC_STAT_TOP);
+    const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+    if (bw < 7 || bh < 7 || bw > 30 || bh > 30) continue;
+    const double ar = (double)bw / (double)bh;
+    if (ar < 0.78 || ar > 1.28) continue;
+
+    const double fill = (double)area / (double)(bw * bh);
+    auto meanPatch = [&](int px0, int py0, int px1, int py1) {
+      px0 = std::clamp(px0, 0, bw);
+      px1 = std::clamp(px1, 0, bw);
+      py0 = std::clamp(py0, 0, bh);
+      py1 = std::clamp(py1, 0, bh);
+      if (px1 <= px0 || py1 <= py0) return 0.0;
+      int cnt = 0;
+      for (int ry = py0; ry < py1; ++ry) {
+        const int* lp = labels.ptr<int>(y + ry) + x;
+        for (int rx = px0; rx < px1; ++rx) {
+          if (lp[rx] == i) ++cnt;
+        }
+      }
+      return (double)cnt / (double)((px1 - px0) * (py1 - py0));
+    };
+
+    // Checkboxes are neutral black/gray ink. A colored app/file icon or logo can also
+    // threshold into a compact square, so reject components with noticeable chroma.
+    double chromaSum = 0.0;
+    int chromaCnt = 0;
+    for (int ry = 0; ry < bh; ++ry) {
+      const int* lp = labels.ptr<int>(y + ry) + x;
+      const uchar* bp = bgr.ptr<uchar>(y + ry) + 3 * x;
+      for (int rx = 0; rx < bw; ++rx) {
+        if (lp[rx] != i) continue;
+        const int b = bp[3 * rx], g = bp[3 * rx + 1], r = bp[3 * rx + 2];
+        chromaSum += std::max({b, g, r}) - std::min({b, g, r});
+        ++chromaCnt;
+      }
+    }
+    if (chromaCnt == 0 || chromaSum / chromaCnt > 60.0) continue;
+
+    if (fill >= 0.80) {
+      const int q = std::max(2, std::min(bw, bh) / 4);
+      if (bw <= 2 * q || bh <= 2 * q) continue;
+      const double core = meanPatch(q, q, bw - q, bh - q);
+      const double c1 = meanPatch(0, 0, q, q);
+      const double c2 = meanPatch(bw - q, 0, bw, q);
+      const double c3 = meanPatch(0, bh - q, q, bh);
+      const double c4 = meanPatch(bw - q, bh - q, bw, bh);
+      if (core >= 0.90 && std::min({c1, c2, c3, c4}) >= 0.75) {
+        cands.push_back({x, y, bw, bh, true});
+      }
+    } else if (fill >= 0.15 && fill <= 0.62) {
+      const int t = std::max(2, std::min(bw, bh) / 4);
+      if (bw <= 2 * t || bh <= 2 * t) continue;
+      const double inner = meanPatch(t, t, bw - t, bh - t);
+      if (inner > 0.08) continue;
+      const double top = std::max(meanPatch(0, 0, bw, 1), meanPatch(0, 1, bw, 2));
+      const double bot = std::max(meanPatch(0, bh - 1, bw, bh), meanPatch(0, bh - 2, bw, bh - 1));
+      const double lft = std::max(meanPatch(0, 0, 1, bh), meanPatch(1, 0, 2, bh));
+      const double rgt = std::max(meanPatch(bw - 1, 0, bw, bh), meanPatch(bw - 2, 0, bw - 1, bh));
+      if (std::min({top, bot, lft, rgt}) >= 0.75) {
+        cands.push_back({x, y, bw, bh, false});
+      }
+    }
+  }
+  if (cands.empty()) return;
+
+  auto startsWithCheckbox = [](const std::string& s) {
+    size_t p = 0;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+    const std::string rest = s.substr(p);
+    static const char* const kPrefixes[] = {
+        "\xE2\x96\xA0",  // ■
+        "\xE2\x96\xA1",  // □
+        "\xE2\x98\x91",  // ☑
+        "\xE2\x98\x90",  // ☐
+        "\xE2\x9C\x93",  // ✓
+        "\xE2\x9C\x94",  // ✔
+        "\xE2\x88\x9A",  // √
+        "\xE2\x98\x92",  // ☒
+        "\xE5\x8F\xA3",  // 口 (avoid double-prefixing when rec read □ as 口)
+    };
+    for (const char* pre : kPrefixes) {
+      const size_t len = std::strlen(pre);
+      if (rest.size() >= len && rest.compare(0, len, pre) == 0) return true;
+    }
+    return false;
+  };
+
+  auto crossesVLineBetween = [&](int xA, int xB, int y0, int y1) {
+    const int lo = std::clamp(std::min(xA, xB), 0, w - 1);
+    const int hi = std::clamp(std::max(xA, xB), 0, w - 1);
+    const int ry0 = std::clamp(y0, 0, h - 1);
+    const int ry1 = std::clamp(y1, 0, h);
+    for (int y = ry0; y < ry1; ++y) {
+      const uchar* vp = vLines.ptr<uchar>(y);
+      for (int x = lo; x <= hi; ++x) {
+        if (vp[x]) return true;
+      }
+    }
+    return false;
+  };
+
+  for (size_t bi = 0; bi < ocrBoxes.size(); ++bi) {
+    auto& ob = ocrBoxes[bi];
+    if (ob.text.empty() || startsWithCheckbox(ob.text)) continue;
+
+    const int bx0 = (int)std::lround(ob.rect.x1);
+    const int by0 = (int)std::lround(ob.rect.y1);
+    const int bx1 = (int)std::lround(ob.rect.x2);
+    const int by1 = (int)std::lround(ob.rect.y2);
+    const int boxH = by1 - by0;
+    const int boxW = bx1 - bx0;
+    if (boxH < 10 || boxW < 10) continue;
+    const double boxCy = 0.5 * (by0 + by1);
+
+    int bestIdx = -1;
+    int bestDist = 1000000;
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+      const auto& c = cands[ci];
+      // Size relative to this text line.
+      if (c.bh < (int)(boxH * 0.30) || c.bh > (int)(boxH * 1.20)) continue;
+      const double cCy = c.y + 0.5 * c.bh;
+      if (std::fabs(cCy - boxCy) > std::max(8.0, boxH * 0.42)) continue;
+
+      const int cRight = c.x + c.bw;
+      const int gap = bx0 - cRight;
+      // Allow either immediately to the left of bx0, or sitting at the leftmost glyph
+      // position inside bx0 (DB unclip often expands bx0 left past the checkbox while rec
+      // drops ■/□). When inside bx0, verify no other dark ink precedes the candidate.
+      const bool outsideLeft = (gap >= -3 && gap <= std::max(24, (int)(boxH * 1.6)));
+      bool insideLeftEdge = false;
+      if (!outsideLeft && c.x >= bx0 - 6 && c.x <= bx0 + std::max(24, (int)(boxH * 0.95))) {
+        const int chkX0 = std::max(0, bx0);
+        const int chkX1 = std::max(chkX0, c.x - 2);
+        int preInk = 0;
+        for (int ry = std::max(0, by0); ry < std::min(h, by1); ++ry) {
+          const uchar* ip = ink.ptr<uchar>(ry);
+          for (int rx = chkX0; rx < chkX1; ++rx) {
+            if (ip[rx]) ++preInk;
+          }
+        }
+        if (preInk < 6) insideLeftEdge = true;
+      }
+      if (!outsideLeft && !insideLeftEdge) continue;
+
+      // Ensure no vertical grid line separates the checkbox from the text box.
+      if (crossesVLineBetween(cRight, bx0, std::min(by0, c.y), std::max(by1, c.y + c.bh)))
+        continue;
+
+      // Ensure no OTHER OCR box covers this checkbox candidate.
+      bool coveredByOther = false;
+      const double cCx = c.x + 0.5 * c.bw;
+      for (size_t oi = 0; oi < ocrBoxes.size(); ++oi) {
+        if (oi == bi) continue;
+        const auto& other = ocrBoxes[oi];
+        if (cCx >= other.rect.x1 && cCx <= other.rect.x2 &&
+            cCy >= other.rect.y1 && cCy <= other.rect.y2) {
+          coveredByOther = true;
+          break;
+        }
+      }
+      if (coveredByOther) continue;
+
+      // For hollow □, also require clean whitespace to its left (not part of a word).
+      if (!c.solid) {
+        const int lx0 = std::max(0, c.x - std::max(8, c.bw));
+        const int lx1 = std::max(0, c.x - 2);
+        int leftPx = 0;
+        for (int ry = std::max(0, c.y - 2); ry < std::min(h, c.y + c.bh + 2); ++ry) {
+          const uchar* ip = ink.ptr<uchar>(ry);
+          for (int rx = lx0; rx < lx1; ++rx) {
+            if (ip[rx]) ++leftPx;
+          }
+        }
+        if (leftPx >= 6) continue;
+      }
+
+      const int dist = std::abs(gap);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = (int)ci;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      const auto& c = cands[(size_t)bestIdx];
+      ob.text = std::string(c.solid ? "\xE2\x96\xA0 " : "\xE2\x96\xA1 ") + ob.text;
+      if (c.x < ob.rect.x1) {
+        ob.rect.x1 = (double)c.x;
+        if (ob.poly.size() == 4) {
+          ob.poly[0].x = std::min(ob.poly[0].x, c.x);
+          ob.poly[3].x = std::min(ob.poly[3].x, c.x);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
 struct Recognizer::Impl {
   ModelDirs dirs;
   ProvisionFn provision;
@@ -1195,7 +1508,8 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
       isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
                 : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
                                     dirs.enhance.deskew, dirs.enhance.removeWatermark};
-  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
+  const cv::Mat bgrPre = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
+  const cv::Mat bgr = suppressTableInterference(bgrPre);
 
   if (vlmEngine) {
     vlmEngine->release();
@@ -1332,6 +1646,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     checkCancel(cancel);
   }
 
+  recoverVisualCheckboxes(bgr, ocrBoxes);
   report(88, L"正在执行 MinerU v4.4.1 表格匹配…");
   std::vector<mineru::OcrItem> ocrItems = mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
 
@@ -1523,7 +1838,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
                 : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
                                     dirs.enhance.deskew, dirs.enhance.removeWatermark};
-  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(orientedIn, ppOpt) : orientedIn;
+  const cv::Mat bgrPre = ppOpt.any() ? preprocessTableImage(orientedIn, ppOpt) : orientedIn;
+  const cv::Mat bgr = suppressTableInterference(bgrPre);
 
   TableResult result;
 
@@ -1599,6 +1915,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     }
   };
 
+  const bool strongWired = hasStrongWiredGrid(bgr);
+
   // Table branch: classification, then structure + cell detection for that type.
   auto runTableBranch = [&](const std::function<void(int, const std::wstring&)>& tblReport) {
     tblReport(56, L"正在判断表格类型…");
@@ -1609,6 +1927,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     {
       StageTimer rt("run_cls");
       tableCls = cls->classify(bgr);
+      if (tableCls == "wireless_table" && strongWired) {
+        tableCls = "wired_table";
+      }
     }
     if (!reuseModels) cls.reset();
     checkBranch();
@@ -1700,6 +2021,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     runTableBranch(serialReport);
     checkCancel(cancel);
   }
+  recoverVisualCheckboxes(bgr, ocrBoxes);
   result.tableCls = std::move(tableCls);
 
   report(92, L"正在生成表格…");
@@ -1886,10 +2208,17 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
 
     // Layer 3: Wireless / three-line table geometric fallback when SLANet_plus severely
     // under-counted rows or dropped > 20% of recognised OCR boxes.
+    // Do NOT run the wireless row-splitting fallback on a table with a strong closed
+    // wired grid when >= 80% of OCR boxes are already matched: in that case outerRows <
+    // ocrRows simply reflects multi-line wrapped paragraphs/lists inside tall wired cells,
+    // and wireless reconstruction would shatter each cell into one row per text line.
+    const bool ocrWellMatched =
+        ocrBoxes.empty() || matchedOcr >= (int)(ocrBoxes.size() * 0.80);
+    const bool wiredMultilineProtected = strongWired && outerRows >= 3 && ocrWellMatched;
     const bool severeDrop =
         outerRows < (int)(ocrRows * 0.85) ||
         (ocrBoxes.size() >= 8 && matchedOcr < (int)(ocrBoxes.size() * 0.80));
-    if (!improved && severeDrop) {
+    if (!improved && severeDrop && !wiredMultilineProtected) {
       TableResult wirelessRebuilt;
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
                                           &wirelessRebuilt)) {

@@ -1732,6 +1732,76 @@ WiredTableOutput runWiredTableRecognition(const cv::Mat& bgr,
     cellTextMap[static_cast<int>(i)] = std::move(lines);
   }
 
+  // Preserve table title line(s) sitting cleanly above the top horizontal grid line
+  // as full-width spanning header row(s), matching how wired_grid retains titles.
+  if (!polygons.empty() && !out.logicPoints.empty()) {
+    double tableX0 = 1e18, tableY0 = 1e18, tableX1 = -1e18, tableY1 = -1e18;
+    int maxCol = 0;
+    for (size_t i = 0; i < polygons.size(); ++i) {
+      for (int k = 0; k < 4; ++k) {
+        tableX0 = std::min(tableX0, polygons[i][k][0]);
+        tableY0 = std::min(tableY0, polygons[i][k][1]);
+        tableX1 = std::max(tableX1, polygons[i][k][0]);
+        tableY1 = std::max(tableY1, polygons[i][k][1]);
+      }
+      maxCol = std::max(maxCol, out.logicPoints[i].colEnd);
+    }
+    const double maxAboveGap = std::max(80.0, (tableY1 - tableY0) * 0.25);
+    std::vector<Rect4> titleRects;
+    std::vector<OcrFragment> titleFrags;
+    for (const auto& item : ocrItems) {
+      if (item.text.empty()) continue;
+      const Rect4 r = quadToRect02(item.quad);
+      const double cx = 0.5 * (r[0] + r[2]);
+      const double cy = 0.5 * (r[1] + r[3]);
+      if (cy < tableY0 - 2.0 && r[3] <= tableY0 + 6.0 && (tableY0 - cy) <= maxAboveGap &&
+          cx >= tableX0 - 20.0 && cx <= tableX1 + 20.0) {
+        titleRects.push_back(r);
+        titleFrags.push_back({r, item.text});
+      }
+    }
+    if (!titleFrags.empty()) {
+      const auto sortedIdx = sortedOcrBoxes(titleRects, 0.3);
+      std::vector<OcrFragment> ordered;
+      ordered.reserve(sortedIdx.size());
+      for (int k : sortedIdx) ordered.push_back(std::move(titleFrags[(size_t)k]));
+      const auto titleRows = gatherOcrListByRow(std::move(ordered), 0.3, false);
+      const int nTitle = static_cast<int>(titleRows.size());
+      if (nTitle > 0) {
+        std::vector<Poly4x2> newPolys;
+        std::vector<LogicPoint> newLogic;
+        std::map<int, std::vector<std::string>> newTextMap;
+        newPolys.reserve(polygons.size() + (size_t)nTitle);
+        newLogic.reserve(out.logicPoints.size() + (size_t)nTitle);
+        for (int r = 0; r < nTitle; ++r) {
+          const Rect4& tr = titleRows[(size_t)r].box;
+          Poly4x2 tp;
+          tp[0] = {tableX0, tr[1]};
+          tp[1] = {tableX1, tr[1]};
+          tp[2] = {tableX1, tr[3]};
+          tp[3] = {tableX0, tr[3]};
+          newPolys.push_back(tp);
+          newLogic.push_back({r, r, 0, maxCol});
+          newTextMap[r] = {titleRows[(size_t)r].text};
+        }
+        for (size_t i = 0; i < polygons.size(); ++i) {
+          newPolys.push_back(polygons[i]);
+          LogicPoint lp = out.logicPoints[i];
+          lp.rowStart += nTitle;
+          lp.rowEnd += nTitle;
+          newLogic.push_back(lp);
+          auto it = cellTextMap.find(static_cast<int>(i));
+          if (it != cellTextMap.end()) {
+            newTextMap[static_cast<int>(i) + nTitle] = std::move(it->second);
+          }
+        }
+        polygons = std::move(newPolys);
+        out.logicPoints = std::move(newLogic);
+        cellTextMap = std::move(newTextMap);
+      }
+    }
+  }
+
   out.predHtml = plotHtmlTable(out.logicPoints, cellTextMap, polygons);
   out.cellPolygons = std::move(polygons);
   return out;
