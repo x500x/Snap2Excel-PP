@@ -974,6 +974,8 @@ struct AppState {
   int hotCtrl = -1;
   int activeCtrl = -1;
   int openCombo = -1;
+  float comboScrollY = 0.0f;
+  float comboMaxScrollY = 0.0f;
   int focusEdit = -1;
   bool caretPhase = true;
   int hotPopupItem = -1;
@@ -1257,13 +1259,23 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_preprocessModeChoices = {
-    {L"自动识别（按图自动匹配）", L"auto", true},
-    {L"标准截图（清晰浅色原图）", L"clean", false},
-    {L"深色模式（反色 + 去留白）", L"dark", false},
-    {L"扫描文档（纠偏 + 匀光 + 去章）", L"scan", false},
-    {L"拍照翻拍（纠偏 + 匀光 + 精识）", L"photo", false},
-    {L"水印/印章（去水印 + 去红章）", L"watermark", false},
-    {L"彩色表格（彩色格线 + 精识）", L"color", false},
+    {L"自动识别（自动判定 16 类表格）", L"auto", true},
+    {L"01 超宽表（多列小字/宽幅）", L"wide", false},
+    {L"02 超长/跨页表（多行/续表）", L"long", false},
+    {L"03 密集/高密表（紧贴边框小格）", L"dense", false},
+    {L"04 合并单元格表（跨行跨列表头）", L"merged", false},
+    {L"05 嵌套表（表中表结构）", L"nested", false},
+    {L"06 斜线表头表（单/多斜线切分）", L"diagonal", false},
+    {L"07 异形/拼接复合表（列不对齐）", L"composite", false},
+    {L"08 无线/有线混合表（缺内格线）", L"hybrid", false},
+    {L"09 特殊线型表（虚线/点线/双线）", L"special_line", false},
+    {L"10 浅色线/断线表（低对比/断裂）", L"faint_line", false},
+    {L"11 强干扰/遮挡表（公章/水印/批注）", L"occluded", false},
+    {L"12 彩底/斑马纹表（深底白字/彩纹）", L"zebra", false},
+    {L"13 复杂内容混排表（公式/勾选/嵌图）", L"mixed_content", false},
+    {L"14 旋转/竖排表（90°旋转/竖排字）", L"rotated", false},
+    {L"15 形变/畸变表（透视/弯曲/阴影）", L"warped", false},
+    {L"16 多表紧邻/并排表（多表防误并）", L"multi_table", false},
     {L"自定义（按下方开关组合）", L"manual", false},
 };
 
@@ -6134,22 +6146,31 @@ void paintComboPopup() {
   if (!c.items || c.itemCount <= 0) return;
 
   const float itemH = 34.0f;
-  const float popH = itemH * c.itemCount + 10.0f;
+  const float contentH = itemH * c.itemCount + 10.0f;
+  const float maxPopH = std::max(140.0f, std::min(420.0f, g->clientDip.height - 24.0f));
+  const float popH = std::min(contentH, maxPopH);
+  g->comboMaxScrollY = std::max(0.0f, contentH - popH);
+  g->comboScrollY = std::clamp(g->comboScrollY, 0.0f, g->comboMaxScrollY);
+  const bool scrollable = (g->comboMaxScrollY > 0.5f);
+
   // The closed combo may ellipsize its value, but an expanded list must show every option in
   // full: widen the popup to the longest label (item insets 5 + 12 left, 8 + 5 right, plus a
   // little slack so the ellipsis trimming sign never kicks in at the exact fit).
   float popW = c.rect.right - c.rect.left;
   for (int i = 0; i < c.itemCount; ++i) {
-    popW = std::max(popW, textWidth(c.items[i].label, g->fmtBodyStrong) + 36.0f);
+    popW = std::max(popW, textWidth(c.items[i].label, g->fmtBodyStrong) + (scrollable ? 44.0f : 36.0f));
   }
   popW = std::min(popW, std::max(c.rect.right - c.rect.left, g->clientDip.width - 20.0f));
   float popL = c.rect.left;
   if (popL + popW > g->clientDip.width - 10.0f) popL = g->clientDip.width - 10.0f - popW;
-  D2D1_RECT_F pop = D2D1::RectF(popL, c.rect.bottom + 4.0f, popL + popW,
-                                c.rect.bottom + 4.0f + popH);
-  if (pop.bottom > g->clientDip.height - 10.0f) {
-    pop = D2D1::RectF(popL, c.rect.top - 4.0f - popH, popL + popW, c.rect.top - 4.0f);
+  if (popL < 10.0f) popL = 10.0f;
+
+  float popT = c.rect.bottom + 4.0f;
+  if (popT + popH > g->clientDip.height - 10.0f) {
+    float aboveT = c.rect.top - 4.0f - popH;
+    popT = (aboveT >= 10.0f) ? aboveT : std::max(10.0f, g->clientDip.height - 10.0f - popH);
   }
+  D2D1_RECT_F pop = D2D1::RectF(popL, popT, popL + popW, popT + popH);
   g->layout.comboPopup = pop;
 
   for (int k = 4; k >= 1; --k) {
@@ -6162,9 +6183,14 @@ void paintComboPopup() {
   fillRound(pop, kRadiusCard, g->theme.flyoutFill);
   strokeRound(pop, kRadiusCard, 1.0f, g->theme.flyoutStroke);
 
+  const float itemRightPad = scrollable ? 12.0f : 5.0f;
+  D2D1_RECT_F clip = D2D1::RectF(pop.left + 2.0f, pop.top + 4.0f, pop.right - 2.0f, pop.bottom - 4.0f);
+  g->dc->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   for (int i = 0; i < c.itemCount; ++i) {
-    D2D1_RECT_F item = D2D1::RectF(pop.left + 5.0f, pop.top + 5.0f + i * itemH, pop.right - 5.0f,
-                                   pop.top + 5.0f + (i + 1) * itemH);
+    float topY = pop.top + 5.0f + i * itemH - g->comboScrollY;
+    float botY = topY + itemH;
+    if (botY < pop.top || topY > pop.bottom) continue;
+    D2D1_RECT_F item = D2D1::RectF(pop.left + 5.0f, topY, pop.right - itemRightPad, botY);
     bool isSel = (i == c.sel);
     bool isHot = (i == g->hotPopupItem);
     if (isHot || isSel) {
@@ -6177,6 +6203,17 @@ void paintComboPopup() {
     drawText(c.items[i].label, isSel ? g->fmtBodyStrong : g->fmtBody,
              D2D1::RectF(item.left + 12.0f, item.top, item.right - 8.0f, item.bottom),
              g->theme.textPrimary);
+  }
+  g->dc->PopAxisAlignedClip();
+
+  if (scrollable) {
+    const float trackTop = pop.top + 8.0f;
+    const float trackH = std::max(24.0f, popH - 16.0f);
+    const float thumbH = std::max(24.0f, trackH * (popH / contentH));
+    const float ratio = g->comboScrollY / std::max(1.0f, g->comboMaxScrollY);
+    const float thumbY = trackTop + (trackH - thumbH) * ratio;
+    fillRound(D2D1::RectF(pop.right - 7.0f, thumbY, pop.right - 3.0f, thumbY + thumbH), 2.0f,
+              g->theme.textTertiary);
   }
 }
 
@@ -7443,7 +7480,7 @@ int hitPopupItem(float x, float y) {
   const Ctrl& c = g->controls[g->openCombo];
   const D2D1_RECT_F& pop = g->layout.comboPopup;
   if (!ptInRect(pop, x, y)) return -1;
-  int idx = (int)((y - pop.top - 5.0f) / 34.0f);
+  int idx = (int)((y - pop.top - 5.0f + g->comboScrollY) / 34.0f);
   return (idx >= 0 && idx < c.itemCount) ? idx : -1;
 }
 
@@ -7843,7 +7880,8 @@ void loadHotkeySettings() {
   if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
     g->enhance = tr::EnhanceOptions::allEnabled();
   }
-  if (readDword(kPreprocessModeValue, v) && v <= 7) {
+  if (readDword(kPreprocessModeValue, v) &&
+      v <= static_cast<DWORD>(tr::PreprocessMode::MultiTableAdjacent)) {
     g->enhance.mode = static_cast<tr::PreprocessMode>(v);
   }
   if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
@@ -10252,6 +10290,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           if (g->controls[ctrl].kind == CtrlKind::Combo) {
             g->openCombo = (g->openCombo == ctrl) ? -1 : ctrl;
             g->hotPopupItem = -1;
+            g->comboScrollY = 0.0f;
+            if (g->openCombo >= 0 && g->controls[ctrl].sel > 4) {
+              g->comboScrollY = std::max(0.0f, (g->controls[ctrl].sel - 3) * 34.0f);
+            }
           } else {
             onCommand(g->controls[ctrl].id);
           }
@@ -10280,6 +10322,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
       int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+
+      if (g->openCombo >= 0 && ptInRect(g->layout.comboPopup, dp.x, dp.y)) {
+        if (g->comboMaxScrollY > 0.5f) {
+          float step = (delta > 0 ? -1.0f : 1.0f) * 68.0f;
+          g->comboScrollY = std::clamp(g->comboScrollY + step, 0.0f, g->comboMaxScrollY);
+          g->hotPopupItem = hitPopupItem(dp.x, dp.y);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
 
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         if (g->pdfPageCount > 1 && (GetKeyState(VK_SHIFT) & 0x8000)) {

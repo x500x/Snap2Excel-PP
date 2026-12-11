@@ -1530,6 +1530,7 @@ struct AppliedPreprocess {
   PreprocessMode resolvedMode = PreprocessMode::Manual;
   bool refineLowConf = false;
   bool colorRules = false;
+  GridSensitivity gridSensitivity = GridSensitivity::Auto;
   std::string modeLabel;
   std::string modeDetail;
 };
@@ -1552,6 +1553,7 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
     out.resolvedMode = det.detectedMode;
     out.refineLowConf = det.enableRefineLowConf;
     out.colorRules = det.enableColorRules;
+    out.gridSensitivity = det.gridSensitivity;
     out.modeLabel = std::string("自动识别 → ") + det.modeNameZh;
     out.modeDetail = det.reasonZh;
 
@@ -1577,6 +1579,7 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
     out.resolvedMode = preset.detectedMode;
     out.refineLowConf = preset.enableRefineLowConf;
     out.colorRules = preset.enableColorRules;
+    out.gridSensitivity = preset.gridSensitivity;
     out.modeLabel = preset.modeNameZh + "（预设）";
     out.modeDetail = preset.reasonZh;
 
@@ -1619,6 +1622,8 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
       applyConfiguredPreprocessing(bgrIn, dirs.enhance, isPdfPage, progress);
   const bool effRefine = applied.refineLowConf;
   const bool effColorRules = applied.colorRules;
+  const GridSensitivity effGridSens =
+      (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
   const cv::Mat bgr = suppressTableInterference(applied.image);
 
   if (vlmEngine) {
@@ -1801,7 +1806,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     {
       StageTimer wt("mineru_wired_recover");
       wiredOut = mineru::runWiredTableRecognition(bgr, ocrItems, effColorRules,
-                                                  dirs.gridSensitivity, blankRecFn);
+                                                  effGridSens, blankRecFn);
     }
     checkCancel(cancel);
 
@@ -1965,6 +1970,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
   const bool effRefine = applied.refineLowConf;
   const bool effColorRules = applied.colorRules;
+  const GridSensitivity effGridSens =
+      (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
   const cv::Mat bgr = suppressTableInterference(applied.image);
 
   TableResult result;
@@ -2020,7 +2027,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         }
       };
       const bool colorRules = effColorRules;
-      const GridSensitivity gridSens = dirs.gridSensitivity;
+      const GridSensitivity gridSens = effGridSens;
       OcrPipeline::RunOptions ocrOpt;
       if (isPdfPage) {
         ocrOpt.isPdfPage = true;
@@ -2195,7 +2202,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
     if (!improved && reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
-                                           effColorRules, {}, dirs.gridSensitivity,
+                                           effColorRules, {}, effGridSens,
                                            allowRowReduction, outerDenseRows)) {
       result = std::move(rebuilt);
       improved = true;
@@ -2203,7 +2210,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
       report(94, L"正在重建密集表格网格…");
       const std::vector<int> lines =
-          detectVerticalGridLines(bgr, effColorRules, dirs.gridSensitivity);
+          detectVerticalGridLines(bgr, effColorRules, effGridSens);
       const int ncols = (int)lines.size() - 1;
       if (ncols >= 9) {
         std::vector<std::pair<int, int>> ranges;  // [start line, end line)
@@ -2267,7 +2274,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         };
         TableResult wide;
         if (recoverWideTableByRules(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
-                                    effColorRules, dirs.gridSensitivity, recBatch,
+                                    effColorRules, effGridSens, recBatch,
                                     &wide)) {
           result = std::move(wide);
           improved = true;
@@ -2395,7 +2402,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
       const mineru::WiredTableOutput wiredOut =
           mineru::runWiredTableRecognition(bgr, ocrItems, effColorRules,
-                                           dirs.gridSensitivity, blankRecFn);
+                                           effGridSens, blankRecFn);
       checkCancel(cancel);
       if (!wiredOut.predHtml.empty()) {
         std::vector<mineru::Rect4> rects;

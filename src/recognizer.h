@@ -87,31 +87,64 @@ struct VlmOptions {
 //   Auto:            Automatically classify the input image scene, display the detected mode,
 //                    and apply the matching preprocessing preset before recognition
 //   CleanScreenshot: Clean digital light-mode screenshot (keep pixels crisp, crop wide margins only)
-//   DarkMode:        Dark background + light text (invert to light background + margin crop)
-//   ScannedDoc:      Scanned paper document (margin crop + deskew + illumination norm + watermark/stamp + refine)
-//   PhotoCapture:    Camera photo of screen/paper (margin crop + deskew + illumination norm + refine + color rules)
-//   WatermarkStamp:  Table with translucent watermarks or red/colored stamps (watermark + stamp + color rules)
-//   ColorTable:      Table with colored/pastel borders and headers (margin crop + color rules + refine)
+// 16 complex table modes (grouped by size/density, topology, line style, and content/warp)
+// plus Auto (CV-detected before processing) and Manual (granular checkboxes, default for Golden Test):
+//   01 UltraWide          超宽表           (wide)
+//   02 UltraLong          超长/跨页表      (long)
+//   03 Dense              密集/高密表      (dense)
+//   04 MergedCells        合并单元格表     (merged)
+//   05 NestedTable        嵌套表（表中表）  (nested)
+//   06 DiagonalHeader     斜线表头表       (diagonal)
+//   07 CompositeIrregular 异形/拼接复合表   (composite)
+//   08 HybridBorderless   无线/有线混合表   (hybrid)
+//   09 SpecialLineStyle   特殊线型表       (special_line)
+//   10 FaintBrokenLine    浅色线/断线表    (faint_line)
+//   11 HeavyInterference  强干扰/遮挡表    (occluded)
+//   12 ColorZebra         彩底/斑马纹表    (zebra)
+//   13 ComplexContent     复杂内容混排表   (mixed_content)
+//   14 RotatedVertical    旋转/竖排表      (rotated)
+//   15 WarpedDistorted    形变/畸变表      (warped)
+//   16 MultiTableAdjacent 多表紧邻/并排表   (multi_table)
 enum class PreprocessMode {
   Manual = 0,
   Auto = 1,
-  CleanScreenshot = 2,
-  DarkMode = 3,
-  ScannedDoc = 4,
-  PhotoCapture = 5,
-  WatermarkStamp = 6,
-  ColorTable = 7,
+  UltraWide = 2,
+  UltraLong = 3,
+  Dense = 4,
+  MergedCells = 5,
+  NestedTable = 6,
+  DiagonalHeader = 7,
+  CompositeIrregular = 8,
+  HybridBorderless = 9,
+  SpecialLineStyle = 10,
+  FaintBrokenLine = 11,
+  HeavyInterference = 12,
+  ColorZebra = 13,
+  ComplexContent = 14,
+  RotatedVertical = 15,
+  WarpedDistorted = 16,
+  MultiTableAdjacent = 17,
 };
 
 inline const char* preprocessModeKey(PreprocessMode m) {
   switch (m) {
     case PreprocessMode::Auto: return "auto";
-    case PreprocessMode::CleanScreenshot: return "clean";
-    case PreprocessMode::DarkMode: return "dark";
-    case PreprocessMode::ScannedDoc: return "scan";
-    case PreprocessMode::PhotoCapture: return "photo";
-    case PreprocessMode::WatermarkStamp: return "watermark";
-    case PreprocessMode::ColorTable: return "color";
+    case PreprocessMode::UltraWide: return "wide";
+    case PreprocessMode::UltraLong: return "long";
+    case PreprocessMode::Dense: return "dense";
+    case PreprocessMode::MergedCells: return "merged";
+    case PreprocessMode::NestedTable: return "nested";
+    case PreprocessMode::DiagonalHeader: return "diagonal";
+    case PreprocessMode::CompositeIrregular: return "composite";
+    case PreprocessMode::HybridBorderless: return "hybrid";
+    case PreprocessMode::SpecialLineStyle: return "special_line";
+    case PreprocessMode::FaintBrokenLine: return "faint_line";
+    case PreprocessMode::HeavyInterference: return "occluded";
+    case PreprocessMode::ColorZebra: return "zebra";
+    case PreprocessMode::ComplexContent: return "mixed_content";
+    case PreprocessMode::RotatedVertical: return "rotated";
+    case PreprocessMode::WarpedDistorted: return "warped";
+    case PreprocessMode::MultiTableAdjacent: return "multi_table";
     case PreprocessMode::Manual:
     default: return "manual";
   }
@@ -120,12 +153,22 @@ inline const char* preprocessModeKey(PreprocessMode m) {
 inline const char* preprocessModeNameZh(PreprocessMode m) {
   switch (m) {
     case PreprocessMode::Auto: return "自动识别";
-    case PreprocessMode::CleanScreenshot: return "标准截图";
-    case PreprocessMode::DarkMode: return "深色模式";
-    case PreprocessMode::ScannedDoc: return "扫描文档";
-    case PreprocessMode::PhotoCapture: return "拍照翻拍";
-    case PreprocessMode::WatermarkStamp: return "水印/印章";
-    case PreprocessMode::ColorTable: return "彩色表格";
+    case PreprocessMode::UltraWide: return "超宽表";
+    case PreprocessMode::UltraLong: return "超长/跨页表";
+    case PreprocessMode::Dense: return "密集/高密表";
+    case PreprocessMode::MergedCells: return "合并单元格表";
+    case PreprocessMode::NestedTable: return "嵌套表（表中表）";
+    case PreprocessMode::DiagonalHeader: return "斜线表头表";
+    case PreprocessMode::CompositeIrregular: return "异形/拼接复合表";
+    case PreprocessMode::HybridBorderless: return "无线/有线混合表";
+    case PreprocessMode::SpecialLineStyle: return "特殊线型表";
+    case PreprocessMode::FaintBrokenLine: return "浅色线/断线表";
+    case PreprocessMode::HeavyInterference: return "强干扰/遮挡表";
+    case PreprocessMode::ColorZebra: return "彩底/斑马纹表";
+    case PreprocessMode::ComplexContent: return "复杂内容混排表";
+    case PreprocessMode::RotatedVertical: return "旋转/竖排表";
+    case PreprocessMode::WarpedDistorted: return "形变/畸变表";
+    case PreprocessMode::MultiTableAdjacent: return "多表紧邻/并排表";
     case PreprocessMode::Manual:
     default: return "自定义";
   }
@@ -136,6 +179,7 @@ inline bool parsePreprocessMode(const std::string& raw, PreprocessMode& out) {
   s.reserve(raw.size());
   for (unsigned char c : raw) {
     if (c >= 'A' && c <= 'Z') s.push_back((char)(c - 'A' + 'a'));
+    else if (c == '-') s.push_back('_');
     else s.push_back((char)c);
   }
   if (s == "manual" || s == "custom" || s == "off") {
@@ -146,28 +190,68 @@ inline bool parsePreprocessMode(const std::string& raw, PreprocessMode& out) {
     out = PreprocessMode::Auto;
     return true;
   }
-  if (s == "clean" || s == "screenshot" || s == "standard") {
-    out = PreprocessMode::CleanScreenshot;
+  if (s == "wide" || s == "ultra_wide" || s == "01" || s == "1") {
+    out = PreprocessMode::UltraWide;
     return true;
   }
-  if (s == "dark" || s == "dark-mode" || s == "darkmode") {
-    out = PreprocessMode::DarkMode;
+  if (s == "long" || s == "ultra_long" || s == "multipage" || s == "02" || s == "2") {
+    out = PreprocessMode::UltraLong;
     return true;
   }
-  if (s == "scan" || s == "scanned" || s == "document") {
-    out = PreprocessMode::ScannedDoc;
+  if (s == "dense" || s == "high_density" || s == "03" || s == "3") {
+    out = PreprocessMode::Dense;
     return true;
   }
-  if (s == "photo" || s == "camera") {
-    out = PreprocessMode::PhotoCapture;
+  if (s == "merged" || s == "merged_cells" || s == "clean" || s == "standard" || s == "04" || s == "4") {
+    out = PreprocessMode::MergedCells;
     return true;
   }
-  if (s == "watermark" || s == "stamp" || s == "seal") {
-    out = PreprocessMode::WatermarkStamp;
+  if (s == "nested" || s == "nested_table" || s == "05" || s == "5") {
+    out = PreprocessMode::NestedTable;
     return true;
   }
-  if (s == "color" || s == "color-table" || s == "colorful") {
-    out = PreprocessMode::ColorTable;
+  if (s == "diagonal" || s == "diagonal_header" || s == "slash" || s == "06" || s == "6") {
+    out = PreprocessMode::DiagonalHeader;
+    return true;
+  }
+  if (s == "composite" || s == "irregular" || s == "stitched" || s == "07" || s == "7") {
+    out = PreprocessMode::CompositeIrregular;
+    return true;
+  }
+  if (s == "hybrid" || s == "borderless" || s == "wireless" || s == "08" || s == "8") {
+    out = PreprocessMode::HybridBorderless;
+    return true;
+  }
+  if (s == "special_line" || s == "dashed" || s == "dotted" || s == "09" || s == "9") {
+    out = PreprocessMode::SpecialLineStyle;
+    return true;
+  }
+  if (s == "faint_line" || s == "broken_line" || s == "scan" || s == "scanned" || s == "10") {
+    out = PreprocessMode::FaintBrokenLine;
+    return true;
+  }
+  if (s == "occluded" || s == "interference" || s == "watermark" || s == "stamp" || s == "seal" || s == "11") {
+    out = PreprocessMode::HeavyInterference;
+    return true;
+  }
+  if (s == "zebra" || s == "color_zebra" || s == "color" || s == "dark" || s == "dark_mode" || s == "12") {
+    out = PreprocessMode::ColorZebra;
+    return true;
+  }
+  if (s == "mixed_content" || s == "complex_content" || s == "complex" || s == "13") {
+    out = PreprocessMode::ComplexContent;
+    return true;
+  }
+  if (s == "rotated" || s == "vertical" || s == "rotate" || s == "14") {
+    out = PreprocessMode::RotatedVertical;
+    return true;
+  }
+  if (s == "warped" || s == "distorted" || s == "photo" || s == "camera" || s == "15") {
+    out = PreprocessMode::WarpedDistorted;
+    return true;
+  }
+  if (s == "multi_table" || s == "adjacent" || s == "side_by_side" || s == "16") {
+    out = PreprocessMode::MultiTableAdjacent;
     return true;
   }
   return false;
@@ -222,32 +306,47 @@ struct EnhanceOptions {
     o.autoOrient = keepAutoOrient;
     o.mode = m;
     switch (m) {
-      case PreprocessMode::CleanScreenshot:
+      case PreprocessMode::UltraWide:
+      case PreprocessMode::UltraLong:
+      case PreprocessMode::Dense:
+      case PreprocessMode::MergedCells:
+      case PreprocessMode::NestedTable:
+      case PreprocessMode::CompositeIrregular:
+      case PreprocessMode::MultiTableAdjacent:
+        o.cropMargins = true;
+        o.refineLowConf = true;
         break;
-      case PreprocessMode::DarkMode:
+      case PreprocessMode::DiagonalHeader:
+      case PreprocessMode::HybridBorderless:
+      case PreprocessMode::SpecialLineStyle:
+      case PreprocessMode::FaintBrokenLine:
+      case PreprocessMode::ComplexContent:
+        o.cropMargins = true;
+        o.colorRules = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::HeavyInterference:
+        o.cropMargins = true;
+        o.removeWatermark = true;
+        o.colorRules = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::ColorZebra:
         o.cropMargins = true;
         o.invertDarkMode = true;
+        o.colorRules = true;
+        o.refineLowConf = true;
         break;
-      case PreprocessMode::ScannedDoc:
+      case PreprocessMode::RotatedVertical:
+        o.cropMargins = true;
+        o.autoOrient = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::WarpedDistorted:
         o.cropMargins = true;
         o.deskew = true;
-        o.removeWatermark = true;
-        o.refineLowConf = true;
-        break;
-      case PreprocessMode::PhotoCapture:
-        o.cropMargins = true;
-        o.deskew = true;
-        o.refineLowConf = true;
         o.colorRules = true;
-        break;
-      case PreprocessMode::WatermarkStamp:
-        o.removeWatermark = true;
-        o.colorRules = true;
-        break;
-      case PreprocessMode::ColorTable:
-        o.cropMargins = true;
         o.refineLowConf = true;
-        o.colorRules = true;
         break;
       case PreprocessMode::Auto:
       case PreprocessMode::Manual:

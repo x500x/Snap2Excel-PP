@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
                  "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
                  "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
                  "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
-                 "[--preprocess-mode auto|clean|dark|scan|photo|watermark|color|manual] "
+                 "[--preprocess-mode auto|wide|long|dense|merged|nested|diagonal|composite|hybrid|special_line|faint_line|occluded|zebra|mixed_content|rotated|warped|multi_table|manual] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
                  "[--auto-orient | --no-auto-orient] "
@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
     tr::PreprocessMode pm = tr::PreprocessMode::Manual;
     if (!tr::parsePreprocessMode(args.preprocessMode, pm)) {
       std::fprintf(stderr,
-                   "--preprocess-mode 只能取 auto、clean、dark、scan、photo、watermark、color 或 manual\n");
+                   "--preprocess-mode 只能取 auto、manual 或 16 种表格模式（wide/long/dense/merged/nested/diagonal/composite/hybrid/special_line/faint_line/occluded/zebra/mixed_content/rotated/warped/multi_table 或 01..16）\n");
       return 2;
     }
     if (pm == tr::PreprocessMode::Manual || pm == tr::PreprocessMode::Auto) {
