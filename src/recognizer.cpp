@@ -13,6 +13,7 @@
 
 #include "cloud_ocr.h"
 #include "image_decode.h"
+#include "logger.h"
 #include "mineru_table.h"
 #include "mineru_vlm.h"
 #include "orientation.h"
@@ -498,6 +499,13 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
     impl_->hwProfile.allowParallelBranches = false;
     impl_->hwProfile.recWorkers = 1;
   }
+  TR_LOG_INFO("recognizer",
+              "init algo=%d reuse=%d cores=%d/%d mem_low=%d mem_high=%d parallel=%d rec_workers=%d paddle_gpu=%d",
+              (int)dirs.tableAlgorithm, reuseModels ? 1 : 0,
+              impl_->hwProfile.perfCores, impl_->hwProfile.physicalCores,
+              impl_->hwProfile.lowMemory ? 1 : 0, impl_->hwProfile.highMemory ? 1 : 0,
+              impl_->hwProfile.allowParallelBranches ? 1 : 0, impl_->hwProfile.recWorkers,
+              useGpuRuntime ? 1 : 0);
 }
 
 void Recognizer::releaseModels() const {
@@ -1237,6 +1245,9 @@ inline bool stitchRowChunks(const std::vector<TableResult>& chunks, int outerRow
 std::vector<TableResult> Recognizer::run(const std::string& imagePath,
                                          const ProgressFn& progress,
                                          const std::atomic<bool>* cancel) const {
+  TR_LOG_INFO("recognizer", "run path=%s algo=%d tencent=%d cloud=%d",
+              imagePath.c_str(), (int)impl_->dirs.tableAlgorithm,
+              impl_->dirs.useTencentOcr ? 1 : 0, impl_->dirs.useCloudOcr ? 1 : 0);
   auto report = [&](int pct, const wchar_t* stage) {
     if (progress) progress(pct, stage);
   };
@@ -1257,11 +1268,13 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     PdfDoc doc = PdfDoc::open(imagePath, impl_->dirs.pdf.password, &openStatus, &pdfWhy, cancel);
     checkCancel(cancel);
     if (openStatus == PdfOpenStatus::PasswordRequired) {
+      TR_LOG_WARN("pdf", "password required or wrong path=%s", imagePath.c_str());
       throw std::runtime_error(impl_->dirs.pdf.password.empty()
                                    ? "PDF 已加密，请提供打开密码（命令行使用 --pdf-password）"
                                    : "PDF 密码错误，请检查后重试");
     }
     if (!doc.isOpen()) {
+      TR_LOG_ERROR("pdf", "open failed path=%s", imagePath.c_str());
       throw std::runtime_error("无法读取 PDF：" +
                                narrowUtf8(pdfWhy.empty() ? L"未知原因" : pdfWhy));
     }
@@ -1294,6 +1307,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           r.pageEnd = tt.pageEnd;
           out.push_back(std::move(r));
         }
+        TR_LOG_INFO("pdf", "text-layer extracted tables=%zu path=%s", out.size(), imagePath.c_str());
         checkCancel(cancel);
         report(100, L"完成");
         return out;
@@ -1303,6 +1317,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     std::vector<int> pages;
     std::string rangeErr;
     if (!parsePdfPageRange(impl_->dirs.pdf.pageRange, doc.pageCount(), &pages, &rangeErr)) {
+      TR_LOG_WARN("pdf", "invalid page range=%s error=%s", impl_->dirs.pdf.pageRange.c_str(), rangeErr.c_str());
       throw std::runtime_error("PDF 页码范围无效：" + rangeErr);
     }
 
@@ -1489,8 +1504,11 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     StageTimer dt("decode_image");
     bgr = decodeImageFile(imagePath, &why);
   }
-  if (bgr.empty())
+  if (bgr.empty()) {
+    TR_LOG_ERROR("recognizer", "decode image failed path=%s", imagePath.c_str());
     throw std::runtime_error("无法读取图片：" + narrowUtf8(why.empty() ? L"未知原因" : why));
+  }
+  TR_LOG_DEBUG("recognizer", "decoded image %dx%d", bgr.cols, bgr.rows);
   checkCancel(cancel);
   return impl_->runImage(bgr, progress, cancel);
 }
@@ -1709,6 +1727,9 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
 
   report(97, L"正在生成表格…");
   TableResult result = mineru::buildTableResultFromHtml(finalHtml, finalLogic, finalRects, tableCls);
+  TR_LOG_INFO("mineru", "done table_cls=%s rows=%zu cols=%zu ocr_boxes=%zu",
+              tableCls.c_str(), result.grid.size(),
+              result.grid.empty() ? 0 : result.grid[0].size(), ocrBoxes.size());
   report(100, L"识别完成");
   return {std::move(result)};
 }
@@ -1813,6 +1834,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     const orientation::OrientationDecision dec =
         orientation::decideOrientation(bgrIn, detFn, recFn, orientation::Config{}, cancel);
     if (dec.degrees != 0) {
+      TR_LOG_INFO("orient", "rotated degrees=%d reason=%s", dec.degrees, dec.reason);
       orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
       std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
       report(6, msg.c_str());

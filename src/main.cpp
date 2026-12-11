@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "logger.h"
 #include "mineru_vlm.h"
 #include "model_fetch.h"
 #include "recognizer.h"
@@ -54,6 +55,9 @@ struct Args {
   tr::VlmOptions vlm;           // MinerU2.5-Pro VLM options (Standard / Advanced)
   tr::PdfOptions pdf;           // PDF render/page/password/merge options
   bool autoDownload = true;     // auto-download missing MinerU VLM / Paddle models on demand
+  std::string logLevel;         // trace | debug | info | warn | error | off
+  std::string logFile;          // explicit log file path
+  bool verbose = false;         // mirror logs to stderr
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -97,6 +101,9 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--pdf-keep-noise") a.pdf.stripPageNoise = false;
     else if (s == "--pdf-force-ocr") a.pdf.textLayer = false;
     else if (s == "--no-auto-download") a.autoDownload = false;
+    else if (s == "--log-level" && i + 1 < argc) a.logLevel = argv[++i];
+    else if (s == "--log-file" && i + 1 < argc) a.logFile = tr::fromActiveCodePage(argv[++i]);
+    else if (s == "--verbose" || s == "-v") a.verbose = true;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -170,6 +177,20 @@ bool readList(const std::string& path, std::vector<std::string>* images, std::st
 
 int main(int argc, char** argv) {
   Args args = parseArgs(argc, argv);
+  tr::LogConfig logCfg;
+  logCfg.appName = "cli";
+  logCfg.filePath = args.logFile;
+  if (!args.logLevel.empty()) {
+    logCfg.fileLevel = tr::detail::parseLogLevel(args.logLevel, tr::LogLevel::Info);
+  }
+  if (args.verbose) {
+    logCfg.stderrLevel = args.logLevel.empty() ? tr::LogLevel::Debug : logCfg.fileLevel;
+    if (args.logLevel.empty()) logCfg.fileLevel = tr::LogLevel::Debug;
+  }
+  tr::initLogger(logCfg);
+  struct LogShutdown {
+    ~LogShutdown() { tr::shutdownLogger(); }
+  } logGuard;
   if (!args.list.empty()) {
     std::string error;
     if (!readList(args.list, &args.images, &error)) {
@@ -384,6 +405,9 @@ int main(int argc, char** argv) {
 
   // Batch mode keeps every stage's predictor loaded so the model-load time is paid once
   // for the whole run. A single image keeps the low-memory per-stage behavior.
+  TR_LOG_INFO("cli", "start images=%zu multi=%d algorithm=%d ocr_dev=%d vlm_dev=%d models=%s",
+              args.images.size(), multi ? 1 : 0, (int)dirs.tableAlgorithm,
+              (int)dirs.ocrDevice, (int)dirs.vlm.device, dirs.modelsRoot.c_str());
   tr::Recognizer recognizer(dirs, provision, multi);
   int rc = 0;
   size_t ok = 0, failed = 0;
@@ -411,6 +435,8 @@ int main(int argc, char** argv) {
       outPath = "out.xlsx";
     }
 
+    TR_LOG_INFO("cli", "[%zu/%zu] begin input=%s out=%s", i + 1, args.images.size(),
+                image.c_str(), outPath.c_str());
     const auto t0 = std::chrono::steady_clock::now();
     // Without the catch the runtime_error thrown by the pipeline (unreadable image,
     // missing model, …) escapes main and terminates the process with 0xC0000409,
@@ -452,8 +478,14 @@ int main(int argc, char** argv) {
                       results[ti].grid.empty() ? 0 : results[ti].grid[0].size());
       }
       if (first.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
+      TR_LOG_INFO("cli", "[%zu/%zu] done ms=%lld table_cls=%s tables=%zu rows=%zu cols=%zu",
+                  i + 1, args.images.size(), (long long)ms, first.tableCls.c_str(),
+                  results.size(), first.grid.size(),
+                  first.grid.empty() ? 0 : first.grid[0].size());
       ++ok;
     } catch (const std::exception& e) {
+      TR_LOG_ERROR("cli", "[%zu/%zu] failed input=%s error=%s", i + 1, args.images.size(),
+                   image.c_str(), e.what());
       if (multi) std::fprintf(stderr, "  失败：%s\n", e.what());
       else std::fprintf(stderr, "%s\n", e.what());
       rc = 1;
@@ -467,6 +499,7 @@ int main(int argc, char** argv) {
             std::chrono::steady_clock::now() - batchStart)
             .count();
     std::printf("完成：成功 %zu，失败 %zu，共 %lld ms\n", ok, failed, (long long)ms);
+    TR_LOG_INFO("cli", "batch done ok=%zu failed=%zu total_ms=%lld", ok, failed, (long long)ms);
   }
   return rc;
 }

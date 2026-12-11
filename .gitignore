@@ -2,6 +2,7 @@
 build/
 build_cmake/
 out/
+__pycache__/
 
 # Scratch screenshots dropped in for manual verification
 verify/

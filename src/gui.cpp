@@ -51,6 +51,7 @@
 #include <thread>
 #include <vector>
 
+#include "logger.h"
 #include "mineru_vlm.h"
 #include "model_fetch.h"
 #include "pdf_merge.h"
@@ -4772,15 +4773,20 @@ void startRecognition() {
         g->cachedRec->setProvision(provision);
         rec = g->cachedRec.get();
       }
+      TR_LOG_INFO("gui", "recognize start path=%s algo=%d", image8.c_str(), (int)dirs.tableAlgorithm);
       std::vector<tr::TableResult> results = rec->run(image8, recProgress, &g->cancel);
+      TR_LOG_INFO("gui", "recognize done tables=%zu", results.size());
       auto* payload = new std::vector<tr::TableResult>(std::move(results));
       if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
     } catch (const tr::Cancelled&) {
+      TR_LOG_INFO("gui", "recognize cancelled");
       PostMessageW(g->hwnd, WM_APP_CANCELLED, 0, 0);
     } catch (const std::exception& e) {
       if (g->cancel) {
+        TR_LOG_INFO("gui", "recognize cancelled");
         PostMessageW(g->hwnd, WM_APP_CANCELLED, 0, 0);
       } else {
+        TR_LOG_ERROR("gui", "recognize error=%s", e.what());
         auto* msg = new std::string(e.what());
         if (!PostMessageW(g->hwnd, WM_APP_ERROR, 0, (LPARAM)msg)) delete msg;
       }
@@ -11189,11 +11195,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
   // before the window is created, since creation builds the combo controls from it.
+  {
+    tr::LogConfig logCfg;
+    logCfg.appName = "gui";
+    const std::wstring logFileArg = argValue(lpCmdLine, L"--log-file");
+    if (!logFileArg.empty()) logCfg.filePath = wideToUtf8(logFileArg);
+    const std::wstring logLevelArg = argValue(lpCmdLine, L"--log-level");
+    if (!logLevelArg.empty()) {
+      logCfg.fileLevel = tr::detail::parseLogLevel(wideToUtf8(logLevelArg), tr::LogLevel::Info);
+    }
+    tr::initLogger(logCfg);
+  }
   const bool configLoaded = tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
   tr::ModelCatalog startupCatalog;
   g->startupConfigVersion = g_config.version;
   g->startupModelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;
+  TR_LOG_INFO("gui", "startup version=%s config_loaded=%d config_v=%d models_v=%d models_dir=%s",
+              APP_VERSION_STRING, configLoaded ? 1 : 0, g->startupConfigVersion,
+              g->startupModelsVersion, wideToUtf8(g->modelsDir).c_str());
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
@@ -11310,6 +11330,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
                 L"请重新启动本程序，更新会在下次退出时再次尝试。",
                 L"更新失败", MB_ICONERROR | MB_OK);
   }
+  TR_LOG_INFO("gui", "shutdown");
+  tr::shutdownLogger();
   delete g;
   g = nullptr;
   OleUninitialize();
