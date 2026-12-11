@@ -10,7 +10,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <vector>
+
+#include "recognizer.h"
 
 namespace tr {
 
@@ -19,7 +23,30 @@ struct PreprocessOptions {
   bool invertDarkMode = true;
   bool deskew = true;
   bool removeWatermark = true;
-  bool any() const { return cropMargins || invertDarkMode || deskew || removeWatermark; }
+  bool removeRedStamp = false;
+  bool normalizeScan = false;
+  bool any() const {
+    return cropMargins || invertDarkMode || deskew || removeWatermark ||
+           removeRedStamp || normalizeScan;
+  }
+};
+
+struct PreprocessDetectionResult {
+  PreprocessMode detectedMode = PreprocessMode::CleanScreenshot;
+  PreprocessOptions preprocessOpt{false, false, false, false, false, false};
+  bool enableRefineLowConf = false;
+  bool enableColorRules = false;
+  double skewAngleDeg = 0.0;
+  int bgLuminanceP85 = 255;
+  int bgUnevenness = 0;
+  bool hasDarkBackground = false;
+  bool hasWideMargins = false;
+  bool hasWatermark = false;
+  bool hasRedStamp = false;
+  bool hasColorRules = false;
+  std::string modeKey;
+  std::string modeNameZh;
+  std::string reasonZh;
 };
 
 struct PreprocessInfo {
@@ -1060,6 +1087,542 @@ inline cv::Mat suppressTableInterference(const cv::Mat& bgr, PreprocessInfo* inf
   return cur;
 }
 
+namespace preprocess_detail {
+
+inline bool probeWideSolidMargins(const cv::Mat& gray) {
+  const int h = gray.rows, w = gray.cols;
+  if (h < 120 || w < 120) return false;
+
+  std::vector<uchar> borderSamples;
+  borderSamples.reserve((size_t)(w + h));
+  const uchar* topRow = gray.ptr<uchar>(0);
+  const uchar* botRow = gray.ptr<uchar>(h - 1);
+  for (int x = 0; x < w; x += 2) {
+    borderSamples.push_back(topRow[x]);
+    borderSamples.push_back(botRow[x]);
+  }
+  for (int y = 0; y < h; y += 2) {
+    borderSamples.push_back(gray.at<uchar>(y, 0));
+    borderSamples.push_back(gray.at<uchar>(y, w - 1));
+  }
+  const int bg = medianByte(borderSamples);
+  const int diffTol = 10;
+  const int stepX = w > 1000 ? 2 : 1;
+  const int stepY = h > 1000 ? 2 : 1;
+
+  auto rowIsUniform = [&](int y) {
+    const uchar* p = gray.ptr<uchar>(y);
+    int nonBg = 0;
+    const int sampledW = (w + stepX - 1) / stepX;
+    const int maxAllow = std::max(2, sampledW / 200);
+    for (int x = 0; x < w; x += stepX) {
+      if (std::abs((int)p[x] - bg) > diffTol) {
+        if (++nonBg > maxAllow) return false;
+      }
+    }
+    return true;
+  };
+  auto colIsUniform = [&](int x, int y0, int y1) {
+    int nonBg = 0;
+    const int sampledH = (y1 - y0 + stepY - 1) / stepY;
+    const int maxAllow = std::max(2, sampledH / 200);
+    for (int y = y0; y < y1; y += stepY) {
+      if (std::abs((int)gray.at<uchar>(y, x) - bg) > diffTol) {
+        if (++nonBg > maxAllow) return false;
+      }
+    }
+    return true;
+  };
+
+  int top = 0;
+  while (top < h - 1 && rowIsUniform(top)) ++top;
+  int bottom = h - 1;
+  while (bottom > top && rowIsUniform(bottom)) --bottom;
+  int left = 0;
+  while (left < w - 1 && colIsUniform(left, top, bottom + 1)) ++left;
+  int right = w - 1;
+  while (right > left && colIsUniform(right, top, bottom + 1)) --right;
+
+  const int pad = 12;
+  const int x0 = std::max(0, left - pad);
+  const int y0 = std::max(0, top - pad);
+  const int x1 = std::min(w, right + 1 + pad);
+  const int y1 = std::min(h, bottom + 1 + pad);
+  const int newW = x1 - x0;
+  const int newH = y1 - y0;
+  if (newW < 64 || newH < 64) return false;
+
+  const double savedW = 1.0 - (double)newW / (double)w;
+  const double savedH = 1.0 - (double)newH / (double)h;
+  return savedW >= 0.08 || savedH >= 0.08;
+}
+
+inline double probeSkewAngleDeg(const cv::Mat& gray) {
+  const int h = gray.rows, w = gray.cols;
+  if (h < 80 || w < 80) return 0.0;
+
+  const int maxDim = std::max(h, w);
+  const double scale = maxDim > 960 ? (960.0 / (double)maxDim) : 1.0;
+  cv::Mat scaled;
+  if (scale < 1.0)
+    cv::resize(gray, scaled, cv::Size(std::max(1, (int)std::lround(w * scale)),
+                                      std::max(1, (int)std::lround(h * scale))));
+  else
+    scaled = gray;
+
+  cv::Mat edges;
+  cv::Canny(scaled, edges, 50, 150, 3);
+  const double minLineLen = std::max(40.0, (double)std::min(scaled.rows, scaled.cols) * 0.15);
+  std::vector<cv::Vec4i> lines;
+  cv::HoughLinesP(edges, lines, 1.0, CV_PI / 360.0, 50, minLineLen, 8.0);
+  if (lines.size() < 4) return 0.0;
+
+  struct AngleSample {
+    double deg;
+    double weight;
+  };
+  std::vector<AngleSample> samples;
+  samples.reserve(lines.size());
+  for (const auto& l : lines) {
+    const double dx = (double)(l[2] - l[0]);
+    const double dy = (double)(l[3] - l[1]);
+    const double len = std::hypot(dx, dy);
+    if (len < minLineLen) continue;
+    double deg = std::atan2(dy, dx) * (180.0 / CV_PI);
+    while (deg > 45.0) deg -= 90.0;
+    while (deg < -45.0) deg += 90.0;
+    if (std::fabs(deg) <= 15.0) samples.push_back({deg, len});
+  }
+  if (samples.size() < 4) return 0.0;
+
+  std::sort(samples.begin(), samples.end(),
+            [](const AngleSample& a, const AngleSample& b) { return a.deg < b.deg; });
+  double totalW = 0.0;
+  for (const auto& s : samples) totalW += s.weight;
+  double acc = 0.0;
+  double medDeg = 0.0;
+  for (const auto& s : samples) {
+    acc += s.weight;
+    if (acc >= totalW * 0.5) {
+      medDeg = s.deg;
+      break;
+    }
+  }
+  if (std::fabs(medDeg) < 0.6) return 0.0;
+
+  double inlierW = 0.0;
+  int inlierCount = 0;
+  double sumDegW = 0.0;
+  for (const auto& s : samples) {
+    if (std::fabs(s.deg - medDeg) <= 1.0) {
+      inlierW += s.weight;
+      sumDegW += s.deg * s.weight;
+      ++inlierCount;
+    }
+  }
+  if (inlierCount < 4 || inlierW < totalW * 0.60) return 0.0;
+
+  const double angleDeg = sumDegW / inlierW;
+  if (std::fabs(angleDeg) < 0.6 || std::fabs(angleDeg) > 15.0) return 0.0;
+  return angleDeg;
+}
+
+inline bool probeRedStampFast(const cv::Mat& smallBgr) {
+  const int h = smallBgr.rows, w = smallBgr.cols;
+  if (h < 80 || w < 80) return false;
+
+  cv::Mat redMask = cv::Mat::zeros(h, w, CV_8U);
+  int redTotal = 0;
+  for (int y = 0; y < h; ++y) {
+    const uchar* p = smallBgr.ptr<uchar>(y);
+    uchar* dst = redMask.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+      const int maxGB = std::max(g, b);
+      if (r >= 135 && (r - maxGB) >= 42 && maxGB <= 220) {
+        dst[x] = 255;
+        ++redTotal;
+      }
+    }
+  }
+  if (redTotal < 120) return false;
+
+  cv::Mat closed;
+  cv::morphologyEx(redMask, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(9, 9)));
+  cv::Mat labels, stats, centroids;
+  const int n = cv::connectedComponentsWithStats(closed, labels, stats, centroids, 8, CV_32S);
+  const int minExtent = std::max(18, std::min(h, w) / 26);
+  for (int i = 1; i < n; ++i) {
+    const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+    const int by = stats.at<int>(i, cv::CC_STAT_TOP);
+    const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+    if (area < 180 || bw < minExtent || bh < minExtent) continue;
+    if (bw > w * 2 / 3 || bh > h * 3 / 5) continue;
+    const cv::Rect box(bx, by, bw, bh);
+    const int redPx = cv::countNonZero((redMask(box) > 0) & (labels(box) == i));
+    if (redPx < 90) continue;
+    const double fill = (double)redPx / (double)(bw * bh);
+    if (fill <= 0.58) return true;
+  }
+  return false;
+}
+
+inline bool probeWatermarkFast(const cv::Mat& smallBgr, int bgLum) {
+  const int h = smallBgr.rows, w = smallBgr.cols;
+  if (h < 100 || w < 100 || bgLum < 210) return false;
+
+  cv::Mat gray;
+  cv::cvtColor(smallBgr, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat darkMask = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat wmCand = cv::Mat::zeros(h, w, CV_8U);
+  const int wmHi = bgLum - 12;
+  for (int y = 0; y < h; ++y) {
+    const uchar* bp = smallBgr.ptr<uchar>(y);
+    const uchar* gp = gray.ptr<uchar>(y);
+    uchar* dp = darkMask.ptr<uchar>(y);
+    uchar* wp = wmCand.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+      const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+      const int gv = gp[x];
+      if (gv < 115 && chroma < 40) {
+        dp[x] = 255;
+      } else if (gv >= 150 && gv <= wmHi && chroma <= 28) {
+        wp[x] = 255;
+      }
+    }
+  }
+
+  cv::Mat darkDil;
+  cv::dilate(darkMask, darkDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  wmCand.setTo(0, darkDil);
+
+  cv::Mat hline, vline, solid;
+  cv::morphologyEx(wmCand, hline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(15, 1)));
+  cv::morphologyEx(wmCand, vline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 15)));
+  cv::morphologyEx(wmCand, solid, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
+  cv::dilate(solid, solid, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+
+  cv::Mat wmClean = wmCand.clone();
+  wmClean.setTo(0, hline);
+  wmClean.setTo(0, vline);
+  wmClean.setTo(0, solid);
+
+  // 1) Repeating diagonal watermark via directional Radon projection variance.
+  cv::Mat smallBin;
+  cv::threshold(wmClean, smallBin, 30, 1, cv::THRESH_BINARY);
+  if (cv::countNonZero(smallBin) >= 140) {
+    const cv::Point2f center((float)w * 0.5f, (float)h * 0.5f);
+    double bestDiagVar = 0.0;
+    double hvMaxVar = 0.0;
+    cv::Mat rot;
+    for (int ang = -75; ang <= 90; ang += 10) {
+      cv::Mat M = cv::getRotationMatrix2D(center, (double)ang, 1.0);
+      cv::warpAffine(smallBin, rot, M, cv::Size(w, h), cv::INTER_NEAREST, cv::BORDER_CONSTANT, 0);
+      double sum = 0.0, sumSq = 0.0;
+      for (int y = 0; y < h; ++y) {
+        const uchar* rp = rot.ptr<uchar>(y);
+        int rowSum = 0;
+        for (int x = 0; x < w; ++x) rowSum += rp[x];
+        sum += (double)rowSum;
+        sumSq += (double)rowSum * (double)rowSum;
+      }
+      const double mean = sum / (double)h;
+      const double var = std::max(0.0, sumSq / (double)h - mean * mean);
+      if (std::abs(ang) <= 10 || std::abs(ang) >= 80) {
+        hvMaxVar = std::max(hvMaxVar, var);
+      } else {
+        bestDiagVar = std::max(bestDiagVar, var);
+      }
+    }
+    if (bestDiagVar / std::max(1e-6, hvMaxVar) > 1.35 && bestDiagVar > 70.0) return true;
+  }
+
+  // 2) Large translucent stamp (e.g. centered "第1页") with low fill and minimal dark ink.
+  cv::Mat closed;
+  cv::morphologyEx(wmClean, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(9, 9)));
+  cv::Mat labels, stats, centroids;
+  const int n = cv::connectedComponentsWithStats(closed, labels, stats, centroids, 8, CV_32S);
+  const int minStampH = std::max(28, h / 14);
+  for (int i = 1; i < n; ++i) {
+    const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+    const int by = stats.at<int>(i, cv::CC_STAT_TOP);
+    const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+    if (area < 260 || bh < minStampH || bw < (int)(0.45 * bh)) continue;
+    if (bw > w * 9 / 10 || bh > h * 3 / 5) continue;
+    const cv::Rect box(bx, by, bw, bh);
+    const int wmPx = cv::countNonZero((wmClean(box) > 0) & (labels(box) == i));
+    if (wmPx < 90) continue;
+    if ((double)cv::countNonZero(darkMask(box)) / (double)(bw * bh) > 0.06) continue;
+    if ((double)wmPx / (double)(bw * bh) <= 0.55) return true;
+  }
+  return false;
+}
+
+inline bool probeColorTableFast(const cv::Mat& smallBgr) {
+  const int h = smallBgr.rows, w = smallBgr.cols;
+  if (h < 80 || w < 80) return false;
+
+  cv::Mat colorMask = cv::Mat::zeros(h, w, CV_8U);
+  int colorPx = 0;
+  for (int y = 0; y < h; ++y) {
+    const uchar* p = smallBgr.ptr<uchar>(y);
+    uchar* dst = colorMask.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+      const int mx = std::max({b, g, r});
+      const int mn = std::min({b, g, r});
+      const int chroma = mx - mn;
+      const int lum = (r * 30 + g * 59 + b * 11) / 100;
+      if (chroma >= 26 && lum >= 95 && lum <= 242) {
+        dst[x] = 255;
+        ++colorPx;
+      }
+    }
+  }
+  const double colorFrac = (double)colorPx / (double)(h * w);
+  if (colorFrac >= 0.045) return true;
+  if (colorPx < 80) return false;
+
+  cv::Mat hline, vline;
+  const int hk = std::max(18, w / 12);
+  const int vk = std::max(18, h / 12);
+  cv::morphologyEx(colorMask, hline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::morphologyEx(colorMask, vline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  return (cv::countNonZero(hline) + cv::countNonZero(vline)) >= std::max(120, (w + h) / 4);
+}
+
+inline std::string formatDeg1(double deg) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.1f", std::fabs(deg));
+  return std::string(buf);
+}
+
+}  // namespace preprocess_detail
+
+// Resolves a user-selected preset mode into concrete CV preprocessing and OCR options.
+inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
+                                                         bool isPdfPage = false) {
+  PreprocessDetectionResult res;
+  res.detectedMode = mode;
+  res.modeKey = preprocessModeKey(mode);
+  res.modeNameZh = preprocessModeNameZh(mode);
+  switch (mode) {
+    case PreprocessMode::CleanScreenshot:
+      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
+      res.reasonZh = "清晰浅色截图，仅按需裁剪宽留白";
+      break;
+    case PreprocessMode::DarkMode:
+      res.preprocessOpt = {!isPdfPage, true, false, false, false, false};
+      res.reasonZh = "深色背景反色并裁剪留白";
+      break;
+    case PreprocessMode::ScannedDoc:
+      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, true, true, !isPdfPage};
+      res.enableRefineLowConf = true;
+      res.reasonZh = "扫描文档去留白、纠偏、匀光与去水印/红章";
+      break;
+    case PreprocessMode::PhotoCapture:
+      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage};
+      res.enableRefineLowConf = true;
+      res.enableColorRules = true;
+      res.reasonZh = "拍照翻拍去留白、纠偏、匀光与增强识别";
+      break;
+    case PreprocessMode::WatermarkStamp:
+      res.preprocessOpt = {false, false, false, true, true, false};
+      res.enableColorRules = true;
+      res.reasonZh = "去除半透明水印与红色印章干扰";
+      break;
+    case PreprocessMode::ColorTable:
+      res.preprocessOpt = {!isPdfPage, false, false, false, false, false};
+      res.enableRefineLowConf = true;
+      res.enableColorRules = true;
+      res.reasonZh = "加强彩色表格线检测与低置信度精识";
+      break;
+    case PreprocessMode::Auto:
+    case PreprocessMode::Manual:
+    default:
+      res.preprocessOpt = {false, false, false, false, false, false};
+      break;
+  }
+  return res;
+}
+
+// Fast pure-CV scene classifier for Auto preprocessing mode (~2-8 ms on typical captures).
+// Inspects luminance distribution, spatial lighting unevenness, skew angle, wide margins,
+// watermarks/red stamps, and colored borders, then returns the matched scene mode and
+// concrete preprocessing options so the caller can display the detected mode before running.
+inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
+                                                      bool isPdfPage = false) {
+  PreprocessDetectionResult res;
+  res.detectedMode = PreprocessMode::CleanScreenshot;
+  res.modeKey = preprocessModeKey(PreprocessMode::CleanScreenshot);
+  res.modeNameZh = preprocessModeNameZh(PreprocessMode::CleanScreenshot);
+  if (bgr.empty() || bgr.type() != CV_8UC3 || bgr.rows < 48 || bgr.cols < 48) {
+    res.reasonZh = "图像尺寸较小，保持原图";
+    return res;
+  }
+
+  const int h = bgr.rows, w = bgr.cols;
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  // 1. Strided global luminance & chroma statistics + 4x4 local background unevenness.
+  const int stepY = std::max(1, h / 128);
+  const int stepX = std::max(1, w / 128);
+  std::vector<uchar> samples;
+  samples.reserve(128 * 128);
+  std::vector<uchar> brightChromas;
+  brightChromas.reserve(8192);
+  std::vector<uchar> cellSamples[16];
+  int brightCount = 0;
+  int totalCount = 0;
+  for (int y = 0; y < h; y += stepY) {
+    const uchar* gp = gray.ptr<uchar>(y);
+    const uchar* bp = bgr.ptr<uchar>(y);
+    const int cy = std::min(3, (y * 4) / h);
+    for (int x = 0; x < w; x += stepX) {
+      const uchar gv = gp[x];
+      samples.push_back(gv);
+      const int cx = std::min(3, (x * 4) / w);
+      cellSamples[cy * 4 + cx].push_back(gv);
+      if (gv > 150) {
+        ++brightCount;
+        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+        brightChromas.push_back((uchar)(std::max({b, g, r}) - std::min({b, g, r})));
+      }
+      ++totalCount;
+    }
+  }
+  const int med = preprocess_detail::medianByte(samples);
+  const double brightRatio = totalCount > 0 ? (double)brightCount / (double)totalCount : 1.0;
+
+  if (med < 105 && brightRatio < 0.35) {
+    res.hasDarkBackground = true;
+    res.hasWideMargins = !isPdfPage && preprocess_detail::probeWideSolidMargins(gray);
+    res.detectedMode = PreprocessMode::DarkMode;
+    res.modeKey = preprocessModeKey(PreprocessMode::DarkMode);
+    res.modeNameZh = preprocessModeNameZh(PreprocessMode::DarkMode);
+    res.preprocessOpt = {res.hasWideMargins, true, false, false, false, false};
+    res.reasonZh = "暗色背景（亮度中位数 " + std::to_string(med) + "）";
+    return res;
+  }
+
+  std::vector<uchar> sortedLum = samples;
+  const size_t i85 = (sortedLum.size() * 85) / 100;
+  std::nth_element(sortedLum.begin(), sortedLum.begin() + (std::ptrdiff_t)i85, sortedLum.end());
+  const int p85 = (int)sortedLum[i85];
+  res.bgLuminanceP85 = p85;
+
+  const int bgChroma = brightChromas.empty() ? 0 : preprocess_detail::medianByte(brightChromas);
+
+  int minCellP85 = 255, maxCellP85 = 0, validCells = 0;
+  for (int i = 0; i < 16; ++i) {
+    auto& cs = cellSamples[i];
+    if (cs.size() < 16) continue;
+    const size_t ci85 = (cs.size() * 85) / 100;
+    std::nth_element(cs.begin(), cs.begin() + (std::ptrdiff_t)ci85, cs.end());
+    const int cp85 = (int)cs[ci85];
+    if (cp85 >= 140) {
+      minCellP85 = std::min(minCellP85, cp85);
+      maxCellP85 = std::max(maxCellP85, cp85);
+      ++validCells;
+    }
+  }
+  const int bgRange = (validCells >= 6 && maxCellP85 >= minCellP85) ? (maxCellP85 - minCellP85) : 0;
+  res.bgUnevenness = bgRange;
+
+  // 2. Wide solid margins & skew angle.
+  res.hasWideMargins = !isPdfPage && preprocess_detail::probeWideSolidMargins(gray);
+  res.skewAngleDeg = isPdfPage ? 0.0 : preprocess_detail::probeSkewAngleDeg(gray);
+  const double absSkew = std::fabs(res.skewAngleDeg);
+
+  // 3. Downscaled probes for red stamp, translucent watermark, and colored borders.
+  const double scale = std::min(1.0, 480.0 / (double)std::max(h, w));
+  cv::Mat smallBgr;
+  if (scale < 1.0) {
+    cv::resize(bgr, smallBgr,
+               cv::Size(std::max(1, (int)std::lround(w * scale)),
+                        std::max(1, (int)std::lround(h * scale))),
+               0, 0, cv::INTER_AREA);
+  } else {
+    smallBgr = bgr;
+  }
+  res.hasRedStamp = preprocess_detail::probeRedStampFast(smallBgr);
+  res.hasWatermark = preprocess_detail::probeWatermarkFast(smallBgr, p85);
+  res.hasColorRules = !res.hasRedStamp && preprocess_detail::probeColorTableFast(smallBgr);
+
+  auto appendReason = [&](std::string& dst, const std::string& part) {
+    if (part.empty()) return;
+    if (!dst.empty()) dst += "、";
+    dst += part;
+  };
+
+  // 4. Classify into the primary scene mode and assemble tailored options.
+  const bool isPhoto =
+      (bgRange >= 28) || (bgRange >= 18 && absSkew >= 1.2) ||
+      (absSkew >= 2.2 && p85 < 245) || (p85 < 220 && bgChroma >= 14);
+  const bool isScan =
+      !isPhoto && (((p85 >= 165 && p85 < 246) && (bgRange >= 12 || p85 < 238 || absSkew >= 0.6)) ||
+                   (absSkew >= 0.6 && p85 < 248));
+
+  if (isPhoto) {
+    res.detectedMode = PreprocessMode::PhotoCapture;
+    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, res.hasWatermark,
+                         res.hasRedStamp, !isPdfPage && p85 < 248};
+    res.enableRefineLowConf = true;
+    res.enableColorRules = true;
+    if (bgRange >= 18) appendReason(res.reasonZh, "光照不均(差值 " + std::to_string(bgRange) + ")");
+    if (absSkew >= 0.6) appendReason(res.reasonZh, "倾斜 " + preprocess_detail::formatDeg1(absSkew) + "°");
+    if (p85 < 225) appendReason(res.reasonZh, "背景偏暗(p85=" + std::to_string(p85) + ")");
+    if (res.hasRedStamp) appendReason(res.reasonZh, "含红色印章");
+    if (res.hasWatermark) appendReason(res.reasonZh, "含水印");
+  } else if (isScan) {
+    res.detectedMode = PreprocessMode::ScannedDoc;
+    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, res.hasWatermark,
+                         res.hasRedStamp, !isPdfPage && p85 < 248};
+    res.enableRefineLowConf = true;
+    res.enableColorRules = res.hasColorRules;
+    if (p85 < 246) appendReason(res.reasonZh, "纸张底色偏灰(p85=" + std::to_string(p85) + ")");
+    if (bgRange >= 12) appendReason(res.reasonZh, "亮度略有不均");
+    if (absSkew >= 0.6) appendReason(res.reasonZh, "倾斜 " + preprocess_detail::formatDeg1(absSkew) + "°");
+    if (res.hasRedStamp) appendReason(res.reasonZh, "含红色印章");
+    if (res.hasWatermark) appendReason(res.reasonZh, "含水印");
+  } else if (res.hasWatermark || res.hasRedStamp) {
+    res.detectedMode = PreprocessMode::WatermarkStamp;
+    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, res.hasWatermark,
+                         res.hasRedStamp, false};
+    res.enableColorRules = true;
+    if (res.hasWatermark) appendReason(res.reasonZh, "检测到半透明水印");
+    if (res.hasRedStamp) appendReason(res.reasonZh, "检测到红色印章");
+  } else if (res.hasColorRules) {
+    res.detectedMode = PreprocessMode::ColorTable;
+    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
+    res.enableColorRules = true;
+    res.enableRefineLowConf = true;
+    appendReason(res.reasonZh, "检测到彩色表格边框/底纹");
+    if (res.hasWideMargins) appendReason(res.reasonZh, "含宽留白");
+  } else {
+    res.detectedMode = PreprocessMode::CleanScreenshot;
+    res.preprocessOpt = {res.hasWideMargins, false, absSkew >= 0.6, false, false, false};
+    appendReason(res.reasonZh, res.hasWideMargins ? "清晰浅色截图（裁剪宽留白）" : "清晰浅色截图");
+  }
+
+  res.modeKey = preprocessModeKey(res.detectedMode);
+  res.modeNameZh = preprocessModeNameZh(res.detectedMode);
+  return res;
+}
+
 inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions& opt,
                                     PreprocessInfo* info = nullptr) {
   if (info) *info = PreprocessInfo{};
@@ -1067,8 +1630,10 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
   cv::Mat cur = bgr;
   if (opt.cropMargins) cur = preprocess_detail::autoCropSolidMargins(cur, info);
   if (opt.invertDarkMode) cur = preprocess_detail::maybeInvertDarkMode(cur, info);
-  if (opt.removeWatermark) cur = preprocess_detail::maybeRemoveWatermark(cur, info);
   if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, info);
+  if (opt.removeWatermark) cur = preprocess_detail::maybeRemoveWatermark(cur, info);
+  if (opt.removeRedStamp) cur = preprocess_detail::maybeRemoveRedStamp(cur, info);
+  if (opt.normalizeScan) cur = preprocess_detail::maybeNormalizeScannedPage(cur, info);
   return cur;
 }
 

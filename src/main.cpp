@@ -47,6 +47,7 @@ struct Args {
   std::string tencent;  // v1 / v2 / v3; empty = not Tencent
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
+  std::string preprocessMode;   // auto | clean | dark | scan | photo | watermark | color | manual
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
   std::string algorithm;        // self | mineru | standard | advanced (default mineru)
   std::string ocrDevice;        // auto | gpu | cpu (default auto)
@@ -78,6 +79,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-refine") a.enhance.refineLowConf = true;
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
+    else if (s == "--preprocess-mode" && i + 1 < argc) a.preprocessMode = argv[++i];
     else if (s == "--auto-orient") a.enhance.autoOrient = true;
     else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
     else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
@@ -219,6 +221,7 @@ int main(int argc, char** argv) {
                  "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
                  "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
                  "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
+                 "[--preprocess-mode auto|clean|dark|scan|photo|watermark|color|manual] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
                  "[--auto-orient | --no-auto-orient] "
@@ -244,6 +247,19 @@ int main(int argc, char** argv) {
 
   tr::ModelDirs dirs;
   dirs.enhance = args.enhance;
+  if (!args.preprocessMode.empty()) {
+    tr::PreprocessMode pm = tr::PreprocessMode::Manual;
+    if (!tr::parsePreprocessMode(args.preprocessMode, pm)) {
+      std::fprintf(stderr,
+                   "--preprocess-mode 只能取 auto、clean、dark、scan、photo、watermark、color 或 manual\n");
+      return 2;
+    }
+    if (pm == tr::PreprocessMode::Manual || pm == tr::PreprocessMode::Auto) {
+      dirs.enhance.mode = pm;
+    } else {
+      dirs.enhance = tr::EnhanceOptions::forPreset(pm, dirs.enhance.autoOrient);
+    }
+  }
   dirs.pdf = args.pdf;
   if (dirs.pdf.dpi < 72 || dirs.pdf.dpi > 400) {
     std::fprintf(stderr, "--pdf-dpi 必须在 72..400 之间\n");
@@ -442,7 +458,17 @@ int main(int argc, char** argv) {
     // missing model, …) escapes main and terminates the process with 0xC0000409,
     // printing nothing. In batch mode one bad image must not stop the rest.
     try {
-      std::vector<tr::TableResult> results = recognizer.run(image, nullptr, nullptr);
+      tr::ProgressFn cliRecProgress;
+      if (dirs.enhance.hasActiveModeOrFlags()) {
+        cliRecProgress = [](int /*pct*/, const std::wstring& stage) {
+          if (stage.find(L"已识别模式：") != std::wstring::npos ||
+              stage.find(L"预处理模式：") != std::wstring::npos) {
+            std::printf("[预处理] %s\n", tr::narrowUtf8(stage).c_str());
+            std::fflush(stdout);
+          }
+        };
+      }
+      std::vector<tr::TableResult> results = recognizer.run(image, cliRecProgress, nullptr);
       const auto tEnd = std::chrono::steady_clock::now();
       if (results.empty()) throw std::runtime_error("未识别出表格内容");
 
@@ -472,6 +498,11 @@ int main(int argc, char** argv) {
       std::printf("table_cls=%s rows=%zu cols=%zu tables=%zu\n", first.tableCls.c_str(),
                   first.grid.size(), first.grid.empty() ? 0 : first.grid[0].size(),
                   results.size());
+      if (!first.preprocessMode.empty()) {
+        std::printf("preprocess_mode=%s%s%s\n", first.preprocessMode.c_str(),
+                    first.preprocessDetail.empty() ? "" : " | ",
+                    first.preprocessDetail.c_str());
+      }
       if (results.size() > 1) {
         for (size_t ti = 0; ti < results.size(); ++ti)
           std::printf("  table[%zu] rows=%zu cols=%zu\n", ti + 1, results[ti].grid.size(),

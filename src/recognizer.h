@@ -82,6 +82,97 @@ struct VlmOptions {
   bool operator!=(const VlmOptions& o) const { return !(*this == o); }
 };
 
+// Preprocessing scene mode:
+//   Manual:          Use individual EnhanceOptions toggle flags (all off by default for Golden parity)
+//   Auto:            Automatically classify the input image scene, display the detected mode,
+//                    and apply the matching preprocessing preset before recognition
+//   CleanScreenshot: Clean digital light-mode screenshot (keep pixels crisp, crop wide margins only)
+//   DarkMode:        Dark background + light text (invert to light background + margin crop)
+//   ScannedDoc:      Scanned paper document (margin crop + deskew + illumination norm + watermark/stamp + refine)
+//   PhotoCapture:    Camera photo of screen/paper (margin crop + deskew + illumination norm + refine + color rules)
+//   WatermarkStamp:  Table with translucent watermarks or red/colored stamps (watermark + stamp + color rules)
+//   ColorTable:      Table with colored/pastel borders and headers (margin crop + color rules + refine)
+enum class PreprocessMode {
+  Manual = 0,
+  Auto = 1,
+  CleanScreenshot = 2,
+  DarkMode = 3,
+  ScannedDoc = 4,
+  PhotoCapture = 5,
+  WatermarkStamp = 6,
+  ColorTable = 7,
+};
+
+inline const char* preprocessModeKey(PreprocessMode m) {
+  switch (m) {
+    case PreprocessMode::Auto: return "auto";
+    case PreprocessMode::CleanScreenshot: return "clean";
+    case PreprocessMode::DarkMode: return "dark";
+    case PreprocessMode::ScannedDoc: return "scan";
+    case PreprocessMode::PhotoCapture: return "photo";
+    case PreprocessMode::WatermarkStamp: return "watermark";
+    case PreprocessMode::ColorTable: return "color";
+    case PreprocessMode::Manual:
+    default: return "manual";
+  }
+}
+
+inline const char* preprocessModeNameZh(PreprocessMode m) {
+  switch (m) {
+    case PreprocessMode::Auto: return "自动识别";
+    case PreprocessMode::CleanScreenshot: return "标准截图";
+    case PreprocessMode::DarkMode: return "深色模式";
+    case PreprocessMode::ScannedDoc: return "扫描文档";
+    case PreprocessMode::PhotoCapture: return "拍照翻拍";
+    case PreprocessMode::WatermarkStamp: return "水印/印章";
+    case PreprocessMode::ColorTable: return "彩色表格";
+    case PreprocessMode::Manual:
+    default: return "自定义";
+  }
+}
+
+inline bool parsePreprocessMode(const std::string& raw, PreprocessMode& out) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char c : raw) {
+    if (c >= 'A' && c <= 'Z') s.push_back((char)(c - 'A' + 'a'));
+    else s.push_back((char)c);
+  }
+  if (s == "manual" || s == "custom" || s == "off") {
+    out = PreprocessMode::Manual;
+    return true;
+  }
+  if (s == "auto") {
+    out = PreprocessMode::Auto;
+    return true;
+  }
+  if (s == "clean" || s == "screenshot" || s == "standard") {
+    out = PreprocessMode::CleanScreenshot;
+    return true;
+  }
+  if (s == "dark" || s == "dark-mode" || s == "darkmode") {
+    out = PreprocessMode::DarkMode;
+    return true;
+  }
+  if (s == "scan" || s == "scanned" || s == "document") {
+    out = PreprocessMode::ScannedDoc;
+    return true;
+  }
+  if (s == "photo" || s == "camera") {
+    out = PreprocessMode::PhotoCapture;
+    return true;
+  }
+  if (s == "watermark" || s == "stamp" || s == "seal") {
+    out = PreprocessMode::WatermarkStamp;
+    return true;
+  }
+  if (s == "color" || s == "color-table" || s == "colorful") {
+    out = PreprocessMode::ColorTable;
+    return true;
+  }
+  return false;
+}
+
 // Granular opt-in capture enhancements. Every flag defaults to false so ordinary
 // screenshots match the Golden Test baseline bit-for-bit.
 struct EnhanceOptions {
@@ -96,10 +187,16 @@ struct EnhanceOptions {
   // unchanged, so Golden parity holds. Kept OUT of any() so it never triggers the
   // pixel-transforming preprocessTableImage() path.
   bool autoOrient = true;
+  // Scene-based preprocessing mode. Defaults to Manual so Golden Test runs without
+  // explicit flags stay bit-for-bit identical to the accepted baseline.
+  PreprocessMode mode = PreprocessMode::Manual;
 
   bool any() const {
     return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules ||
            removeWatermark;
+  }
+  bool hasActiveModeOrFlags() const {
+    return mode != PreprocessMode::Manual || any();
   }
   bool all() const {
     return cropMargins && invertDarkMode && deskew && refineLowConf && colorRules &&
@@ -109,13 +206,62 @@ struct EnhanceOptions {
     return (cropMargins ? 1 : 0) + (invertDarkMode ? 1 : 0) + (deskew ? 1 : 0) +
            (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0) + (removeWatermark ? 1 : 0);
   }
-  static EnhanceOptions allEnabled() { return {true, true, true, true, true, true}; }
+  static EnhanceOptions allEnabled() {
+    EnhanceOptions o;
+    o.cropMargins = true;
+    o.invertDarkMode = true;
+    o.deskew = true;
+    o.refineLowConf = true;
+    o.colorRules = true;
+    o.removeWatermark = true;
+    o.mode = PreprocessMode::Manual;
+    return o;
+  }
+  static EnhanceOptions forPreset(PreprocessMode m, bool keepAutoOrient = true) {
+    EnhanceOptions o;
+    o.autoOrient = keepAutoOrient;
+    o.mode = m;
+    switch (m) {
+      case PreprocessMode::CleanScreenshot:
+        break;
+      case PreprocessMode::DarkMode:
+        o.cropMargins = true;
+        o.invertDarkMode = true;
+        break;
+      case PreprocessMode::ScannedDoc:
+        o.cropMargins = true;
+        o.deskew = true;
+        o.removeWatermark = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::PhotoCapture:
+        o.cropMargins = true;
+        o.deskew = true;
+        o.refineLowConf = true;
+        o.colorRules = true;
+        break;
+      case PreprocessMode::WatermarkStamp:
+        o.removeWatermark = true;
+        o.colorRules = true;
+        break;
+      case PreprocessMode::ColorTable:
+        o.cropMargins = true;
+        o.refineLowConf = true;
+        o.colorRules = true;
+        break;
+      case PreprocessMode::Auto:
+      case PreprocessMode::Manual:
+      default:
+        break;
+    }
+    return o;
+  }
 
   bool operator==(const EnhanceOptions& o) const {
     return cropMargins == o.cropMargins && invertDarkMode == o.invertDarkMode &&
            deskew == o.deskew && refineLowConf == o.refineLowConf &&
            colorRules == o.colorRules && removeWatermark == o.removeWatermark &&
-           autoOrient == o.autoOrient;
+           autoOrient == o.autoOrient && mode == o.mode;
   }
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };
@@ -221,6 +367,8 @@ struct TableResult {
   std::string sheetName;                       // optional worksheet name (e.g. PDF page range)
   int pageStart = 0;                           // 1-based first PDF page (0 for images)
   int pageEnd = 0;                             // 1-based last PDF page (0 for images)
+  std::string preprocessMode;                  // resolved preprocess mode label (UTF-8)
+  std::string preprocessDetail;                // detection reason or applied steps (UTF-8)
 };
 
 // Progress is reported as 0..100 plus a short human-readable stage name.

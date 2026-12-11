@@ -1394,6 +1394,8 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     } prefetchGuard{&prefetchAbort, &nextPageFut};
 
     std::vector<PdfPageTable> collected;
+    std::string firstPreprocessMode;
+    std::string firstPreprocessDetail;
     const size_t totalPages = pages.size();
     for (size_t pi = 0; pi < totalPages; ++pi) {
       checkCancel(cancel);
@@ -1439,6 +1441,10 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       std::vector<TableResult> pageResults =
           impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
       for (auto& trRes : pageResults) {
+        if (firstPreprocessMode.empty() && !trRes.preprocessMode.empty()) {
+          firstPreprocessMode = trRes.preprocessMode;
+          firstPreprocessDetail = trRes.preprocessDetail;
+        }
         if (trRes.grid.empty()) continue;
         PdfPageTable pt;
         pt.grid = std::move(trRes.grid);
@@ -1488,6 +1494,8 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       r.sheetName = std::move(pt.sheetName);
       r.pageStart = pt.pageStart;
       r.pageEnd = pt.pageEnd;
+      r.preprocessMode = firstPreprocessMode;
+      r.preprocessDetail = firstPreprocessDetail;
       out.push_back(std::move(r));
     }
     report(100, L"识别完成");
@@ -1514,6 +1522,91 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
 }
 
 
+namespace {
+
+struct AppliedPreprocess {
+  cv::Mat image;
+  PreprocessInfo info;
+  PreprocessMode resolvedMode = PreprocessMode::Manual;
+  bool refineLowConf = false;
+  bool colorRules = false;
+  std::string modeLabel;
+  std::string modeDetail;
+};
+
+AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const EnhanceOptions& enhance,
+                                               bool isPdfPage, const ProgressFn& progress) {
+  AppliedPreprocess out;
+  out.image = bgrIn;
+  out.resolvedMode = enhance.mode;
+  out.refineLowConf = enhance.refineLowConf;
+  out.colorRules = enhance.colorRules;
+
+  auto report = [&](int pct, const std::wstring& stage) {
+    if (progress) progress(pct, stage);
+  };
+
+  if (enhance.mode == PreprocessMode::Auto) {
+    report(2, L"正在识别图像预处理模式…");
+    const PreprocessDetectionResult det = detectPreprocessMode(bgrIn, isPdfPage);
+    out.resolvedMode = det.detectedMode;
+    out.refineLowConf = det.enableRefineLowConf;
+    out.colorRules = det.enableColorRules;
+    out.modeLabel = std::string("自动识别 → ") + det.modeNameZh;
+    out.modeDetail = det.reasonZh;
+
+    std::wstring msg = L"已识别模式：" + widenUtf8(det.modeNameZh);
+    if (!det.reasonZh.empty()) msg += L"（" + widenUtf8(det.reasonZh) + L"）";
+    msg += L"，正在预处理…";
+    report(4, msg);
+    TR_LOG_INFO("preprocess",
+                "mode=auto detected=%s reason=%s p85=%d uneven=%d skew=%.2f wm=%d stamp=%d color=%d",
+                det.modeKey.c_str(), det.reasonZh.c_str(), det.bgLuminanceP85, det.bgUnevenness,
+                det.skewAngleDeg, det.hasWatermark ? 1 : 0, det.hasRedStamp ? 1 : 0,
+                det.hasColorRules ? 1 : 0);
+
+    if (det.preprocessOpt.any()) {
+      StageTimer pt("preprocess_auto");
+      out.image = preprocessTableImage(bgrIn, det.preprocessOpt, &out.info);
+    }
+    return out;
+  }
+
+  if (enhance.mode != PreprocessMode::Manual) {
+    const PreprocessDetectionResult preset = resolvePresetPreprocess(enhance.mode, isPdfPage);
+    out.resolvedMode = preset.detectedMode;
+    out.refineLowConf = preset.enableRefineLowConf;
+    out.colorRules = preset.enableColorRules;
+    out.modeLabel = preset.modeNameZh + "（预设）";
+    out.modeDetail = preset.reasonZh;
+
+    std::wstring msg = L"预处理模式：" + widenUtf8(preset.modeNameZh) + L"（预设），正在预处理…";
+    report(4, msg);
+    TR_LOG_INFO("preprocess", "mode=preset(%s) pdf=%d", preset.modeKey.c_str(), isPdfPage ? 1 : 0);
+
+    if (preset.preprocessOpt.any()) {
+      StageTimer pt("preprocess_preset");
+      out.image = preprocessTableImage(bgrIn, preset.preprocessOpt, &out.info);
+    }
+    return out;
+  }
+
+  // Manual mode: honor the user's individual flags (all off by default for Golden Test parity).
+  const PreprocessOptions ppOpt =
+      isPdfPage ? PreprocessOptions{false, enhance.invertDarkMode, false, false, false, false}
+                : PreprocessOptions{enhance.cropMargins, enhance.invertDarkMode, enhance.deskew,
+                                    enhance.removeWatermark, false, false};
+  if (ppOpt.any()) {
+    out.modeLabel = "自定义";
+    report(4, L"预处理模式：自定义，正在预处理…");
+    StageTimer pt("preprocess_manual");
+    out.image = preprocessTableImage(bgrIn, ppOpt, &out.info);
+  }
+  return out;
+}
+
+}  // namespace
+
 std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
                                                           const ProgressFn& progress,
                                                           const std::atomic<bool>* cancel,
@@ -1522,12 +1615,11 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     if (progress) progress(pct, stage);
   };
 
-  const PreprocessOptions ppOpt =
-      isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
-                : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
-                                    dirs.enhance.deskew, dirs.enhance.removeWatermark};
-  const cv::Mat bgrPre = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
-  const cv::Mat bgr = suppressTableInterference(bgrPre);
+  const AppliedPreprocess applied =
+      applyConfiguredPreprocessing(bgrIn, dirs.enhance, isPdfPage, progress);
+  const bool effRefine = applied.refineLowConf;
+  const bool effColorRules = applied.colorRules;
+  const cv::Mat bgr = suppressTableInterference(applied.image);
 
   if (vlmEngine) {
     vlmEngine->release();
@@ -1560,7 +1652,9 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
       if (!ocr)
         ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                             engineOpts.rec, hwProfile.recWorkers,
-                                            hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
+                                            hwProfile.detHighResLimit, effRefine);
+      else
+        ocr->setRefine(effRefine);
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -1694,7 +1788,9 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
           ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                               engineOpts.rec, hwProfile.recWorkers,
                                               hwProfile.detHighResLimit,
-                                              dirs.enhance.refineLowConf);
+                                              effRefine);
+        else
+          ocr->setRefine(effRefine);
         auto res = ocr->recognizeCrops(crops, cancel);
         if (!reuseModels) ocr.reset();
         return res;
@@ -1704,7 +1800,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     mineru::WiredTableOutput wiredOut;
     {
       StageTimer wt("mineru_wired_recover");
-      wiredOut = mineru::runWiredTableRecognition(bgr, ocrItems, dirs.enhance.colorRules,
+      wiredOut = mineru::runWiredTableRecognition(bgr, ocrItems, effColorRules,
                                                   dirs.gridSensitivity, blankRecFn);
     }
     checkCancel(cancel);
@@ -1727,6 +1823,8 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
 
   report(97, L"正在生成表格…");
   TableResult result = mineru::buildTableResultFromHtml(finalHtml, finalLogic, finalRects, tableCls);
+  result.preprocessMode = applied.modeLabel;
+  result.preprocessDetail = applied.modeDetail;
   TR_LOG_INFO("mineru", "done table_cls=%s rows=%zu cols=%zu ocr_boxes=%zu",
               tableCls.c_str(), result.grid.size(),
               result.grid.empty() ? 0 : result.grid[0].size(), ocrBoxes.size());
@@ -1738,11 +1836,9 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
                                                              const ProgressFn& progress,
                                                              const std::atomic<bool>* cancel,
                                                              bool isPdfPage) const {
-  const PreprocessOptions ppOpt =
-      isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
-                : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
-                                    dirs.enhance.deskew, dirs.enhance.removeWatermark};
-  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
+  const AppliedPreprocess applied =
+      applyConfiguredPreprocessing(bgrIn, dirs.enhance, isPdfPage, progress);
+  const cv::Mat bgr = applied.image;
 
   const std::string tag = (dirs.tableAlgorithm == TableAlgorithm::MinerUAdvanced)
                               ? "mineru_vlm_advanced"
@@ -1775,15 +1871,21 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
 
   const int cpuThreads = std::max(1, hwProfile.perfCores);
 
+  std::vector<TableResult> tables;
   if (reuseModels) {
     if (!vlmEngine) {
       vlmEngine = std::make_unique<mineru::VlmEngine>(dirs.vlm, dirs.modelsRoot, cpuThreads);
     }
-    return vlmEngine->recognizeTables(bgr, isPdfPage, tag, progress, cancel);
+    tables = vlmEngine->recognizeTables(bgr, isPdfPage, tag, progress, cancel);
+  } else {
+    mineru::VlmEngine engine(dirs.vlm, dirs.modelsRoot, cpuThreads);
+    tables = engine.recognizeTables(bgr, isPdfPage, tag, progress, cancel);
   }
-
-  mineru::VlmEngine engine(dirs.vlm, dirs.modelsRoot, cpuThreads);
-  return engine.recognizeTables(bgr, isPdfPage, tag, progress, cancel);
+  for (auto& t : tables) {
+    t.preprocessMode = applied.modeLabel;
+    t.preprocessDetail = applied.modeDetail;
+  }
+  return tables;
 }
 
 std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
@@ -1817,6 +1919,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   cv::Mat orientedIn = bgrIn;
   if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
     auto ensureOcr = [&]() -> OcrPipeline& {
+      // Auto mode resolves its refine flag only after preprocessing detection below;
+      // the orientation probe just needs a working pipeline, and the later ensureOcr
+      // paths re-apply effRefine once it is known.
       if (!ocr)
         ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                             engineOpts.rec, hwProfile.recWorkers,
@@ -1856,12 +1961,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   // PDF pages have already passed through preprocessPdfPageImage() (margin crop, deskew,
   // watermark/red-stamp removal, scan normalization), so only honor dark-mode inversion
   // if explicitly requested.
-  const PreprocessOptions ppOpt =
-      isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
-                : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
-                                    dirs.enhance.deskew, dirs.enhance.removeWatermark};
-  const cv::Mat bgrPre = ppOpt.any() ? preprocessTableImage(orientedIn, ppOpt) : orientedIn;
-  const cv::Mat bgr = suppressTableInterference(bgrPre);
+  const AppliedPreprocess applied =
+      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
+  const bool effRefine = applied.refineLowConf;
+  const bool effColorRules = applied.colorRules;
+  const cv::Mat bgr = suppressTableInterference(applied.image);
 
   TableResult result;
 
@@ -1899,7 +2003,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       if (!ocr)
         ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                             engineOpts.rec, hwProfile.recWorkers,
-                                            hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
+                                            hwProfile.detHighResLimit, effRefine);
+      else
+        ocr->setRefine(effRefine);
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -1913,7 +2019,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
           }
         }
       };
-      const bool colorRules = dirs.enhance.colorRules;
+      const bool colorRules = effColorRules;
       const GridSensitivity gridSens = dirs.gridSensitivity;
       OcrPipeline::RunOptions ocrOpt;
       if (isPdfPage) {
@@ -2089,7 +2195,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
     if (!improved && reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
-                                           dirs.enhance.colorRules, {}, dirs.gridSensitivity,
+                                           effColorRules, {}, dirs.gridSensitivity,
                                            allowRowReduction, outerDenseRows)) {
       result = std::move(rebuilt);
       improved = true;
@@ -2097,7 +2203,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
       report(94, L"正在重建密集表格网格…");
       const std::vector<int> lines =
-          detectVerticalGridLines(bgr, dirs.enhance.colorRules, dirs.gridSensitivity);
+          detectVerticalGridLines(bgr, effColorRules, dirs.gridSensitivity);
       const int ncols = (int)lines.size() - 1;
       if (ncols >= 9) {
         std::vector<std::pair<int, int>> ranges;  // [start line, end line)
@@ -2149,7 +2255,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         if (!ocr)
           ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                               engineOpts.rec, hwProfile.recWorkers,
-                                              hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
+                                              hwProfile.detHighResLimit, effRefine);
+        else
+          ocr->setRefine(effRefine);
         auto recBatch = [&](const std::vector<cv::Mat>& crops) -> std::vector<std::string> {
           const auto recRes = ocr->recognizeCrops(crops, cancel);
           std::vector<std::string> texts;
@@ -2159,7 +2267,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         };
         TableResult wide;
         if (recoverWideTableByRules(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
-                                    dirs.enhance.colorRules, dirs.gridSensitivity, recBatch,
+                                    effColorRules, dirs.gridSensitivity, recBatch,
                                     &wide)) {
           result = std::move(wide);
           improved = true;
@@ -2277,14 +2385,16 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                                 engineOpts.det, engineOpts.rec,
                                                 hwProfile.recWorkers,
                                                 hwProfile.detHighResLimit,
-                                                dirs.enhance.refineLowConf);
+                                                effRefine);
+          else
+            ocr->setRefine(effRefine);
           auto res = ocr->recognizeCrops(crops, cancel);
           if (!reuseModels) ocr.reset();
           return res;
         };
       }
       const mineru::WiredTableOutput wiredOut =
-          mineru::runWiredTableRecognition(bgr, ocrItems, dirs.enhance.colorRules,
+          mineru::runWiredTableRecognition(bgr, ocrItems, effColorRules,
                                            dirs.gridSensitivity, blankRecFn);
       checkCancel(cancel);
       if (!wiredOut.predHtml.empty()) {
@@ -2321,6 +2431,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     cell.reset();
     cellDir_.clear();
   }
+  result.preprocessMode = applied.modeLabel;
+  result.preprocessDetail = applied.modeDetail;
   report(100, L"完成");
   std::vector<TableResult> out;
   out.push_back(std::move(result));

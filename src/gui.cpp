@@ -158,6 +158,7 @@ constexpr const wchar_t* kEnhanceDeskewValue = L"EnhanceDeskew";
 constexpr const wchar_t* kEnhanceRefineLowConfValue = L"EnhanceRefineLowConf";
 constexpr const wchar_t* kEnhanceColorRulesValue = L"EnhanceColorRules";
 constexpr const wchar_t* kEnhanceWatermarkValue = L"EnhanceWatermark";
+constexpr const wchar_t* kPreprocessModeValue = L"PreprocessMode";
 constexpr const wchar_t* kXlsxSmartTypesValue = L"XlsxSmartTypes";
 constexpr const wchar_t* kXlsxVisualStyleValue = L"XlsxVisualStyle";
 constexpr const wchar_t* kCloseActionValue = L"CloseAction";
@@ -351,6 +352,7 @@ constexpr int kCtrlPdfChipTextLayer = 152; // PDF native text-layer preference c
 constexpr int kCtrlPdfChipMerge = 153;     // PDF cross-page merge chip
 constexpr int kCtrlPdfChipStripNoise = 154;// PDF strip page-number/footer noise chip
 constexpr int kCtrlComboOcrDevice = 155;   // Paddle/PP-OCR execution device selector (Auto / GPU / CPU)
+constexpr int kCtrlComboPreprocessMode = 156;  // preprocessing scene mode selector (Auto / Presets / Manual)
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -1254,6 +1256,16 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"仅 GPU（CUDA）", L"gpu", false},
     {L"仅 CPU", L"cpu", false},
 };
+const std::vector<ModelChoice> g_preprocessModeChoices = {
+    {L"自动识别（按图自动匹配）", L"auto", true},
+    {L"标准截图（清晰浅色原图）", L"clean", false},
+    {L"深色模式（反色 + 去留白）", L"dark", false},
+    {L"扫描文档（纠偏 + 匀光 + 去章）", L"scan", false},
+    {L"拍照翻拍（纠偏 + 匀光 + 精识）", L"photo", false},
+    {L"水印/印章（去水印 + 去红章）", L"watermark", false},
+    {L"彩色表格（彩色格线 + 精识）", L"color", false},
+    {L"自定义（按下方开关组合）", L"manual", false},
+};
 
 // Forward declarations
 void layoutUI();
@@ -2145,6 +2157,16 @@ tr::OcrDevice dirToOcrDevice(const std::wstring& dir) {
   return tr::OcrDevice::Auto;
 }
 
+std::wstring preprocessModeToDir(tr::PreprocessMode m) {
+  return utf8ToWide(tr::preprocessModeKey(m));
+}
+
+tr::PreprocessMode dirToPreprocessMode(const std::wstring& dir) {
+  tr::PreprocessMode m = tr::PreprocessMode::Manual;
+  if (tr::parsePreprocessMode(wideToUtf8(dir), m)) return m;
+  return tr::PreprocessMode::Manual;
+}
+
 std::wstring selectedAlgorithm() {
   Ctrl* c = findCtrl(kCtrlComboAlgorithm);
   if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
@@ -2302,12 +2324,22 @@ void initControls() {
     addEdit(kCtrlTencentKeyEdit, L"腾讯云 SecretKey", key, L"SecretKey", true, true);
   }
   addBtn(kCtrlTencentSave, L"保存腾讯云密钥", BtnVariant::Subtle, IconKind::Check);
+  addCombo(kCtrlComboPreprocessMode, L"", g_preprocessModeChoices);
+  if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
+    const std::wstring target = preprocessModeToDir(g->enhance.mode);
+    for (int i = 0; i < pm->itemCount; ++i) {
+      if (pm->items[i].dir == target) {
+        pm->sel = i;
+        break;
+      }
+    }
+  }
   for (int i = 0; i < kEnhanceItemCount; ++i) {
     addChip(kCtrlEnhanceChipBase + i, kEnhanceItems[i].shortLabel,
             std::wstring(kEnhanceItems[i].title) + L"：" + kEnhanceItems[i].subtitle);
   }
   addBtn(kCtrlEnhanceClear, L"清空", BtnVariant::Subtle, IconKind::None);
-  setTip(kCtrlEnhanceClear, L"关闭所有图像增强选项，恢复基线识别");
+  setTip(kCtrlEnhanceClear, L"恢复自定义并关闭所有图像增强选项");
   addToggle(kCtrlToggleAutoCopy, L"识别后自动复制 TSV",
             L"仅影响窗口内发起的识别：完成后自动复制表格，可直接粘贴到 Excel / WPS。"
             L"快捷键/托盘的后台识别由设置中的独立开关控制");
@@ -2394,6 +2426,16 @@ void syncControlStates() {
   const bool multiTables = g->tables.size() > 1;
   setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
   setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
+  setState(kCtrlComboPreprocessMode, !g->busy && !tencent, !tencent);
+  if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
+    const std::wstring target = preprocessModeToDir(g->enhance.mode);
+    for (int i = 0; i < pm->itemCount; ++i) {
+      if (pm->items[i].dir == target) {
+        pm->sel = i;
+        break;
+      }
+    }
+  }
   for (int i = 0; i < kEnhanceItemCount; ++i) {
     if (Ctrl* chip = findCtrl(kCtrlEnhanceChipBase + i)) {
       chip->enabled = !g->busy && !tencent;
@@ -2405,7 +2447,7 @@ void syncControlStates() {
                              kEnhanceItems[i].subtitle);
     }
   }
-  const bool hasAnyEnhance = g->enhance.any();
+  const bool hasAnyEnhance = g->enhance.hasActiveModeOrFlags();
   setState(kCtrlEnhanceClear, !g->busy && !tencent && hasAnyEnhance, !tencent && hasAnyEnhance);
   setState(kCtrlToggleAutoCopy, !g->busy, true);
   if (Ctrl* ac = findCtrl(kCtrlToggleAutoCopy)) {
@@ -2603,6 +2645,12 @@ void layoutUI() {
     clr->rect = D2D1::RectF(innerX + innerW - 38.0f, cy - 1.0f, innerX + innerW + 2.0f, cy + 19.0f);
   }
   cy += 21.0f;
+  if (!tencent) {
+    if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
+      pm->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 29.0f);
+    }
+    cy += 29.0f + 6.0f;
+  }
   const float chipGap = 5.0f;
   const float chipH = 24.0f;
   const float chipW3 = (innerW - 2.0f * chipGap) / 3.0f;
@@ -4910,7 +4958,7 @@ void paintSidebarSurface() {
                     1.0f);
   }
   if (g->layout.enhanceHeader.bottom > g->layout.enhanceHeader.top) {
-    drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
+    drawText(L"预处理模式", g->fmtCaption, g->layout.enhanceHeader,
              sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
   }
 }
@@ -6987,7 +7035,7 @@ void paintSettings() {
   } else if (g->settingsTab == kSettingsTabEnhance) {
     drawText(L"图像增强", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
-    drawText(L"按需开启单项预处理与识别增强；全部默认关闭以保持与基线一致（腾讯云模式不适用）。",
+    drawText(L"可在主界面选择自动识别或预设模式；切换下方任一单项将自动进入自定义模式（腾讯云模式不适用）。",
              g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
              g->theme.textTertiary);
 
@@ -7795,6 +7843,9 @@ void loadHotkeySettings() {
   if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
     g->enhance = tr::EnhanceOptions::allEnabled();
   }
+  if (readDword(kPreprocessModeValue, v) && v <= 7) {
+    g->enhance.mode = static_cast<tr::PreprocessMode>(v);
+  }
   if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
   if (readDword(kXlsxVisualStyleValue, v)) g->xlsxVisualStyle = (v != 0);
   if (readDword(kCloseActionValue, v) && v <= kCloseExitDirect) g->closeAction = (int)v;
@@ -7843,6 +7894,7 @@ void saveHotkeySettings() {
   writeDword(kEnhanceRefineLowConfValue, g->enhance.refineLowConf ? 1 : 0);
   writeDword(kEnhanceColorRulesValue, g->enhance.colorRules ? 1 : 0);
   writeDword(kEnhanceWatermarkValue, g->enhance.removeWatermark ? 1 : 0);
+  writeDword(kPreprocessModeValue, static_cast<DWORD>(g->enhance.mode));
   writeDword(kXlsxSmartTypesValue, g->xlsxSmartTypes ? 1 : 0);
   writeDword(kXlsxVisualStyleValue, g->xlsxVisualStyle ? 1 : 0);
   writeDword(kCloseActionValue, (DWORD)g->closeAction);
@@ -7894,7 +7946,7 @@ void toggleAutoRecognize() {
 }
 
 void clearEnhanceOptions() {
-  if (!g->enhance.any()) return;
+  if (!g->enhance.hasActiveModeOrFlags()) return;
   g->enhance = tr::EnhanceOptions{};
   saveHotkeySettings();
   syncControlStates();
@@ -7903,6 +7955,7 @@ void clearEnhanceOptions() {
 
 void toggleEnhanceOption(bool& flag) {
   flag = !flag;
+  g->enhance.mode = tr::PreprocessMode::Manual;
   saveHotkeySettings();
   syncControlStates();
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -9257,6 +9310,25 @@ void onSelectComboItem(int comboIdx, int item) {
     } else {
       setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为自动模式（CUDA 优先，不可用时自动回退 CPU）。");
     }
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+  if (c.id == kCtrlComboPreprocessMode) {
+    const tr::PreprocessMode mode = dirToPreprocessMode(c.items[item].dir);
+    if (mode == tr::PreprocessMode::Auto) {
+      g->enhance.mode = tr::PreprocessMode::Auto;
+      setInfoBar(InfoSeverity::Info,
+                 L"预处理模式已切换为「自动识别」：识别前将自动判断场景并显示检测结果，再执行对应预处理。");
+    } else if (mode == tr::PreprocessMode::Manual) {
+      g->enhance.mode = tr::PreprocessMode::Manual;
+      setInfoBar(InfoSeverity::Info, L"预处理模式已切换为「自定义」，按下方勾选的单项开关执行。");
+    } else {
+      g->enhance = tr::EnhanceOptions::forPreset(mode, g->enhance.autoOrient);
+      setInfoBar(InfoSeverity::Info,
+                 L"预处理模式已切换为预设「" + utf8ToWide(tr::preprocessModeNameZh(mode)) +
+                     L"」，识别前将显示当前模式并按预设执行预处理。");
+    }
+    saveHotkeySettings();
+    syncControlStates();
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
   if (c.id == kCtrlComboDet && c.items[item].dir == L"PP-OCRv6_small_det") {
@@ -10843,6 +10915,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->progressPct = nextPct;
       }
       if (!upd->stage.empty()) {
+        if (upd->stage.find(L"已识别模式：") != std::wstring::npos ||
+            upd->stage.find(L"预处理模式：") != std::wstring::npos) {
+          setInfoBar(InfoSeverity::Info, upd->stage);
+        }
         g->progressStage = std::move(upd->stage);
       }
       ensureAnimTimer();
@@ -10882,20 +10958,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       bool autoCopied = false;
       if (g->grid.empty()) {
         setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
-      } else if (autoCopyEnabled && g->autoExportPath.empty()) {
-        autoCopied = copyTableAsTsv();
-        if (autoCopied) {
-          std::wstring doneMsg = L"识别完成，共 " + std::to_wstring(g->tables.size()) +
-                                 L" 张表；当前 " + std::to_wstring(g->grid.size()) + L" 行 × " +
-                                 std::to_wstring(g->colWidths.size()) +
-                                 L" 列，已自动复制表格 (TSV)。";
+      } else {
+        std::wstring modeTag;
+        if (!g->tables.empty() && !g->tables[0].preprocessMode.empty()) {
+          modeTag = L"（" + utf8ToWide(g->tables[0].preprocessMode) + L"）";
+        }
+        if (autoCopyEnabled && g->autoExportPath.empty()) {
+          autoCopied = copyTableAsTsv();
+          if (autoCopied) {
+            std::wstring doneMsg = L"识别完成" + modeTag + L"，共 " +
+                                   std::to_wstring(g->tables.size()) + L" 张表；当前 " +
+                                   std::to_wstring(g->grid.size()) + L" 行 × " +
+                                   std::to_wstring(g->colWidths.size()) +
+                                   L" 列，已自动复制表格 (TSV)。";
+            setInfoBar(InfoSeverity::Success, doneMsg);
+          }
+        } else {
+          std::wstring doneMsg = L"识别完成" + modeTag + L"，共 " +
+                                 std::to_wstring(g->tables.size()) + L" 张表；当前 " +
+                                 std::to_wstring(g->grid.size()) + L" 行 × " +
+                                 std::to_wstring(g->colWidths.size()) + L" 列。";
           setInfoBar(InfoSeverity::Success, doneMsg);
         }
-      } else {
-        std::wstring doneMsg = L"识别完成，共 " + std::to_wstring(g->tables.size()) +
-                               L" 张表；当前 " + std::to_wstring(g->grid.size()) + L" 行 × " +
-                               std::to_wstring(g->colWidths.size()) + L" 列。";
-        setInfoBar(InfoSeverity::Success, doneMsg);
       }
       if (!g->autoExportPath.empty()) {
         try {
