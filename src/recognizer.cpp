@@ -465,6 +465,111 @@ inline bool isOverSegmented(const std::vector<std::vector<std::string>>& grid, i
   return (double)sparse / (double)nnz.size() >= 0.35;
 }
 
+// Ultra-wide wired tables: the structure model collapses many narrow columns and the
+// whole-image OCR detector downscales so much that adjacent cells' text is merged into a
+// single box. Rebuild the grid from the table's OWN rules at full resolution (columns and
+// rows from the line masks, merged cells from absent borders) and RE-RECOGNIZE each cell
+// crop at native resolution. Gated to wide tables; returns false unless the recovered
+// grid matches the current row count and recovers many more columns.
+inline bool recoverWideTableByRules(const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes,
+                                    int outerRows, int outerCols, int ocrRows, bool colorRules,
+                                    GridSensitivity sensitivity,
+                                    const std::function<std::vector<std::string>(
+                                        const std::vector<cv::Mat>&)>& recBatch,
+                                    TableResult* out) {
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  const bool implausible = outerRows < 2;  // SLANet gave a garbage ~single-row grid
+
+  auto tryTier = [&](wired_detail::MaskTier tier) -> bool {
+    cv::Mat hMask, vMask;
+    wired_detail::GridContrastProfile prof;
+    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, &prof);
+    const WiredGridConfig cfg = wired_detail::makeAdaptiveConfig(WiredGridConfig{}, prof, tier);
+
+    std::vector<int> xs, ys;
+    if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes,
+                                             implausible ? 0 : outerCols, &xs, &ys, cfg))
+      return false;
+    const int C = (int)xs.size() - 1;
+    const int R = (int)ys.size() - 1;
+    if (implausible) {
+      // Trust the rule grid when it forms a real table: many columns and rows consistent
+      // with the OCR text-line count. The outer grid is unusable here.
+      if (C < 9 || R < 2) return false;
+      if (R < (int)(ocrRows * 0.6) || R > ocrRows + std::max(4, ocrRows / 2)) return false;
+    } else {
+      if (C < outerCols + 3 || C < 9) return false;             // must recover many columns
+      if (R < outerRows - 3 || R > outerRows + std::max(2, outerRows / 3)) return false;
+    }
+
+    std::vector<wired_detail::CellRegion> regions;
+    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, cfg, &regions) ||
+        regions.empty()) {
+      // Non-rectangular DSU components: fall back to single-cell regions so the data is
+      // still re-recognized (merged titles may be split, but the data grid is recovered).
+      regions.clear();
+      for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) regions.push_back(wired_detail::CellRegion{r, c, r, c, 1});
+    }
+
+    TableResult res;
+    res.tableCls = "wired_table";
+    res.grid.assign((size_t)R, std::vector<std::string>((size_t)C));
+    res.spans.assign((size_t)R, std::vector<CellSpan>((size_t)C));
+    res.colPx.resize((size_t)C);
+    for (int c = 0; c < C; ++c) res.colPx[(size_t)c] = (double)(xs[(size_t)c + 1] - xs[(size_t)c]);
+    res.rowPx.resize((size_t)R);
+    for (int r = 0; r < R; ++r) res.rowPx[(size_t)r] = (double)(ys[(size_t)r + 1] - ys[(size_t)r]);
+
+    // Crop each (merged) cell region and batch-recognize at native resolution.
+    std::vector<cv::Mat> crops;
+    std::vector<size_t> owner;  // index into regions for each crop
+    for (size_t k = 0; k < regions.size(); ++k) {
+      const auto& reg = regions[k];
+      int x1 = xs[(size_t)reg.c0], x2 = xs[(size_t)reg.c1 + 1];
+      int y1 = ys[(size_t)reg.r0], y2 = ys[(size_t)reg.r1 + 1];
+      const int pad = 2;
+      x1 = std::clamp(x1 + pad, 0, bgr.cols);
+      y1 = std::clamp(y1 + pad, 0, bgr.rows);
+      x2 = std::clamp(x2 - pad, 0, bgr.cols);
+      y2 = std::clamp(y2 - pad, 0, bgr.rows);
+      if (x2 - x1 < 4 || y2 - y1 < 4) continue;
+      crops.push_back(bgr(cv::Rect(x1, y1, x2 - x1, y2 - y1)).clone());
+      owner.push_back(k);
+    }
+    if (crops.empty()) return false;
+    const std::vector<std::string> texts = recBatch(crops);
+    if (texts.size() != crops.size()) return false;
+    int nonEmpty = 0;
+    for (const auto& t : texts)
+      if (!t.empty()) ++nonEmpty;
+    if (nonEmpty < (int)(crops.size() * 0.3)) return false;
+
+    for (size_t q = 0; q < crops.size(); ++q) {
+      const auto& reg = regions[owner[q]];
+      const int r0 = reg.r0, c0 = reg.c0;
+      res.grid[(size_t)r0][(size_t)c0] = texts[q];
+      res.spans[(size_t)r0][(size_t)c0].rowspan = reg.r1 - reg.r0 + 1;
+      res.spans[(size_t)r0][(size_t)c0].colspan = reg.c1 - reg.c0 + 1;
+      for (int rr = reg.r0; rr <= reg.r1; ++rr)
+        for (int cc = reg.c0; cc <= reg.c1; ++cc)
+          if (!(rr == reg.r0 && cc == reg.c0)) {
+            res.spans[(size_t)rr][(size_t)cc].anchorRow = reg.r0;
+            res.spans[(size_t)rr][(size_t)cc].anchorCol = reg.c0;
+          }
+    }
+    *out = std::move(res);
+    return true;
+  };
+
+  if (sensitivity == GridSensitivity::Standard) return tryTier(wired_detail::MaskTier::Standard);
+  if (sensitivity == GridSensitivity::Adaptive)
+    return tryTier(wired_detail::MaskTier::Adaptive) || tryTier(wired_detail::MaskTier::High);
+  return tryTier(wired_detail::MaskTier::Standard) || tryTier(wired_detail::MaskTier::Adaptive) ||
+         tryTier(wired_detail::MaskTier::High);
+}
+
 // Y coordinate separating the first text row from the second (0 when there is only
 // one). The structure model's row-0 bbox can be much shorter than the real cell when
 // that cell is empty, so the OCR rows are the reliable bound for the header.
@@ -1558,6 +1663,33 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         TableResult stitched;
         if (!chunks.empty() && stitchColumnChunks(chunks, x0, x1, ocrBoxes, outerRows, &stitched)) {
           result = std::move(stitched);
+          improved = true;
+        }
+      }
+    }
+
+    // Ultra-wide tables: rebuild from full-resolution rules and re-recognize each cell crop
+    // at native resolution (whole-image OCR merges adjacent narrow cells into one box).
+    if (!improved && result.tableCls == "wired_table" && outerCols >= 5 && bgr.cols > 1600) {
+      const bool rowsPlausible =
+          outerRows < 2 || ocrRows <= outerRows + std::max(2, outerRows / 4);
+      if (rowsPlausible) {
+        if (!ocr)
+          ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                              engineOpts.rec, hwProfile.recWorkers,
+                                              hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
+        auto recBatch = [&](const std::vector<cv::Mat>& crops) -> std::vector<std::string> {
+          const auto recRes = ocr->recognizeCrops(crops, cancel);
+          std::vector<std::string> texts;
+          texts.reserve(recRes.size());
+          for (const auto& r : recRes) texts.push_back(r.first);
+          return texts;
+        };
+        TableResult wide;
+        if (recoverWideTableByRules(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
+                                    dirs.enhance.colorRules, dirs.gridSensitivity, recBatch,
+                                    &wide)) {
+          result = std::move(wide);
           improved = true;
         }
       }

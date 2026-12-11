@@ -501,7 +501,9 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   // (a three-line table has no internal vertical rules at all). More columns are
   // the column merge this path recovers, but a wildly larger count is noise.
   const int C = (int)xs->size() - 1;
-  if (C < 3 || C < outerCols / 2 || C > outerCols * 2 + 6) return false;
+  if (C < 3) return false;
+  // outerCols <= 0 means "no structure-model hint": trust a self-consistent rule grid.
+  if (outerCols > 0 && (C < outerCols / 2 || C > outerCols * 2 + 6)) return false;
   return true;
 }
 
