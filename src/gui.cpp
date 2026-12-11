@@ -352,7 +352,8 @@ constexpr int kCtrlPdfChipTextLayer = 152; // PDF native text-layer preference c
 constexpr int kCtrlPdfChipMerge = 153;     // PDF cross-page merge chip
 constexpr int kCtrlPdfChipStripNoise = 154;// PDF strip page-number/footer noise chip
 constexpr int kCtrlComboOcrDevice = 155;   // Paddle/PP-OCR execution device selector (Auto / GPU / CPU)
-constexpr int kCtrlComboPreprocessMode = 156;  // preprocessing scene mode selector (Auto / Presets / Manual)
+constexpr int kCtrlComboPreprocessMode = 156;  // 1-click enhance preset template picker
+constexpr int kCtrlEnhanceAuto = 157;          // standalone smart-auto preprocessing toggle chip
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -1259,12 +1260,12 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_preprocessModeChoices = {
-    {L"智能自适应（模型优先 + 按需修复）", L"auto", true},
-    {L"原图直出（纯神经网络，不做 CV 改图）", L"raw", false},
-    {L"扫描/拍照增强（纠偏 + 匀光）", L"scan", false},
-    {L"水印/红章清理（去水印 + 去红章）", L"interference", false},
-    {L"深色/彩底增强（反色 + 彩色格线）", L"dark", false},
-    {L"自定义（按下方开关组合）", L"manual", false},
+    {L"预设模板…", L"custom", true},
+    {L"扫描 / 拍照", L"scan", false},
+    {L"水印 / 红章", L"interference", false},
+    {L"深色 / 彩底", L"dark", false},
+    {L"全部开启", L"all", false},
+    {L"全部关闭", L"none", false},
 };
 
 // Forward declarations
@@ -2157,14 +2158,22 @@ tr::OcrDevice dirToOcrDevice(const std::wstring& dir) {
   return tr::OcrDevice::Auto;
 }
 
-std::wstring preprocessModeToDir(tr::PreprocessMode m) {
-  return utf8ToWide(tr::preprocessModeKey(m));
-}
-
-tr::PreprocessMode dirToPreprocessMode(const std::wstring& dir) {
-  tr::PreprocessMode m = tr::PreprocessMode::Manual;
-  if (tr::parsePreprocessMode(wideToUtf8(dir), m)) return m;
-  return tr::PreprocessMode::Manual;
+int matchEnhanceTemplateIndex(const tr::EnhanceOptions& e) {
+  if (e.mode == tr::PreprocessMode::Auto) return 0;
+  if (e.all()) return 4;
+  if (e.cropMargins && !e.invertDarkMode && e.deskew && e.refineLowConf && !e.colorRules &&
+      !e.removeWatermark) {
+    return 1;
+  }
+  if (e.cropMargins && !e.invertDarkMode && !e.deskew && e.refineLowConf && !e.colorRules &&
+      e.removeWatermark) {
+    return 2;
+  }
+  if (e.cropMargins && e.invertDarkMode && !e.deskew && e.refineLowConf && e.colorRules &&
+      !e.removeWatermark) {
+    return 3;
+  }
+  return 0;
 }
 
 std::wstring selectedAlgorithm() {
@@ -2324,22 +2333,20 @@ void initControls() {
     addEdit(kCtrlTencentKeyEdit, L"腾讯云 SecretKey", key, L"SecretKey", true, true);
   }
   addBtn(kCtrlTencentSave, L"保存腾讯云密钥", BtnVariant::Subtle, IconKind::Check);
+  addChip(kCtrlEnhanceAuto, L"智能自动",
+          L"开启后自动检测图像画质并按需修复（优先原图直出，仅检测到确凿缺陷时处理）；"
+          L"点击下方任意单项开关或套用模板将自动切换为手动组合");
   addCombo(kCtrlComboPreprocessMode, L"", g_preprocessModeChoices);
   if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
-    const std::wstring target = preprocessModeToDir(g->enhance.mode);
-    for (int i = 0; i < pm->itemCount; ++i) {
-      if (pm->items[i].dir == target) {
-        pm->sel = i;
-        break;
-      }
-    }
+    pm->sel = matchEnhanceTemplateIndex(g->enhance);
+    pm->tooltip = L"一键勾选下方图像增强开关组合（套用后可直接点下方选项微调）";
   }
   for (int i = 0; i < kEnhanceItemCount; ++i) {
     addChip(kCtrlEnhanceChipBase + i, kEnhanceItems[i].shortLabel,
             std::wstring(kEnhanceItems[i].title) + L"：" + kEnhanceItems[i].subtitle);
   }
   addBtn(kCtrlEnhanceClear, L"清空", BtnVariant::Subtle, IconKind::None);
-  setTip(kCtrlEnhanceClear, L"恢复自定义并关闭所有图像增强选项");
+  setTip(kCtrlEnhanceClear, L"关闭智能自动并清空所有图像增强选项");
   addToggle(kCtrlToggleAutoCopy, L"识别后自动复制 TSV",
             L"仅影响窗口内发起的识别：完成后自动复制表格，可直接粘贴到 Excel / WPS。"
             L"快捷键/托盘的后台识别由设置中的独立开关控制");
@@ -2426,25 +2433,36 @@ void syncControlStates() {
   const bool multiTables = g->tables.size() > 1;
   setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
   setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
+  const bool autoEnhanceOn = (g->enhance.mode == tr::PreprocessMode::Auto);
+  if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
+    au->enabled = !g->busy && !tencent;
+    au->visible = !tencent;
+    au->checked = autoEnhanceOn;
+    au->tooltip =
+        tencent
+            ? L"腾讯云模式由云端直接处理，不适用本地图像增强"
+            : L"开启后自动检测图像画质并按需修复（优先原图直出，仅检测到确凿缺陷时处理）；"
+              L"点击下方任意单项开关或套用模板将自动切换为手动组合";
+  }
   setState(kCtrlComboPreprocessMode, !g->busy && !tencent, !tencent);
   if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
-    const std::wstring target = preprocessModeToDir(g->enhance.mode);
-    for (int i = 0; i < pm->itemCount; ++i) {
-      if (pm->items[i].dir == target) {
-        pm->sel = i;
-        break;
-      }
-    }
+    pm->sel = matchEnhanceTemplateIndex(g->enhance);
   }
   for (int i = 0; i < kEnhanceItemCount; ++i) {
     if (Ctrl* chip = findCtrl(kCtrlEnhanceChipBase + i)) {
       chip->enabled = !g->busy && !tencent;
       chip->visible = true;
-      chip->checked = g->enhance.*(kEnhanceItems[i].field);
-      chip->tooltip = tencent
-                          ? L"腾讯云模式由云端直接处理，不适用本地图像增强"
-                          : (std::wstring(kEnhanceItems[i].title) + L"：" +
-                             kEnhanceItems[i].subtitle);
+      chip->checked = !autoEnhanceOn && (g->enhance.*(kEnhanceItems[i].field));
+      if (tencent) {
+        chip->tooltip = L"腾讯云模式由云端直接处理，不适用本地图像增强";
+      } else if (autoEnhanceOn) {
+        chip->tooltip = std::wstring(kEnhanceItems[i].title) + L"：" +
+                        kEnhanceItems[i].subtitle +
+                        L"（当前为智能自动，点击将切回手动并启用此项）";
+      } else {
+        chip->tooltip = std::wstring(kEnhanceItems[i].title) + L"：" +
+                        kEnhanceItems[i].subtitle;
+      }
     }
   }
   const bool hasAnyEnhance = g->enhance.hasActiveModeOrFlags();
@@ -2646,8 +2664,13 @@ void layoutUI() {
   }
   cy += 21.0f;
   if (!tencent) {
+    const float autoW = 74.0f;
+    const float rowGap = 6.0f;
+    if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
+      au->rect = D2D1::RectF(innerX, cy, innerX + autoW, cy + 29.0f);
+    }
     if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
-      pm->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 29.0f);
+      pm->rect = D2D1::RectF(innerX + autoW + rowGap, cy, innerX + innerW, cy + 29.0f);
     }
     cy += 29.0f + 6.0f;
   }
@@ -4958,7 +4981,7 @@ void paintSidebarSurface() {
                     1.0f);
   }
   if (g->layout.enhanceHeader.bottom > g->layout.enhanceHeader.top) {
-    drawText(L"预处理模式", g->fmtCaption, g->layout.enhanceHeader,
+    drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
              sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
   }
 }
@@ -7869,11 +7892,19 @@ void loadHotkeySettings() {
     g->enhance = tr::EnhanceOptions::allEnabled();
   }
   if (readDword(kPreprocessModeValue, v)) {
-    if (v <= static_cast<DWORD>(tr::PreprocessMode::DarkColor)) {
-      g->enhance.mode = static_cast<tr::PreprocessMode>(v);
-    } else {
-      // Migrate legacy 16-scene registry values cleanly to model-first Auto mode.
+    if (v == static_cast<DWORD>(tr::PreprocessMode::Auto) ||
+        v > static_cast<DWORD>(tr::PreprocessMode::DarkColor)) {
+      const bool keepOrient = g->enhance.autoOrient;
+      g->enhance = tr::EnhanceOptions{};
+      g->enhance.autoOrient = keepOrient;
       g->enhance.mode = tr::PreprocessMode::Auto;
+    } else if (v == static_cast<DWORD>(tr::PreprocessMode::Manual)) {
+      g->enhance.mode = tr::PreprocessMode::Manual;
+    } else {
+      // Migrate legacy preset mode into explicit manual chip flags so UI stays single-source.
+      g->enhance = tr::EnhanceOptions::forPreset(static_cast<tr::PreprocessMode>(v),
+                                                 g->enhance.autoOrient);
+      g->enhance.mode = tr::PreprocessMode::Manual;
     }
   }
   if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
@@ -7983,7 +8014,30 @@ void clearEnhanceOptions() {
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
+void toggleAutoPreprocess() {
+  const bool keepOrient = g->enhance.autoOrient;
+  if (g->enhance.mode == tr::PreprocessMode::Auto) {
+    g->enhance.mode = tr::PreprocessMode::Manual;
+    setInfoBar(InfoSeverity::Info, L"已关闭「智能自动」，现在按下方勾选的图像增强项执行。");
+  } else {
+    g->enhance = tr::EnhanceOptions{};
+    g->enhance.autoOrient = keepOrient;
+    g->enhance.mode = tr::PreprocessMode::Auto;
+    setInfoBar(InfoSeverity::Info,
+               L"已开启「智能自动」：优先原图直出，仅检测到确凿画质缺陷时按需修复。");
+  }
+  saveHotkeySettings();
+  syncControlStates();
+  if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
 void toggleEnhanceOption(bool& flag) {
+  if (g->enhance.mode == tr::PreprocessMode::Auto) {
+    const bool keepOrient = g->enhance.autoOrient;
+    g->enhance = tr::EnhanceOptions{};
+    g->enhance.autoOrient = keepOrient;
+    g->enhance.mode = tr::PreprocessMode::Manual;
+  }
   flag = !flag;
   g->enhance.mode = tr::PreprocessMode::Manual;
   saveHotkeySettings();
@@ -9185,6 +9239,9 @@ void onCommand(int id) {
         g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
       }
       break;
+    case kCtrlEnhanceAuto:
+      toggleAutoPreprocess();
+      break;
     case kCtrlEnhanceClear:
       clearEnhanceOptions();
       break;
@@ -9343,19 +9400,31 @@ void onSelectComboItem(int comboIdx, int item) {
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
   if (c.id == kCtrlComboPreprocessMode) {
-    const tr::PreprocessMode mode = dirToPreprocessMode(c.items[item].dir);
-    if (mode == tr::PreprocessMode::Auto) {
-      g->enhance.mode = tr::PreprocessMode::Auto;
-      setInfoBar(InfoSeverity::Info,
-                 L"已切换为「智能自适应」：优先原图交给神经网络识别，仅在检测到确凿画质问题时按需修复。");
-    } else if (mode == tr::PreprocessMode::Manual) {
+    const std::wstring& dir = c.items[item].dir;
+    const bool keepOrient = g->enhance.autoOrient;
+    if (dir == L"scan") {
+      g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::ScanPhoto, keepOrient);
       g->enhance.mode = tr::PreprocessMode::Manual;
-      setInfoBar(InfoSeverity::Info, L"预处理模式已切换为「自定义」，按下方勾选的单项开关执行。");
-    } else {
-      g->enhance = tr::EnhanceOptions::forPreset(mode, g->enhance.autoOrient);
       setInfoBar(InfoSeverity::Info,
-                 L"预处理模式已切换为预设「" + utf8ToWide(tr::preprocessModeNameZh(mode)) +
-                     L"」，识别前将显示当前模式并按预设执行预处理。");
+                 L"已套用模板「扫描 / 拍照」（去留白 + 纠偏 + 二次精识），可直接点下方选项微调。");
+    } else if (dir == L"interference") {
+      g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::Interference, keepOrient);
+      g->enhance.mode = tr::PreprocessMode::Manual;
+      setInfoBar(InfoSeverity::Info,
+                 L"已套用模板「水印 / 红章」（去留白 + 去水印 + 二次精识），可直接点下方选项微调。");
+    } else if (dir == L"dark") {
+      g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::DarkColor, keepOrient);
+      g->enhance.mode = tr::PreprocessMode::Manual;
+      setInfoBar(InfoSeverity::Info,
+                 L"已套用模板「深色 / 彩底」（去留白 + 深色反色 + 彩色格线 + 二次精识），可直接点下方选项微调。");
+    } else if (dir == L"all") {
+      g->enhance = tr::EnhanceOptions::allEnabled();
+      g->enhance.autoOrient = keepOrient;
+      setInfoBar(InfoSeverity::Info, L"已勾选全部 6 项图像增强开关，可直接点下方选项微调。");
+    } else if (dir == L"none") {
+      g->enhance = tr::EnhanceOptions{};
+      g->enhance.autoOrient = keepOrient;
+      setInfoBar(InfoSeverity::Info, L"已关闭全部图像增强开关（按原图默认识别）。");
     }
     saveHotkeySettings();
     syncControlStates();
