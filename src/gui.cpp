@@ -87,6 +87,7 @@ constexpr UINT WM_APP_ACTIVATE = WM_APP + 7;  // another launch asks this instan
 constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 8;
 constexpr UINT WM_APP_UPDATE_STAGE_DONE = WM_APP + 9;
 constexpr UINT WM_APP_PDF_PAGE_READY = WM_APP + 10;
+constexpr UINT WM_APP_WPS_DONE = WM_APP + 11;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -1140,6 +1141,12 @@ struct AppState {
   // Worker
   std::thread worker;
   std::atomic<bool> cancel{false};
+
+  // WPS COM write runs off the UI thread: a busy WPS instance can block an
+  // automation call for seconds, which would freeze the window.
+  std::thread wpsWriter;
+  bool wpsWriting = false;
+  bool wpsReturnToTray = false;
   std::wstring modelsDir;
   std::wstring autoExportPath;
 
@@ -1185,6 +1192,7 @@ struct AppState {
       cancel = true;
       worker.join();
     }
+    if (wpsWriter.joinable()) wpsWriter.join();
     updateCancel = true;
     if (updater.joinable()) updater.join();
     if (pdfRenderCancel) pdfRenderCancel->store(true);
@@ -2405,7 +2413,7 @@ void syncControlStates() {
   setState(kCtrlResetModels, !g->busy);
   setState(kCtrlExportXlsx, !g->busy && hasGrid);
   setState(kCtrlCopyTable, !g->busy && hasGrid);
-  setState(kCtrlSendToWps, !g->busy && hasGrid);
+  setState(kCtrlSendToWps, !g->busy && hasGrid && !g->wpsWriting);
   setState(kCtrlZoomOut, hasImg, hasImg);
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoom100, hasImg, hasImg);
@@ -3488,9 +3496,21 @@ bool wpsPut(IDispatch* d, const wchar_t* name, const _variant_t& value) {
                              nullptr));
 }
 
-bool sendTableToWps(std::wstring& error) {
+// Result of a background WPS write, handed back to the UI thread via WM_APP_WPS_DONE.
+struct WpsWriteResult {
+  bool ok = false;
+  std::wstring error;
+  long wpsHwnd = 0;
+};
+
+// `grid`/`spans`/`layout` are a snapshot taken on the UI thread; this function runs
+// on the WPS worker thread and must not touch the shared app state.
+bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
+                    const std::vector<std::vector<tr::CellSpan>>& spans,
+                    const tr::SheetLayout& layout, std::wstring& error, long& wpsHwnd) {
   error.clear();
-  if (g->grid.empty()) {
+  wpsHwnd = 0;
+  if (grid.empty()) {
     error = L"没有可写入的表格内容。";
     return false;
   }
@@ -3549,9 +3569,9 @@ bool sendTableToWps(std::wstring& error) {
   long row = (long)wpsGet(active.pdispVal, L"Row");
   long col = (long)wpsGet(active.pdispVal, L"Column");
 
-  size_t rows = g->grid.size();
+  size_t rows = grid.size();
   size_t cols = 0;
-  for (const auto& r : g->grid) cols = std::max(cols, r.size());
+  for (const auto& r : grid) cols = std::max(cols, r.size());
   if (cols == 0) {
     app->Release();
     error = L"表格没有可写入的列。";
@@ -3573,11 +3593,11 @@ bool sendTableToWps(std::wstring& error) {
   }
 
   auto spanAt = [&](size_t r, size_t c) {
-    if (r >= g->spans.size() || c >= g->spans[r].size()) return tr::CellSpan{};
-    return g->spans[r][c];
+    if (r >= spans.size() || c >= spans[r].size()) return tr::CellSpan{};
+    return spans[r][c];
   };
   for (size_t r = 0; r < rows; ++r) {
-    for (size_t c = 0; c < g->grid[r].size(); ++c) {
+    for (size_t c = 0; c < grid[r].size(); ++c) {
       if (spanAt(r, c).anchorRow >= 0) continue;  // filled by the merge below
       _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
                                {_variant_t(row + (long)r),
@@ -3586,16 +3606,16 @@ bool sendTableToWps(std::wstring& error) {
         ok = false;
         continue;
       }
-      std::wstring text = utf8ToWide(g->grid[r][c]);
+      std::wstring text = utf8ToWide(grid[r][c]);
       ok = wpsPut(cell.pdispVal, L"Value2", _variant_t(text.c_str())) && ok;
-      if (g->grid[r][c].find('\n') != std::string::npos)
+      if (grid[r][c].find('\n') != std::string::npos)
         ok = wpsPut(cell.pdispVal, L"WrapText", _variant_t(true)) && ok;
     }
   }
 
   // Merge after filling so WPS keeps the anchor's value.
   for (size_t r = 0; r < rows; ++r) {
-    for (size_t c = 0; c < g->grid[r].size(); ++c) {
+    for (size_t c = 0; c < grid[r].size(); ++c) {
       tr::CellSpan span = spanAt(r, c);
       if (span.anchorRow >= 0 || (span.rowspan == 1 && span.colspan == 1)) continue;
       long r2 = row + (long)r + span.rowspan - 1;
@@ -3609,10 +3629,10 @@ bool sendTableToWps(std::wstring& error) {
 
   for (size_t c = 0; c < cols; ++c) {
     int w = 0;
-    if (c < g->sheetLayout.colWidth.size()) {
-      w = g->sheetLayout.colWidth[c];
+    if (c < layout.colWidth.size()) {
+      w = layout.colWidth[c];
     } else {
-      for (const auto& r : g->grid) {
+      for (const auto& r : grid) {
         if (c < r.size()) w = std::max(w, tr::xlsx_detail::displayWidth(r[c]));
       }
     }
@@ -3626,22 +3646,49 @@ bool sendTableToWps(std::wstring& error) {
                 _variant_t((double)std::clamp(w + 2, 8, 60))) && ok;
   }
 
-  for (size_t r = 0; r < g->sheetLayout.rowHeight.size() && r < rows; ++r) {
+  for (size_t r = 0; r < layout.rowHeight.size() && r < rows; ++r) {
     _variant_t rowObj = wpsGet(sheet.pdispVal, L"Rows", {_variant_t(row + (long)r)});
     if (rowObj.pdispVal)
       wpsPut(rowObj.pdispVal, L"RowHeight",
-             _variant_t((double)std::clamp(g->sheetLayout.rowHeight[r], 12, 240)));
+             _variant_t((double)std::clamp(layout.rowHeight[r], 12, 240)));
   }
 
-  long wpsHwnd = (long)wpsGet(app, L"Hwnd");
-  if (wpsHwnd) {
-    ShowWindow((HWND)(INT_PTR)wpsHwnd, SW_RESTORE);
-    SetForegroundWindow((HWND)(INT_PTR)wpsHwnd);
-  }
+  // Bringing WPS to the foreground is done on the UI thread once the write finishes.
+  wpsHwnd = (long)wpsGet(app, L"Hwnd");
 
   if (!ok) error = L"写入 WPS 单元格时出错，部分内容可能未写入。";
   app->Release();
   return ok;
+}
+
+// Snapshot the active table and write it to WPS on a worker thread so the COM
+// automation calls cannot block the message pump.
+void beginSendTableToWps(bool returnToTray) {
+  if (g->wpsWriting) return;
+  if (g->grid.empty()) {
+    setInfoBar(InfoSeverity::Warning, L"没有可写入的表格内容。");
+    return;
+  }
+  g->wpsWriting = true;
+  g->wpsReturnToTray = returnToTray;
+  setInfoBar(InfoSeverity::Info, L"正在写入 WPS 当前工作表…");
+  syncControlStates();
+  if (g->wpsWriter.joinable()) g->wpsWriter.join();
+
+  // Recognition may replace the grid while the write runs, so copy everything the
+  // worker needs before handing it off.
+  const HWND hwnd = g->hwnd;
+  auto grid = g->grid;
+  auto spans = g->spans;
+  auto layout = g->sheetLayout;
+  g->wpsWriter = std::thread([hwnd, grid = std::move(grid), spans = std::move(spans),
+                              layout = std::move(layout)]() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    auto* res = new WpsWriteResult;
+    res->ok = sendTableToWps(grid, spans, layout, res->error, res->wpsHwnd);
+    CoUninitialize();
+    if (!PostMessageW(hwnd, WM_APP_WPS_DONE, 0, (LPARAM)res)) delete res;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -8759,20 +8806,9 @@ void executeExportDialogOption(int idx) {
       }
       break;
     }
-    case kExportSendWps: {
-      std::wstring error;
-      if (sendTableToWps(error)) {
-        setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
-        if (returnToTray) {
-          ShowWindow(g->hwnd, SW_HIDE);
-          showTrayBalloon(L"已写入 WPS", L"表格已写入当前 WPS 工作表（含列宽）。");
-        }
-      } else {
-        setInfoBar(InfoSeverity::Error, L"写入 WPS 失败：" + error);
-        if (returnToTray) showTrayBalloon(L"写入 WPS 失败", error);
-      }
+    case kExportSendWps:
+      beginSendTableToWps(returnToTray);
       break;
-    }
     case kExportSaveXlsx:
       if (exportXlsxDialog() && returnToTray) {
         ShowWindow(g->hwnd, SW_HIDE);
@@ -8889,15 +8925,9 @@ void onCommand(int id) {
     case kCtrlCopyTable:
       copyTableAsTsv();
       break;
-    case kCtrlSendToWps: {
-      std::wstring error;
-      if (sendTableToWps(error)) {
-        setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
-      } else {
-        setInfoBar(InfoSeverity::Error, L"写入 WPS 失败：" + error);
-      }
+    case kCtrlSendToWps:
+      beginSendTableToWps(false);
       break;
-    }
     case kCtrlZoomIn: {
       const D2D1_RECT_F& cv = g->layout.previewCanvas;
       const D2D1_RECT_F st = previewStageRect(cv);
@@ -10697,6 +10727,32 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                  g->pdfLoadingPage == g->pdfCurrentPage) {
         startPdfPageRender(g->pdfCurrentPage);
       }
+      return 0;
+    }
+
+    case WM_APP_WPS_DONE: {
+      std::unique_ptr<WpsWriteResult> res(reinterpret_cast<WpsWriteResult*>(lParam));
+      if (g->wpsWriter.joinable()) g->wpsWriter.join();
+      g->wpsWriting = false;
+      const bool returnToTray = g->wpsReturnToTray;
+      g->wpsReturnToTray = false;
+      syncControlStates();
+      if (!res) return 0;
+      if (res->ok) {
+        setInfoBar(InfoSeverity::Success, L"已写入 WPS 当前工作表（含列宽）。");
+        if (res->wpsHwnd) {
+          ShowWindow((HWND)(INT_PTR)res->wpsHwnd, SW_RESTORE);
+          SetForegroundWindow((HWND)(INT_PTR)res->wpsHwnd);
+        }
+        if (returnToTray) {
+          ShowWindow(g->hwnd, SW_HIDE);
+          showTrayBalloon(L"已写入 WPS", L"表格已写入当前 WPS 工作表（含列宽）。");
+        }
+      } else {
+        setInfoBar(InfoSeverity::Error, L"写入 WPS 失败：" + res->error);
+        if (returnToTray) showTrayBalloon(L"写入 WPS 失败", res->error);
+      }
+      InvalidateRect(g->hwnd, nullptr, FALSE);
       return 0;
     }
 
