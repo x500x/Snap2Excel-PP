@@ -3496,6 +3496,50 @@ bool wpsPut(IDispatch* d, const wchar_t* name, const _variant_t& value) {
                              nullptr));
 }
 
+// Assign the whole grid with one Range.Value2 put. Per-cell Invoke calls dominate
+// the write time because every one of them is a cross-process COM round trip.
+bool wpsPutGrid(IDispatch* range, const std::vector<std::vector<std::string>>& grid,
+                const std::vector<std::vector<tr::CellSpan>>& spans, size_t rows,
+                size_t cols) {
+  SAFEARRAYBOUND bounds[2];
+  bounds[0].lLbound = 1;
+  bounds[0].cElements = (ULONG)rows;
+  bounds[1].lLbound = 1;
+  bounds[1].cElements = (ULONG)cols;
+  SAFEARRAY* sa = SafeArrayCreate(VT_VARIANT, 2, bounds);
+  if (!sa) return false;
+
+  bool ok = true;
+  for (size_t r = 0; r < rows && ok; ++r) {
+    for (size_t c = 0; c < cols && ok; ++c) {
+      // Cells hidden under a merge stay empty; the anchor carries the text.
+      const bool covered = r < spans.size() && c < spans[r].size() &&
+                           spans[r][c].anchorRow >= 0;
+      const std::wstring text =
+          (!covered && c < grid[r].size()) ? utf8ToWide(grid[r][c]) : std::wstring();
+      VARIANT v;
+      VariantInit(&v);
+      v.vt = VT_BSTR;
+      v.bstrVal = SysAllocStringLen(text.data(), (UINT)text.size());
+      if (!v.bstrVal) {
+        ok = false;
+        break;
+      }
+      long idx[2] = {(long)r + 1, (long)c + 1};
+      ok = SUCCEEDED(SafeArrayPutElement(sa, idx, &v));
+      VariantClear(&v);
+    }
+  }
+  if (!ok) {
+    SafeArrayDestroy(sa);
+    return false;
+  }
+  _variant_t arr;
+  arr.vt = VT_ARRAY | VT_VARIANT;
+  arr.parray = sa;  // ownership transfers; _variant_t destroys the array
+  return wpsPut(range, L"Value2", arr);
+}
+
 // Result of a background WPS write, handed back to the UI thread via WM_APP_WPS_DONE.
 struct WpsWriteResult {
   bool ok = false;
@@ -3596,20 +3640,41 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
     if (r >= spans.size() || c >= spans[r].size()) return tr::CellSpan{};
     return spans[r][c];
   };
-  for (size_t r = 0; r < rows; ++r) {
-    for (size_t c = 0; c < grid[r].size(); ++c) {
-      if (spanAt(r, c).anchorRow >= 0) continue;  // filled by the merge below
-      _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
-                               {_variant_t(row + (long)r),
-                                _variant_t(col + (long)c)});
-      if (!cell.pdispVal) {
-        ok = false;
-        continue;
+  // One array put covers every cell. Fall back to per-cell writes only if the
+  // automation server rejects the array assignment.
+  const bool batchOk = ok && wpsPutGrid(range.pdispVal, grid, spans, rows, cols);
+  if (!batchOk) {
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t c = 0; c < grid[r].size(); ++c) {
+        if (spanAt(r, c).anchorRow >= 0) continue;  // filled by the merge below
+        _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
+                                 {_variant_t(row + (long)r),
+                                  _variant_t(col + (long)c)});
+        if (!cell.pdispVal) {
+          ok = false;
+          continue;
+        }
+        std::wstring text = utf8ToWide(grid[r][c]);
+        ok = wpsPut(cell.pdispVal, L"Value2", _variant_t(text.c_str())) && ok;
+        if (grid[r][c].find('\n') != std::string::npos)
+          ok = wpsPut(cell.pdispVal, L"WrapText", _variant_t(true)) && ok;
       }
-      std::wstring text = utf8ToWide(grid[r][c]);
-      ok = wpsPut(cell.pdispVal, L"Value2", _variant_t(text.c_str())) && ok;
-      if (grid[r][c].find('\n') != std::string::npos)
-        ok = wpsPut(cell.pdispVal, L"WrapText", _variant_t(true)) && ok;
+    }
+  }
+
+  // WPS auto-wraps batch-assigned cells that contain a line break, but set it
+  // explicitly so the row height stays correct regardless of that behavior.
+  if (batchOk) {
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t c = 0; c < grid[r].size(); ++c) {
+        if (grid[r][c].find('\n') == std::string::npos) continue;
+        if (spanAt(r, c).anchorRow >= 0) continue;
+        _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
+                                 {_variant_t(row + (long)r),
+                                  _variant_t(col + (long)c)});
+        if (cell.pdispVal)
+          ok = wpsPut(cell.pdispVal, L"WrapText", _variant_t(true)) && ok;
+      }
     }
   }
 
