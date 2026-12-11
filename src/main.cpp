@@ -74,6 +74,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-refine") a.enhance.refineLowConf = true;
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
+    else if (s == "--auto-orient") a.enhance.autoOrient = true;
+    else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
     else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
     else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
     else if (s == "--mineru") a.algorithm = "mineru";
@@ -198,6 +200,7 @@ int main(int argc, char** argv) {
                  "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark] "
+                 "[--auto-orient | --no-auto-orient] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
                  "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download]\n");
     return 2;

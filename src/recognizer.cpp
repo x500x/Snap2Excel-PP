@@ -15,6 +15,7 @@
 #include "image_decode.h"
 #include "mineru_table.h"
 #include "mineru_vlm.h"
+#include "orientation.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "pdf_text.h"
@@ -430,6 +431,38 @@ inline int estimateOcrRows(const std::vector<OcrBox>& boxes) {
   for (size_t i = 1; i < centers.size(); ++i)
     if (centers[i] - centers[i - 1] > tol) ++rows;
   return rows;
+}
+
+// Detects an over-segmented grid: a logical row whose multi-line cell was emitted by the
+// structure model as one <tr> per visual line leaves many continuation rows with only a
+// fraction of the columns filled. When >=35% of rows are far emptier than a full row, the
+// wired CV rebuild is allowed to MERGE rows (a net row reduction) instead of only adding
+// rows. `denseRows` receives the count of genuinely populated rows, a floor the rebuild
+// must never go below.
+inline bool isOverSegmented(const std::vector<std::vector<std::string>>& grid, int* denseRows) {
+  *denseRows = 0;
+  if (grid.size() < 4 || grid[0].empty()) return false;
+  std::vector<int> nnz;
+  nnz.reserve(grid.size());
+  for (const auto& row : grid) {
+    int k = 0;
+    for (const auto& c : row)
+      if (!c.empty()) ++k;
+    nnz.push_back(k);
+  }
+  std::vector<int> sorted = nnz;
+  std::sort(sorted.begin(), sorted.end());
+  const int full = sorted[(size_t)(sorted.size() * 9 / 10)];  // ~90th percentile fill
+  if (full < 3) return false;
+  int sparse = 0, dense = 0;
+  for (int k : nnz) {
+    if (k * 2 <= full)
+      ++sparse;
+    else
+      ++dense;
+  }
+  *denseRows = dense;
+  return (double)sparse / (double)nnz.size() >= 0.35;
 }
 
 // Y coordinate separating the first text row from the second (0 when there is only
@@ -1216,6 +1249,45 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     return runImageMinerUVlm(bgrIn, progress, cancel, isPdfPage);
   }
 
+  // Automatic whole-page orientation correction (self pipeline only — every other
+  // backend returned above). A cheap text-detection probe decides whether the page is
+  // rotated 90/180/270. Upright pages return 0 and pass through unchanged, so golden
+  // parity holds. The rotation is applied before every stage, so no coordinate remapping
+  // is needed downstream.
+  cv::Mat orientedIn = bgrIn;
+  if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
+    auto ensureOcr = [&]() -> OcrPipeline& {
+      if (!ocr)
+        ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                            engineOpts.rec, hwProfile.recWorkers,
+                                            hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
+      return *ocr;
+    };
+    ensureOcr();
+    auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
+      return ocr->detectOnly(img, sc, cancel);
+    };
+    auto recFn = [&](const std::vector<cv::Mat>& crops) {
+      return ocr->recognizeCrops(crops, cancel);
+    };
+    report(3, L"正在检测页面方向…");
+    const orientation::OrientationDecision dec =
+        orientation::decideOrientation(bgrIn, detFn, recFn, orientation::Config{}, cancel);
+    if (dec.degrees != 0) {
+      orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
+      std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
+      report(6, msg.c_str());
+    }
+    if (const char* dbg = std::getenv("SNAP2EXCEL_ORIENT_DEBUG")) {
+      if (*dbg)
+        std::fprintf(stderr,
+                     "[orient] deg=%d reason=%s n=%d hFrac=%.2f vFrac=%.2f db=%.2f "
+                     "orig=%.2f cand=%.2f\n",
+                     dec.degrees, dec.reason, dec.stats.n, dec.stats.hFrac, dec.stats.vFrac,
+                     dec.stats.meanDb, dec.origScore, dec.candScore);
+    }
+  }
+
   // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Each
   // step is toggled independently and off by default because preprocessing rescales or
   // transforms detection input, which can change recognised text; the Golden Test
@@ -1227,7 +1299,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       isPdfPage ? PreprocessOptions{false, dirs.enhance.invertDarkMode, false, false}
                 : PreprocessOptions{dirs.enhance.cropMargins, dirs.enhance.invertDarkMode,
                                     dirs.enhance.deskew, dirs.enhance.removeWatermark};
-  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(bgrIn, ppOpt) : bgrIn;
+  const cv::Mat bgr = ppOpt.any() ? preprocessTableImage(orientedIn, ppOpt) : orientedIn;
 
   TableResult result;
 
@@ -1436,9 +1508,12 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     const int outerChars = wired_detail::textCharCount(result.grid);
     bool improved = false;
     TableResult rebuilt;
+    int outerDenseRows = 0;
+    const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
     if (reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
-                                           dirs.enhance.colorRules, {}, dirs.gridSensitivity)) {
+                                           dirs.enhance.colorRules, {}, dirs.gridSensitivity,
+                                           allowRowReduction, outerDenseRows)) {
       result = std::move(rebuilt);
       improved = true;
     } else if (result.tableCls == "wired_table" &&
@@ -1558,7 +1633,18 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       TableResult wirelessRebuilt;
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
                                           &wirelessRebuilt)) {
-        result = std::move(wirelessRebuilt);
+        // Guard against the wireless rebuild splitting a multi-line cell into one row per
+        // visual text line: `ocrRows` (distinct OCR text lines) over-counts real rows when
+        // cells wrap, so "severeDrop" can fire on an already-good grid. If the rebuild
+        // EXPLODES the row count (>3x the current grid) and is itself over-segmented, it has
+        // manufactured continuation rows — keep the denser grid. Bounded to catastrophic
+        // cases so milder grids (which the loose metric may even reward) are left untouched.
+        int wDenseRows = 0;
+        const bool wOver = isOverSegmented(wirelessRebuilt.grid, &wDenseRows);
+        const bool catastrophic = (int)wirelessRebuilt.grid.size() > outerRows * 3;
+        if (!(wOver && catastrophic)) {
+          result = std::move(wirelessRebuilt);
+        }
       }
     }
 

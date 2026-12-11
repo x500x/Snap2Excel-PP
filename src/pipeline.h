@@ -437,6 +437,29 @@ class OcrPipeline {
     return out;
   }
 
+  // Text-detection-only probe used by the page-orientation step. Loads det_ like run()
+  // but skips recognition and all table stages, honoring the same DB config so the probe
+  // sees what run() would see. Its polygons are advisory only and are never fed back into
+  // run(), so upright-page detection/output is unchanged.
+  std::vector<std::vector<cv::Point>> detectOnly(const cv::Mat& bgr, std::vector<double>* scores,
+                                                 const std::atomic<bool>* cancel = nullptr) {
+    if (!det_) {
+      StageTimer lt("load_det");
+      det_ = std::make_unique<DetModel>(detDir_, detOpt_);
+    }
+    det_->config().limitSideLen = 960;
+    det_->config().limitType = "max";
+    det_->config().maxSideLimit = 4000;
+    const int longSide = std::max(bgr.rows, bgr.cols);
+    if (longSide > 1600) det_->config().limitSideLen = highResDetLimit_;
+    det_->config().thresh = 0.3;
+    det_->config().boxThresh = 0.4;
+    det_->config().unclipRatio = 1.5;
+    std::vector<std::vector<cv::Point>> polys = detectTextPolys(bgr, cancel, {}, scores);
+    if (!reuseModels_) det_.reset();
+    return polys;
+  }
+
   // Recognizes pre-cropped BGR text patches directly (used by MinerU fill_blank_rec).
   std::vector<std::pair<std::string, double>> recognizeCrops(
       const std::vector<cv::Mat>& crops, const std::atomic<bool>* cancel = nullptr) {

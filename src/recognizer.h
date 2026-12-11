@@ -91,6 +91,11 @@ struct EnhanceOptions {
   bool refineLowConf = false;   // sharpen + bicubic re-recognition for low-confidence (< 0.85) boxes
   bool colorRules = false;      // detect colored / low-contrast table grid lines
   bool removeWatermark = false; // erase large translucent watermarks before recognition
+  // Automatic whole-page rotation (0/90/180/270) before the self pipeline. On by default
+  // but strongly guarded: upright pages are detected as 0 and are left byte-for-byte
+  // unchanged, so Golden parity holds. Kept OUT of any() so it never triggers the
+  // pixel-transforming preprocessTableImage() path.
+  bool autoOrient = true;
 
   bool any() const {
     return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules ||
@@ -109,7 +114,8 @@ struct EnhanceOptions {
   bool operator==(const EnhanceOptions& o) const {
     return cropMargins == o.cropMargins && invertDarkMode == o.invertDarkMode &&
            deskew == o.deskew && refineLowConf == o.refineLowConf &&
-           colorRules == o.colorRules && removeWatermark == o.removeWatermark;
+           colorRules == o.colorRules && removeWatermark == o.removeWatermark &&
+           autoOrient == o.autoOrient;
   }
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };

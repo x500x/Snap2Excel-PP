@@ -969,7 +969,8 @@ inline bool reconstructWiredTableFromGridLines(
     const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes, int outerRows, int outerCols,
     int ocrRows, int outerMatchedOcrCount, int outerChars, TableResult* out,
     bool colorRules = false, const WiredGridConfig& cfg = {},
-    GridSensitivity sensitivity = GridSensitivity::Auto) {
+    GridSensitivity sensitivity = GridSensitivity::Auto, bool allowRowReduction = false,
+    int outerDenseRows = 0) {
   if (bgr.empty() || bgr.type() != CV_8UC3) return false;
 
   cv::Mat gray;
@@ -989,13 +990,22 @@ inline bool reconstructWiredTableFromGridLines(
     const int C = (int)xs.size() - 1;
     const int gainedRows = R - outerRows;
     const int gainedCols = C - outerCols;
-    // The structure model can merge rows (the dense-sheet case this path was built for)
-    // or columns (a tall page shrunk to SLANet's 488-px budget). Either recovery makes
-    // the grid worth keeping; a grid that recovers neither keeps the previous result.
-    if (gainedRows < 2 && gainedCols < 2) return false;
+    // The structure model can merge rows (the dense-sheet case this path was built for),
+    // lose columns (a tall page shrunk to SLANet's 488-px budget), or OVER-segment a
+    // multi-line cell into one row per visual line. The first two are recoveries that add
+    // rows/cols; the third is a net row REDUCTION, allowed only when the caller flags the
+    // grid as over-segmented.
+    const bool rowReduction = allowRowReduction && gainedRows <= -2;
+    if (gainedRows < 2 && gainedCols < 2 && !rowReduction) return false;
     if (gainedRows >= 2) {
       // Row-recovery keeps the original sanity bound; it compares against OCR text rows.
       if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
+    } else if (rowReduction) {
+      // Merging over-split rows must not drop columns and must never go below the count
+      // of genuinely populated rows (a floor the caller computed from the outer grid).
+      if (gainedCols < 0) return false;
+      if (outerDenseRows > 0 && R < outerDenseRows) return false;
+      if (R < 2) return false;
     } else if (R < outerRows - 1) {
       // Column-recovery may merge one header split, but must not lose the body.
       return false;
@@ -1012,7 +1022,9 @@ inline bool reconstructWiredTableFromGridLines(
 
     const int newChars = wired_detail::textCharCount(res.grid);
     if (matched < outerMatchedOcrCount * 0.95) return false;
-    if (newChars < outerChars * 0.95) return false;
+    // A row merge may reorder/reflow text; allow it to keep slightly more conservative
+    // text preservation than a pure row/column addition.
+    if (newChars < outerChars * (rowReduction ? 0.98 : 0.95)) return false;
 
     *out = std::move(res);
     return true;
