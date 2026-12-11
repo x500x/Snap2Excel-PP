@@ -21,13 +21,12 @@ Two comparison metrics:
     - Intended for hard, real-world complex tables where the recognizer may wrap
       a multi-line source cell across several output rows, drop title rows, or
       reorder columns.
-    - Whitespace and line breaks are ignored.
-    - Each non-empty source cell is split on line breaks into separate text units
-      (so a multi-line cell matches the recognizer spitting it into several
-      rows); a unit counts as correct anywhere it appears in the actual sheet.
-    - Reports content recall (correct source units / total source units). It is
-      deliberately position- and layout-insensitive, so it measures how much of
-      the source text was read, not where it landed.
+    - Whitespace and line breaks are ignored; each non-empty source cell counts as
+      ONE text unit (a multi-line cell is one unit). A unit counts as correct
+      anywhere it appears in the actual sheet.
+    - Reports cell-level recall (correct source units / total source units). It is
+      deliberately position- and layout-insensitive, so it measures how many cells
+      were read correctly, not where they landed.
 
 Usage:
     python tools/verify_accuracy.py [--algorithms self,mineru] [--gt-dir DIR]
@@ -119,12 +118,12 @@ def compare(gt_path, actual_path):
 
 
 def content_units(path):
-    """Return the sheet's non-empty cell texts as whitespace-free units.
+    """Return one whitespace-free text unit per non-empty cell (cell-level accuracy).
 
-    Each cell is split on line breaks first, so a source cell whose value holds
-    several lines ("■外观无划痕\n■尺寸公差合格") contributes one unit per line and
-    still matches a recognizer that emits those lines as separate cells/rows.
-    Merged non-anchor cells are empty and skipped, so a merged title counts once.
+    Whitespace AND line breaks are ignored, so a multi-line cell counts as ONE unit: a
+    cell whose text is read correctly counts as correct regardless of how it is wrapped
+    or line-broken. Merged non-anchor cells are empty and skipped, so a merged title
+    counts once.
     """
     ws = openpyxl.load_workbook(path, data_only=True).active
     units = []
@@ -132,10 +131,9 @@ def content_units(path):
         for value in row:
             if value is None:
                 continue
-            for part in re.split(r"[\r\n]+", str(value)):
-                unit = normalize(part)
-                if unit:
-                    units.append(unit)
+            unit = normalize(value)
+            if unit:
+                units.append(unit)
     return units
 
 
