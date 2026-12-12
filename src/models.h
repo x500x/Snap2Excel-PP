@@ -577,13 +577,27 @@ class RecModel {
     return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
   }
 
+  // Prepares a low-confidence crop for higher-fidelity re-recognition: tiny/blurry
+  // crops (< 32 px tall) are bicubic-upscaled to model height first so the unsharp
+  // mask sharpens glyph strokes rather than smearing small characters or JPEG blocks.
+  cv::Mat enhanceRecCrop(const cv::Mat& crop) const {
+    cv::Mat base = crop;
+    if (crop.rows > 0 && crop.rows < 32 && cfg_.imgH > crop.rows) {
+      const double scale = (double)cfg_.imgH / (double)crop.rows;
+      const int upW = std::max(1, std::min(cfg_.maxImgW, (int)std::lround(crop.cols * scale)));
+      cv::resize(crop, base, cv::Size(upW, cfg_.imgH), 0.0, 0.0, cv::INTER_CUBIC);
+    }
+    cv::Mat blurred, sharp;
+    cv::GaussianBlur(base, blurred, cv::Size(0, 0), 1.0);
+    cv::addWeighted(base, 1.40, blurred, -0.40, 0.0, sharp);
+    return sharp;
+  }
+
   // Higher-fidelity recognition pass for low-confidence crops: mild unsharp mask plus
   // bicubic resampling to 48 px height, preserving FP32 weights and exact CTC decoding.
   Result recognizeEnhanced(const cv::Mat& crop) {
     if (crop.empty()) return {};
-    cv::Mat blurred, sharp;
-    cv::GaussianBlur(crop, blurred, cv::Size(0, 0), 1.0);
-    cv::addWeighted(crop, 1.35, blurred, -0.35, 0.0, sharp);
+    cv::Mat sharp = enhanceRecCrop(crop);
     Tensor in = recPreprocessOne(sharp, cfg_, cv::INTER_CUBIC);
     Tensor out = eng_.runSingle(in);
     return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
@@ -675,9 +689,7 @@ class RecModel {
         if (i >= total) return;
         const cv::Mat& crop = crops[(size_t)i];
         if (crop.empty()) continue;
-        cv::Mat blurred, sharp;
-        cv::GaussianBlur(crop, blurred, cv::Size(0, 0), 1.0);
-        cv::addWeighted(crop, 1.35, blurred, -0.35, 0.0, sharp);
+        cv::Mat sharp = enhanceRecCrop(crop);
         Tensor in = recPreprocessOne(sharp, cfg_, cv::INTER_CUBIC);
         Tensor res = eng->runSingle(in);
         out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);

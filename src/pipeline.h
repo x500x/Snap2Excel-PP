@@ -370,14 +370,32 @@ class OcrPipeline {
       }
       for (int k = 0; k < total; ++k) results[order[k].idx] = std::move(ordered[(size_t)k]);
 
-      // Selective high-fidelity refinement for the small tail of low-confidence crops.
-      // Runs automatically on rasterized PDF pages (and when --enhance-refine is opted in
-      // on ordinary images), executed in parallel across RecModel's predictor clones.
-      const bool doRefine = refine_ || runOpt.isPdfPage;
+      // Selective high-fidelity refinement for low-confidence crops.
+      // Runs on rasterized PDF pages, when --enhance-refine is opted in, OR automatically
+      // when the recognizer's own CTC confidence distribution signals a genuinely degraded
+      // image (blur, low-res downscale, heavy JPEG compression, or faded ink). Clean digital
+      // screenshots and Golden Tests (mean score ~0.97+) never trip the degraded gate.
+      int nonEmptyRec = 0;
+      int lowConfRec = 0;
+      double scoreSum = 0.0;
+      for (int i = 0; i < (int)polys.size(); ++i) {
+        if (results[(size_t)i].text.empty()) continue;
+        ++nonEmptyRec;
+        scoreSum += results[(size_t)i].score;
+        if (results[(size_t)i].score < 0.85) ++lowConfRec;
+      }
+      const double meanRecScore = nonEmptyRec > 0 ? (scoreSum / (double)nonEmptyRec) : 1.0;
+      const double lowConfRatio = nonEmptyRec > 0 ? ((double)lowConfRec / (double)nonEmptyRec) : 0.0;
+      const bool autoDegradedRefine =
+          !runOpt.isPdfPage && nonEmptyRec >= 6 &&
+          ((lowConfRec >= 4 && lowConfRatio >= 0.20) || meanRecScore < 0.88);
+      const bool doRefine = refine_ || runOpt.isPdfPage || autoDegradedRefine;
       if (doRefine && total > 0) {
-        const double scoreThresh = runOpt.isPdfPage ? runOpt.pdfRefineThresh : 0.85;
-        const int maxBoxes = runOpt.isPdfPage ? runOpt.pdfRefineMaxBoxes : 24;
-        const double minGain = runOpt.isPdfPage ? 0.02 : 0.03;
+        const double scoreThresh =
+            runOpt.isPdfPage ? runOpt.pdfRefineThresh : (autoDegradedRefine ? 0.88 : 0.85);
+        const int maxBoxes =
+            runOpt.isPdfPage ? runOpt.pdfRefineMaxBoxes : (autoDegradedRefine ? 128 : 24);
+        const double minGain = (runOpt.isPdfPage || autoDegradedRefine) ? 0.02 : 0.03;
 
         std::vector<int> candIdx;
         std::vector<cv::Mat> candCrops;
@@ -386,15 +404,15 @@ class OcrPipeline {
         for (int i = 0; i < (int)polys.size() && (int)candIdx.size() < maxBoxes; ++i) {
           if (results[(size_t)i].text.empty() || results[(size_t)i].score >= scoreThresh) continue;
           cv::Mat padded;
-          if (runOpt.isPdfPage) {
+          if (runOpt.isPdfPage || autoDegradedRefine) {
             int yMin = polys[(size_t)i][0].y, yMax = yMin;
             for (const auto& p : polys[(size_t)i]) {
               yMin = std::min(yMin, p.y);
               yMax = std::max(yMax, p.y);
             }
             const int bh = std::max(1, yMax - yMin);
-            const int padX = std::clamp(bh / 5, 3, 6);
-            const int padY = std::clamp(bh / 8, 2, 4);
+            const int padX = std::clamp(bh / 5, 2, 6);
+            const int padY = std::clamp(bh / 8, 1, 4);
             padded = cropByQuadPaddedXY(bgr, polys[(size_t)i], padX, padY, medianBoxHeight);
           } else {
             padded = cropByQuadPadded(bgr, polys[(size_t)i], 2, medianBoxHeight);
@@ -836,9 +854,34 @@ inline std::vector<CellBox> cellsDetResultsReprocessing(std::vector<CellBox> cel
     cellsDet.resize(htmlBoxes);
   }
 
+  // When cellsDet already covers a multi-cell table and has MORE boxes than htmlBoxes,
+  // combineRectangles(cellsDet U ocrMiss, htmlBoxes) merges boxes via K-Means. On embedded
+  // tables surrounded by document paragraphs/headers/footnotes, out-of-table OCR boxes
+  // would otherwise steal K-Means slots and force real table cells to merge together.
+  bool filterOutOfTableMiss = false;
+  double tblYMin = 1e18, tblYMax = -1e18, tblMedH = 24.0;
+  if (moreCellsFlag && cellsDet.size() >= 6) {
+    std::vector<double> hs;
+    hs.reserve(cellsDet.size());
+    for (const auto& c : cellsDet) {
+      tblYMin = std::min(tblYMin, c.y1);
+      tblYMax = std::max(tblYMax, c.y2);
+      if (c.y2 > c.y1) hs.push_back(c.y2 - c.y1);
+    }
+    if (!hs.empty()) {
+      std::sort(hs.begin(), hs.end());
+      tblMedH = hs[hs.size() / 2];
+      filterOutOfTableMiss = true;
+    }
+  }
+
   const double iouThreshold = 0.6;
   std::vector<CellBox> ocrMiss;
   for (const auto& ocrRect : ocrDet) {
+    if (filterOutOfTableMiss) {
+      const double cy = (ocrRect.y1 + ocrRect.y2) * 0.5;
+      if (cy < tblYMin - tblMedH * 1.5 || cy > tblYMax + tblMedH * 1.5) continue;
+    }
     bool hasLarge = false;
     double sumIou = 0;
     for (const auto& cellRect : cellsDet) {
@@ -947,14 +990,40 @@ inline std::vector<int> mapAndGetMax(const std::vector<int>& tableCellsFlag,
 inline std::vector<std::map<int, std::vector<int>>> matchTableAndOcr(
     const std::vector<CellBox>& cells, const std::vector<CellBox>& ocrBoxes,
     const std::vector<int>& flags, const std::vector<int>& rowStart) {
+  // Exclusive best-cell assignment: when overlapping boxes both cover an OCR box (> 0.7),
+  // assign the OCR box only to the single best-fitting (highest coverage, tie-breaking by
+  // smallest cell area) cell so container boxes never duplicate text from inner cells.
+  // On non-overlapping grids each OCR box hits at most one cell, preserving exact parity.
+  const int nOcr = (int)ocrBoxes.size();
+  std::vector<int> bestK((size_t)nOcr, -1);
+  std::vector<int> bestI((size_t)nOcr, -1);
+  std::vector<double> bestCov((size_t)nOcr, 0.7);
+  std::vector<double> bestArea((size_t)nOcr, 1e30);
+  for (int k = 0; k < (int)flags.size() - 1; ++k) {
+    for (int i = 0; i < flags[k + 1] - flags[k]; ++i) {
+      const CellBox& tb = cells[(size_t)(flags[k] + i)];
+      const double area = std::max(1.0, (tb.x2 - tb.x1) * (tb.y2 - tb.y1));
+      for (int j = 0; j < nOcr; ++j) {
+        const double cov = computeInter(tb, ocrBoxes[(size_t)j]);
+        if (cov <= 0.7) continue;
+        if (bestK[(size_t)j] < 0 || cov > bestCov[(size_t)j] + 0.05 ||
+            (std::fabs(cov - bestCov[(size_t)j]) <= 0.05 && area < bestArea[(size_t)j])) {
+          bestK[(size_t)j] = k;
+          bestI[(size_t)j] = i;
+          bestCov[(size_t)j] = cov;
+          bestArea[(size_t)j] = area;
+        }
+      }
+    }
+  }
+
   std::vector<std::map<int, std::vector<int>>> allMatched;
-  std::vector<char> claimed(ocrBoxes.size(), 0);
+  std::vector<char> claimed((size_t)nOcr, 0);
   for (int k = 0; k < (int)flags.size() - 1; ++k) {
     std::map<int, std::vector<int>> matched;
     for (int i = 0; i < flags[k + 1] - flags[k]; ++i) {
-      const CellBox& tb = cells[flags[k] + i];
-      for (int j = 0; j < (int)ocrBoxes.size(); ++j) {
-        if (computeInter(tb, ocrBoxes[j]) > 0.7) {
+      for (int j = 0; j < nOcr; ++j) {
+        if (bestK[(size_t)j] == k && bestI[(size_t)j] == i) {
           matched[i].push_back(j);
           claimed[(size_t)j] = 1;
         }
@@ -980,7 +1049,7 @@ inline std::vector<std::map<int, std::vector<int>>> matchTableAndOcr(
     if (claimed[(size_t)j]) continue;
     const double cx = (ocrBoxes[(size_t)j].x1 + ocrBoxes[(size_t)j].x2) * 0.5;
     const double cy = (ocrBoxes[(size_t)j].y1 + ocrBoxes[(size_t)j].y2) * 0.5;
-    int bestK = -1, bestI = -1;
+    int bestCellK = -1, bestCellI = -1;
     double bestScore = 0.0;
     for (int k = 0; k < (int)flags.size() - 1; ++k) {
       for (int i = 0; i < flags[k + 1] - flags[k]; ++i) {
@@ -991,13 +1060,13 @@ inline std::vector<std::map<int, std::vector<int>>> matchTableAndOcr(
         const double score = (centerIn ? 1.0 : 0.0) + cov;
         if (score > bestScore) {
           bestScore = score;
-          bestK = k;
-          bestI = i;
+          bestCellK = k;
+          bestCellI = i;
         }
       }
     }
-    if (bestK >= 0 && bestI >= 0) {
-      allMatched[(size_t)bestK][bestI].push_back(j);
+    if (bestCellK >= 0 && bestCellI >= 0) {
+      allMatched[(size_t)bestCellK][bestCellI].push_back(j);
       claimed[(size_t)j] = 1;
     }
   }

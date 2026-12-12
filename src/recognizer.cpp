@@ -2553,6 +2553,63 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
     cells = kept;
   }
 
+  // Suppress spurious multi-cell container boxes (e.g. a full-row or section box emitted
+  // alongside the individual cells inside it). Standard IoU-NMS (IoU > 0.3) misses these
+  // because IoU(inner, container) <= 1/k <= 0.3; a valid table partitions 2D space into
+  // disjoint cells, so a box that encloses >= 2 mutually disjoint smaller boxes is redundant.
+  if (cells.size() >= 4) {
+    const int n = (int)cells.size();
+    std::vector<double> areas((size_t)n);
+    for (int i = 0; i < n; ++i)
+      areas[(size_t)i] = std::max(0.0, (cells[i].x2 - cells[i].x1) * (cells[i].y2 - cells[i].y1));
+    std::vector<char> isContainer((size_t)n, 0);
+    for (int i = 0; i < n; ++i) {
+      if (areas[(size_t)i] <= 0.0) continue;
+      std::vector<int> inside;
+      for (int j = 0; j < n; ++j) {
+        if (i == j || areas[(size_t)j] <= 0.0) continue;
+        if (areas[(size_t)j] >= areas[(size_t)i] * 0.65) continue;
+        const double ix1 = std::max(cells[i].x1, cells[j].x1);
+        const double iy1 = std::max(cells[i].y1, cells[j].y1);
+        const double ix2 = std::min(cells[i].x2, cells[j].x2);
+        const double iy2 = std::min(cells[i].y2, cells[j].y2);
+        const double inter = std::max(0.0, ix2 - ix1) * std::max(0.0, iy2 - iy1);
+        if (inter / areas[(size_t)j] >= 0.75) inside.push_back(j);
+      }
+      if (inside.size() < 2) continue;
+      // Count mutually disjoint inner cells and their combined area.
+      std::vector<int> disjoint;
+      double innerArea = 0.0;
+      for (int j : inside) {
+        bool overlaps = false;
+        for (int k : disjoint) {
+          const double ix1 = std::max(cells[j].x1, cells[k].x1);
+          const double iy1 = std::max(cells[j].y1, cells[k].y1);
+          const double ix2 = std::min(cells[j].x2, cells[k].x2);
+          const double iy2 = std::min(cells[j].y2, cells[k].y2);
+          const double inter = std::max(0.0, ix2 - ix1) * std::max(0.0, iy2 - iy1);
+          const double uni = areas[(size_t)j] + areas[(size_t)k] - inter;
+          if (uni > 0.0 && inter / uni > 0.25) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          disjoint.push_back(j);
+          innerArea += areas[(size_t)j];
+        }
+      }
+      if (disjoint.size() >= 2 && innerArea >= areas[(size_t)i] * 0.35) {
+        isContainer[(size_t)i] = 1;
+      }
+    }
+    std::vector<Box> filtered;
+    filtered.reserve(cells.size());
+    for (int i = 0; i < n; ++i)
+      if (!isContainer[(size_t)i]) filtered.push_back(cells[i]);
+    if (filtered.size() >= 2) cells = std::move(filtered);
+  }
+
   // get_region_ocr_det_boxes: OCR boxes fully inside the table box, relative to it.
   std::vector<CellBox> ocrRel;
   {
@@ -2697,6 +2754,88 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
     if (buildGeometryGrid(structCells, ocrBoxes, structRows, structCols, &geoGrid, &geoSpans)) {
       result.grid = std::move(geoGrid);
       result.spans = std::move(geoSpans);
+    }
+  }
+
+  // Pre-truncation RT-DETR geometry recovery: when SLANet under-predicts rows or columns,
+  // cellsDetResultsReprocessing truncates/merges cellBoxes down to htmlBoxes, dropping a
+  // real row's text or concatenating adjacent columns. When the raw detector boxes cleanly
+  // tile more rows or columns and recover strictly more separated cells/text, adopt them.
+  {
+    const int curRows = (int)result.grid.size();
+    const int curCols = result.grid.empty() ? 0 : (int)result.grid[0].size();
+    if (cellBoxes.size() >= 6 && curRows >= 2 && curCols >= 2) {
+      std::vector<CellBox> rawSorted;
+      std::vector<int> rawFlag;
+      sortTableCellsBoxes(cellBoxes, &rawSorted, &rawFlag);
+      int detPopRows = 0;
+      std::vector<int> multiRowWidths;
+      for (int r = 0; r + 1 < (int)rawFlag.size(); ++r) {
+        const int b = rawFlag[r], e = rawFlag[r + 1];
+        if (b >= e) continue;
+        bool hasOcr = false;
+        for (int i = b; i < e && !hasOcr; ++i) {
+          for (const auto& ob : ocrBoxes) {
+            if (ob.text.empty()) continue;
+            if (computeInter(rawSorted[(size_t)i],
+                             {ob.rect.x1, ob.rect.y1, ob.rect.x2, ob.rect.y2}) > 0.5) {
+              hasOcr = true;
+              break;
+            }
+          }
+        }
+        if (hasOcr) {
+          ++detPopRows;
+          if (e - b >= 2) multiRowWidths.push_back(e - b);
+        }
+      }
+      int detCols = curCols;
+      if (!multiRowWidths.empty()) {
+        std::sort(multiRowWidths.begin(), multiRowWidths.end());
+        detCols = multiRowWidths[(multiRowWidths.size() * 3) / 4];
+      }
+      // Only recover a modest under-prediction (up to two extra rows/columns). A large
+      // jump means the structure model and detector disagree about the table's layout;
+      // adopting the detector grid there reflows correctly separated columns and shifts
+      // cell text, which is far worse than the mild truncation this path repairs.
+      const bool moreRows = detPopRows > curRows && detPopRows <= curRows + 2;
+      const bool moreCols = detCols > curCols && detCols >= 3 && detCols <= curCols + 2;
+      if (moreRows || moreCols) {
+        int curNonEmpty = 0, curChars = 0;
+        for (const auto& row : result.grid) {
+          for (const auto& c : row) {
+            if (!c.empty()) {
+              ++curNonEmpty;
+              curChars += (int)c.size();
+            }
+          }
+        }
+        const int tryRows = moreRows ? detPopRows : curRows;
+        const int tryCols = moreCols ? detCols : curCols;
+        std::vector<std::vector<std::string>> geoGrid;
+        std::vector<std::vector<CellSpan>> geoSpans;
+        if (buildGeometryGrid(cellBoxes, ocrBoxes, tryRows, tryCols, &geoGrid, &geoSpans)) {
+          int geoNonEmpty = 0, geoChars = 0;
+          for (const auto& row : geoGrid) {
+            for (const auto& c : row) {
+              if (!c.empty()) {
+                ++geoNonEmpty;
+                geoChars += (int)c.size();
+              }
+            }
+          }
+          const bool preservesText = geoChars >= (int)(curChars * 0.98);
+          const bool recoversCells = geoNonEmpty >= curNonEmpty + 2;
+          const bool recoversChars = geoChars >= curChars + 6 && geoNonEmpty >= curNonEmpty;
+          if (preservesText && (recoversCells || recoversChars)) {
+            result.grid = std::move(geoGrid);
+            result.spans = std::move(geoSpans);
+            if (matchedOcrCount) {
+              *matchedOcrCount = std::max(*matchedOcrCount, geoNonEmpty);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -2854,6 +2993,10 @@ inline bool buildGeometryGrid(const std::vector<CellBox>& cells, const std::vect
 
   grid->assign(rows, std::vector<std::string>(cols));
   spans->assign(rows, std::vector<CellSpan>(cols));
+  std::vector<std::vector<int>> anchorHits((size_t)rows * (size_t)cols);
+  std::vector<char> ocrClaimed(ocr.size(), 0);
+  struct AnchorInfo { int r, c; CellBox rect; };
+  std::vector<AnchorInfo> anchors;
   for (int r = 0; r < rows; ++r) {
     for (int c = 0; c < cols; ++c) {
       int id = owner[r][c];
@@ -2869,31 +3012,58 @@ inline bool buildGeometryGrid(const std::vector<CellBox>& cells, const std::vect
           (*spans)[rr][cc].anchorRow = r;
           (*spans)[rr][cc].anchorCol = c;
         }
-      // Text: OCR boxes lying almost entirely inside this cell, in reading order. Using
-      // the same 0.7 coverage rule as the HTML path keeps stray detections on a grid
-      // intersection (a sliver straddling two cells) from being claimed by either.
-      double x1 = xl[rg[1]], x2 = xl[rg[3]], y1 = yl[rg[0]], y2 = yl[rg[2]];
-      CellBox cellRect{x1, y1, x2, y2};
-      std::vector<std::pair<double, double>> hits;  // (top, left) for reading order
-      std::vector<int> hitIdx;
+      CellBox cellRect{xl[rg[1]], yl[rg[0]], xl[rg[3]], yl[rg[2]]};
+      anchors.push_back({r, c, cellRect});
       for (int k = 0; k < (int)ocr.size(); ++k) {
         if (computeInter(cellRect, {ocr[k].rect.x1, ocr[k].rect.y1, ocr[k].rect.x2,
                                     ocr[k].rect.y2}) <= 0.7)
           continue;
-        hits.push_back({ocr[k].rect.y1, ocr[k].rect.x1});
-        hitIdx.push_back(k);
+        anchorHits[(size_t)r * (size_t)cols + (size_t)c].push_back(k);
+        ocrClaimed[(size_t)k] = 1;
       }
-      std::vector<int> order(hits.size());
-      for (size_t k = 0; k < order.size(); ++k) order[k] = (int)k;
-      std::stable_sort(order.begin(), order.end(),
-                       [&](int a, int b) { return hits[a] < hits[b]; });
-      std::string text;
-      for (int k : order) {
-        if (!text.empty() && !ocr[hitIdx[k]].text.empty()) text += " ";
-        text += ocr[hitIdx[k]].text;
-      }
-      (*grid)[r][c] = text;
     }
+  }
+  // Center-point fallback for OCR boxes slightly straddling a snapped grid line,
+  // mirroring matchTableAndOcr so narrow digits/words inside the table are not dropped.
+  for (int k = 0; k < (int)ocr.size(); ++k) {
+    if (ocrClaimed[(size_t)k] || ocr[k].text.empty()) continue;
+    const double cx = (ocr[k].rect.x1 + ocr[k].rect.x2) * 0.5;
+    const double cy = (ocr[k].rect.y1 + ocr[k].rect.y2) * 0.5;
+    int bestA = -1;
+    double bestScore = 0.0;
+    for (size_t ai = 0; ai < anchors.size(); ++ai) {
+      const CellBox& tb = anchors[ai].rect;
+      const bool centerIn = (cx >= tb.x1 && cx <= tb.x2 && cy >= tb.y1 && cy <= tb.y2);
+      const double cov = computeInter(tb, {ocr[k].rect.x1, ocr[k].rect.y1, ocr[k].rect.x2,
+                                           ocr[k].rect.y2});
+      // A tiny sliver that merely has its centre inside the cell is detector noise, not a
+      // character straddling a line: require at least about half the box to be covered.
+      if (centerIn ? cov <= 0.45 : cov <= 0.35) continue;
+      const double score = (centerIn ? 1.0 : 0.0) + cov;
+      if (score > bestScore) {
+        bestScore = score;
+        bestA = (int)ai;
+      }
+    }
+    if (bestA >= 0) {
+      const auto& a = anchors[(size_t)bestA];
+      anchorHits[(size_t)a.r * (size_t)cols + (size_t)a.c].push_back(k);
+      ocrClaimed[(size_t)k] = 1;
+    }
+  }
+  for (const auto& a : anchors) {
+    auto& hitIdx = anchorHits[(size_t)a.r * (size_t)cols + (size_t)a.c];
+    if (hitIdx.empty()) continue;
+    std::stable_sort(hitIdx.begin(), hitIdx.end(), [&](int p, int q) {
+      if (ocr[p].rect.y1 != ocr[q].rect.y1) return ocr[p].rect.y1 < ocr[q].rect.y1;
+      return ocr[p].rect.x1 < ocr[q].rect.x1;
+    });
+    std::string text;
+    for (int k : hitIdx) {
+      if (!text.empty() && !ocr[k].text.empty()) text += " ";
+      text += ocr[k].text;
+    }
+    (*grid)[a.r][a.c] = text;
   }
   return true;
 }
