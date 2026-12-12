@@ -942,8 +942,44 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
     if (w < 0.35 * imgW) xc.push_back((b.rect.x1 + b.rect.x2) * 0.5);
     if (h < 0.5 * imgH) yc.push_back((b.rect.y1 + b.rect.y2) * 0.5);
   }
-  const std::vector<double> colC = cluster1DCenters(xc, std::max(8.0, 0.02 * imgW));
+  std::vector<double> colC = cluster1DCenters(xc, std::max(8.0, 0.02 * imgW));
   const std::vector<double> rowC = cluster1DCenters(yc, std::max(6.0, 0.6 * medH));
+  // Fallback for left-aligned, right-aligned, or sparse pure-borderless tables where
+  // varying cell widths scatter box centers: detect vertical whitespace gutters between
+  // horizontal OCR spans (ignoring wide title boxes spanning > 45% of image width).
+  if ((int)colC.size() <= outerCols && imgW >= 120.0) {
+    const int W = bgr.cols;
+    std::vector<int> cover((size_t)W, 0);
+    for (const auto& b : ocrBoxes) {
+      if (b.text.empty()) continue;
+      const double bw = b.rect.x2 - b.rect.x1;
+      if (bw > 0.45 * imgW) continue;
+      const int x0 = std::clamp((int)std::floor(b.rect.x1), 0, W - 1);
+      const int x1 = std::clamp((int)std::ceil(b.rect.x2), x0 + 1, W);
+      for (int x = x0; x < x1; ++x) ++cover[(size_t)x];
+    }
+    const int minGutter = std::max(6, (int)std::lround(medH * 0.45));
+    std::vector<double> gutterCols;
+    int x = 0;
+    while (x < W) {
+      while (x < W && cover[(size_t)x] == 0) ++x;
+      if (x >= W) break;
+      const int segStart = x;
+      int segEnd = x;
+      while (x < W) {
+        if (cover[(size_t)x] > 0) {
+          segEnd = x + 1;
+          ++x;
+        } else {
+          int gapStart = x;
+          while (x < W && cover[(size_t)x] == 0) ++x;
+          if (x - gapStart >= minGutter) break;
+        }
+      }
+      if (segEnd > segStart) gutterCols.push_back(0.5 * (double)(segStart + segEnd));
+    }
+    if ((int)gutterCols.size() > (int)colC.size()) colC = std::move(gutterCols);
+  }
   const int K = (int)colC.size(), R = (int)rowC.size();
   if (K <= outerCols || K < 3) return false;   // must recover at least one column
   if (K > outerCols * 2 + 4) return false;     // guard against overshoot
@@ -1561,10 +1597,12 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
     if (!det.reasonZh.empty()) msg += L"（" + widenUtf8(det.reasonZh) + L"）";
     report(4, msg);
     TR_LOG_INFO("preprocess",
-                "mode=auto detected=%s reason=%s p85=%d uneven=%d skew=%.2f wm=%d stamp=%d color=%d",
-                det.modeKey.c_str(), det.reasonZh.c_str(), det.bgLuminanceP85, det.bgUnevenness,
-                det.skewAngleDeg, det.hasWatermark ? 1 : 0, det.hasRedStamp ? 1 : 0,
-                det.hasColorRules ? 1 : 0);
+                "mode=auto detected=%s reason=%s p85=%d p02=%d uneven=%d skew=%.2f sharp=%.2f "
+                "wm=%d stamp=%d color=%d speckle=%d faded=%d blur=%d chrome=%d",
+                det.modeKey.c_str(), det.reasonZh.c_str(), det.bgLuminanceP85, det.inkFloorP02,
+                det.bgUnevenness, det.skewAngleDeg, det.sharpnessRatio, det.hasWatermark ? 1 : 0,
+                det.hasRedStamp ? 1 : 0, det.hasColorRules ? 1 : 0, det.hasSpeckleNoise ? 1 : 0,
+                det.hasFadedInk ? 1 : 0, det.hasBlur ? 1 : 0, det.hasWindowChrome ? 1 : 0);
 
     if (det.preprocessOpt.any()) {
       StageTimer pt("preprocess_auto");
@@ -1595,9 +1633,14 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
 
   // Manual mode: honor the user's individual flags (all off by default for Golden Test parity).
   const PreprocessOptions ppOpt =
-      isPdfPage ? PreprocessOptions{false, enhance.invertDarkMode, false, false, false, false}
-                : PreprocessOptions{enhance.cropMargins, enhance.invertDarkMode, enhance.deskew,
-                                    enhance.removeWatermark, false, false};
+      isPdfPage
+          ? PreprocessOptions{false, enhance.invertDarkMode, false, false, false, false,
+                              enhance.denoiseSharpen, enhance.denoiseSharpen,
+                              enhance.denoiseSharpen, false}
+          : PreprocessOptions{enhance.cropMargins, enhance.invertDarkMode, enhance.deskew,
+                              enhance.removeWatermark, false, enhance.denoiseSharpen,
+                              enhance.denoiseSharpen, enhance.denoiseSharpen,
+                              enhance.denoiseSharpen, enhance.cropMargins};
   if (ppOpt.any()) {
     out.modeLabel = "自定义";
     report(4, L"预处理模式：自定义，正在预处理…");

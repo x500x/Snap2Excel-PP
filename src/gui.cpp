@@ -158,6 +158,7 @@ constexpr const wchar_t* kEnhanceDeskewValue = L"EnhanceDeskew";
 constexpr const wchar_t* kEnhanceRefineLowConfValue = L"EnhanceRefineLowConf";
 constexpr const wchar_t* kEnhanceColorRulesValue = L"EnhanceColorRules";
 constexpr const wchar_t* kEnhanceWatermarkValue = L"EnhanceWatermark";
+constexpr const wchar_t* kEnhanceDenoiseSharpenValue = L"EnhanceDenoiseSharpen";
 constexpr const wchar_t* kPreprocessModeValue = L"PreprocessMode";
 constexpr const wchar_t* kXlsxSmartTypesValue = L"XlsxSmartTypes";
 constexpr const wchar_t* kXlsxVisualStyleValue = L"XlsxVisualStyle";
@@ -1264,6 +1265,7 @@ const std::vector<ModelChoice> g_preprocessModeChoices = {
     {L"扫描 / 拍照", L"scan", false},
     {L"水印 / 红章", L"interference", false},
     {L"深色 / 彩底", L"dark", false},
+    {L"低质 / 模糊", L"low_quality", false},
     {L"全部开启", L"all", false},
     {L"全部关闭", L"none", false},
 };
@@ -2160,17 +2162,21 @@ tr::OcrDevice dirToOcrDevice(const std::wstring& dir) {
 
 int matchEnhanceTemplateIndex(const tr::EnhanceOptions& e) {
   if (e.mode == tr::PreprocessMode::Auto) return 0;
-  if (e.all()) return 4;
+  if (e.all()) return 5;
   if (e.cropMargins && !e.invertDarkMode && e.deskew && e.refineLowConf && !e.colorRules &&
-      !e.removeWatermark) {
+      !e.removeWatermark && e.denoiseSharpen) {
+    return 4;
+  }
+  if (e.cropMargins && !e.invertDarkMode && e.deskew && e.refineLowConf && !e.colorRules &&
+      !e.removeWatermark && !e.denoiseSharpen) {
     return 1;
   }
   if (e.cropMargins && !e.invertDarkMode && !e.deskew && e.refineLowConf && !e.colorRules &&
-      e.removeWatermark) {
+      e.removeWatermark && !e.denoiseSharpen) {
     return 2;
   }
   if (e.cropMargins && e.invertDarkMode && !e.deskew && e.refineLowConf && e.colorRules &&
-      !e.removeWatermark) {
+      !e.removeWatermark && !e.denoiseSharpen) {
     return 3;
   }
   return 0;
@@ -7887,13 +7893,17 @@ void loadHotkeySettings() {
     g->enhance.removeWatermark = (v != 0);
     hasGranularEnhance = true;
   }
+  if (readDword(kEnhanceDenoiseSharpenValue, v)) {
+    g->enhance.denoiseSharpen = (v != 0);
+    hasGranularEnhance = true;
+  }
   // Migrate legacy single Enhance toggle into all granular options once.
   if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
     g->enhance = tr::EnhanceOptions::allEnabled();
   }
   if (readDword(kPreprocessModeValue, v)) {
     if (v == static_cast<DWORD>(tr::PreprocessMode::Auto) ||
-        v > static_cast<DWORD>(tr::PreprocessMode::DarkColor)) {
+        v > static_cast<DWORD>(tr::PreprocessMode::LowQuality)) {
       const bool keepOrient = g->enhance.autoOrient;
       g->enhance = tr::EnhanceOptions{};
       g->enhance.autoOrient = keepOrient;
@@ -7955,6 +7965,7 @@ void saveHotkeySettings() {
   writeDword(kEnhanceRefineLowConfValue, g->enhance.refineLowConf ? 1 : 0);
   writeDword(kEnhanceColorRulesValue, g->enhance.colorRules ? 1 : 0);
   writeDword(kEnhanceWatermarkValue, g->enhance.removeWatermark ? 1 : 0);
+  writeDword(kEnhanceDenoiseSharpenValue, g->enhance.denoiseSharpen ? 1 : 0);
   writeDword(kPreprocessModeValue, static_cast<DWORD>(g->enhance.mode));
   writeDword(kXlsxSmartTypesValue, g->xlsxSmartTypes ? 1 : 0);
   writeDword(kXlsxVisualStyleValue, g->xlsxVisualStyle ? 1 : 0);
@@ -9417,6 +9428,11 @@ void onSelectComboItem(int comboIdx, int item) {
       g->enhance.mode = tr::PreprocessMode::Manual;
       setInfoBar(InfoSeverity::Info,
                  L"已套用模板「深色 / 彩底」（去留白 + 深色反色 + 彩色格线 + 二次精识），可直接点下方选项微调。");
+    } else if (dir == L"low_quality") {
+      g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::LowQuality, keepOrient);
+      g->enhance.mode = tr::PreprocessMode::Manual;
+      setInfoBar(InfoSeverity::Info,
+                 L"已套用模板「低质 / 模糊」（去噪点 + 褪色提对比 + 模糊锐化 + 纠偏 + 二次精识），可直接点下方选项微调。");
     } else if (dir == L"all") {
       g->enhance = tr::EnhanceOptions::allEnabled();
       g->enhance.autoOrient = keepOrient;

@@ -99,6 +99,7 @@ enum class PreprocessMode {
   ScanPhoto = 3,
   Interference = 4,
   DarkColor = 5,
+  LowQuality = 6,
 };
 
 inline const char* preprocessModeKey(PreprocessMode m) {
@@ -108,6 +109,7 @@ inline const char* preprocessModeKey(PreprocessMode m) {
     case PreprocessMode::ScanPhoto: return "scan";
     case PreprocessMode::Interference: return "interference";
     case PreprocessMode::DarkColor: return "dark";
+    case PreprocessMode::LowQuality: return "low_quality";
     case PreprocessMode::Manual:
     default: return "manual";
   }
@@ -120,6 +122,7 @@ inline const char* preprocessModeNameZh(PreprocessMode m) {
     case PreprocessMode::ScanPhoto: return "扫描/拍照增强";
     case PreprocessMode::Interference: return "水印/红章清理";
     case PreprocessMode::DarkColor: return "深色/彩底增强";
+    case PreprocessMode::LowQuality: return "低质/模糊/褪色增强";
     case PreprocessMode::Manual:
     default: return "自定义";
   }
@@ -161,6 +164,19 @@ inline bool parsePreprocessMode(const std::string& raw, PreprocessMode& out) {
     out = PreprocessMode::DarkColor;
     return true;
   }
+  if (s == "low_quality" || s == "lowquality" || s == "blur" || s == "deblur" ||
+      s == "faded" || s == "thermal" || s == "photocopy" || s == "speckle" ||
+      s == "noise" || s == "17") {
+    out = PreprocessMode::LowQuality;
+    return true;
+  }
+  if (s == "pure_wireless" || s == "multilingual" || s == "handwritten" ||
+      s == "long_cell" || s == "web_ui" || s == "embedded" || s == "voucher" ||
+      s == "invoice" || s == "18" || s == "19" || s == "20" || s == "21" ||
+      s == "22" || s == "23" || s == "24") {
+    out = PreprocessMode::Auto;
+    return true;
+  }
   // Backward-compatibility aliases for removed 16-scene topology keys: route to Auto.
   if (s == "wide" || s == "ultra_wide" || s == "long" || s == "ultra_long" ||
       s == "multipage" || s == "dense" || s == "high_density" || s == "merged" ||
@@ -189,6 +205,7 @@ struct EnhanceOptions {
   bool refineLowConf = false;   // sharpen + bicubic re-recognition for low-confidence (< 0.85) boxes
   bool colorRules = false;      // detect colored / low-contrast table grid lines
   bool removeWatermark = false; // erase large translucent watermarks before recognition
+  bool denoiseSharpen = false;  // speckle denoise + faded-ink boost + blur sharpen for low-quality captures
   // Automatic whole-page rotation (0/90/180/270) before the self pipeline. On by default
   // but strongly guarded: upright pages are detected as 0 and are left byte-for-byte
   // unchanged, so Golden parity holds. Kept OUT of any() so it never triggers the
@@ -200,18 +217,19 @@ struct EnhanceOptions {
 
   bool any() const {
     return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules ||
-           removeWatermark;
+           removeWatermark || denoiseSharpen;
   }
   bool hasActiveModeOrFlags() const {
     return mode != PreprocessMode::Manual || any();
   }
   bool all() const {
     return cropMargins && invertDarkMode && deskew && refineLowConf && colorRules &&
-           removeWatermark;
+           removeWatermark && denoiseSharpen;
   }
   int enabledCount() const {
     return (cropMargins ? 1 : 0) + (invertDarkMode ? 1 : 0) + (deskew ? 1 : 0) +
-           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0) + (removeWatermark ? 1 : 0);
+           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0) + (removeWatermark ? 1 : 0) +
+           (denoiseSharpen ? 1 : 0);
   }
   static EnhanceOptions allEnabled() {
     EnhanceOptions o;
@@ -221,6 +239,7 @@ struct EnhanceOptions {
     o.refineLowConf = true;
     o.colorRules = true;
     o.removeWatermark = true;
+    o.denoiseSharpen = true;
     o.mode = PreprocessMode::Manual;
     return o;
   }
@@ -246,6 +265,12 @@ struct EnhanceOptions {
         o.cropMargins = true;
         o.invertDarkMode = true;
         o.colorRules = true;
+        o.refineLowConf = true;
+        break;
+      case PreprocessMode::LowQuality:
+        o.cropMargins = true;
+        o.deskew = true;
+        o.denoiseSharpen = true;
         o.refineLowConf = true;
         break;
       case PreprocessMode::Auto:

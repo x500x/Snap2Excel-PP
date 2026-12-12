@@ -25,9 +25,14 @@ struct PreprocessOptions {
   bool removeWatermark = true;
   bool removeRedStamp = false;
   bool normalizeScan = false;
+  bool denoiseSpeckle = false;
+  bool boostFadedInk = false;
+  bool sharpenBlurry = false;
+  bool stripWindowChrome = false;
   bool any() const {
     return cropMargins || invertDarkMode || deskew || removeWatermark ||
-           removeRedStamp || normalizeScan;
+           removeRedStamp || normalizeScan || denoiseSpeckle || boostFadedInk ||
+           sharpenBlurry || stripWindowChrome;
   }
 };
 
@@ -45,6 +50,12 @@ struct PreprocessDetectionResult {
   bool hasWatermark = false;
   bool hasRedStamp = false;
   bool hasColorRules = false;
+  bool hasSpeckleNoise = false;
+  bool hasFadedInk = false;
+  bool hasBlur = false;
+  bool hasWindowChrome = false;
+  int inkFloorP02 = 0;
+  double sharpnessRatio = 1.0;
   std::string modeKey;
   std::string modeNameZh;
   std::string reasonZh;
@@ -57,6 +68,10 @@ struct PreprocessInfo {
   bool watermarkRemoved = false;
   bool redStampRemoved = false;
   bool scanNormalized = false;
+  bool speckleDenoised = false;
+  bool fadedInkBoosted = false;
+  bool blurSharpened = false;
+  bool windowChromeStripped = false;
   double deskewAngleDeg = 0.0;
   int cropX = 0;
   int cropY = 0;
@@ -487,6 +502,25 @@ inline cv::Mat maybeRemoveRedStamp(const cv::Mat& bgr, PreprocessInfo* info) {
     }
   }
   if (redTotal < 400) return bgr;
+
+  // Exclude straight horizontal/vertical red-brown table borders (e.g. VAT invoices) so
+  // invoice frames are never mistaken for circular official seals.
+  {
+    const int hk = std::max(36, w / 10);
+    const int vk = std::max(36, h / 8);
+    cv::Mat redH, redV;
+    cv::morphologyEx(redMask, redH, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+    cv::morphologyEx(redMask, redV, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+    cv::Mat redBorders;
+    cv::bitwise_or(redH, redV, redBorders);
+    if (cv::countNonZero(redBorders) > 0) {
+      cv::dilate(redBorders, redBorders, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+      redMask.setTo(0, redBorders);
+      if (cv::countNonZero(redMask) < 400) return bgr;
+    }
+  }
 
   cv::Mat gray, dark;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
@@ -1248,6 +1282,23 @@ inline bool probeRedStampFast(const cv::Mat& smallBgr) {
   }
   if (redTotal < 120) return false;
 
+  // Subtract straight horizontal/vertical red-brown invoice borders before stamp clustering.
+  {
+    const int hk = std::max(24, w / 10);
+    const int vk = std::max(24, h / 8);
+    cv::Mat redH, redV, redBorders;
+    cv::morphologyEx(redMask, redH, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+    cv::morphologyEx(redMask, redV, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+    cv::bitwise_or(redH, redV, redBorders);
+    if (cv::countNonZero(redBorders) > 0) {
+      cv::dilate(redBorders, redBorders, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+      redMask.setTo(0, redBorders);
+      if (cv::countNonZero(redMask) < 120) return false;
+    }
+  }
+
   cv::Mat closed;
   cv::morphologyEx(redMask, closed, cv::MORPH_CLOSE,
                    cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(9, 9)));
@@ -1404,6 +1455,250 @@ inline bool probeColorTableFast(const cv::Mat& smallBgr) {
   return (cv::countNonZero(hline) + cv::countNonZero(vline)) >= std::max(120, (w + h) / 4);
 }
 
+
+// Strips a dark top browser/PDF-viewer window toolbar strip (e.g. 20..64 px dark bar
+// above a bright document body) so layout & table detectors focus on the document itself.
+inline int detectTopWindowChromeHeight(const cv::Mat& bgr) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 180 || w < 240) return 0;
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  // Skip any uniform light outer padding above the window frame (up to 40 px).
+  int yStart = 0;
+  const int maxPad = std::min(40, h / 8);
+  while (yStart < maxPad) {
+    const uchar* rp = gray.ptr<uchar>(yStart);
+    int darkPx = 0;
+    for (int x = 0; x < w; x += 2) {
+      if (rp[x] < 95) ++darkPx;
+    }
+    if (darkPx * 2 >= (w * 75) / 100) break;
+    ++yStart;
+  }
+  if (yStart >= maxPad) return 0;
+
+  // Measure contiguous dark toolbar band starting at yStart.
+  const int maxBar = std::min(72, h / 5);
+  int yEnd = yStart;
+  while (yEnd < std::min(h, yStart + maxBar)) {
+    const uchar* rp = gray.ptr<uchar>(yEnd);
+    int darkPx = 0;
+    for (int x = 0; x < w; x += 2) {
+      if (rp[x] < 105) ++darkPx;
+    }
+    if (darkPx * 2 < (w * 68) / 100) break;
+    ++yEnd;
+  }
+  const int barH = yEnd - yStart;
+  if (barH < 18 || barH > maxBar) return 0;
+
+  // Confirm bright document body immediately below the toolbar.
+  const int checkY0 = std::min(h - 1, yEnd + 4);
+  const int checkY1 = std::min(h, yEnd + 44);
+  if (checkY1 - checkY0 < 16) return 0;
+  long long sumLum = 0;
+  int cnt = 0;
+  for (int y = checkY0; y < checkY1; y += 2) {
+    const uchar* rp = gray.ptr<uchar>(y);
+    for (int x = w / 10; x < (w * 9) / 10; x += 4) {
+      sumLum += rp[x];
+      ++cnt;
+    }
+  }
+  if (cnt == 0 || (sumLum / cnt) < 185) return 0;
+  return yEnd;
+}
+
+inline cv::Mat maybeStripWindowChrome(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int cutY = detectTopWindowChromeHeight(bgr);
+  if (cutY <= 0 || bgr.rows - cutY < 100) return bgr;
+  if (info) {
+    info->windowChromeStripped = true;
+    info->cropY += cutY;
+  }
+  return bgr(cv::Rect(0, cutY, bgr.cols, bgr.rows - cutY)).clone();
+}
+
+// Measures isolated salt-and-pepper / photocopy impulse noise fraction.
+// Clean digital screenshots yield ~0.0; noisy photocopies yield >= 0.0012.
+inline double probeSpeckleNoiseRatio(const cv::Mat& gray) {
+  const int h = gray.rows, w = gray.cols;
+  if (h < 80 || w < 80) return 0.0;
+  cv::Mat med;
+  cv::medianBlur(gray, med, 3);
+  int impulse = 0;
+  int total = 0;
+  for (int y = 1; y < h - 1; ++y) {
+    const uchar* gPrev = gray.ptr<uchar>(y - 1);
+    const uchar* gCur = gray.ptr<uchar>(y);
+    const uchar* gNext = gray.ptr<uchar>(y + 1);
+    const uchar* mCur = med.ptr<uchar>(y);
+    for (int x = 1; x < w - 1; ++x) {
+      ++total;
+      const int mv = mCur[x];
+      if (std::abs((int)gCur[x] - mv) < 52) continue;
+      // Require >= 6 of 8 neighbors to agree with local median so glyph strokes are excluded.
+      int agree = 0;
+      if (std::abs((int)gPrev[x - 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gPrev[x] - mv) <= 22) ++agree;
+      if (std::abs((int)gPrev[x + 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gCur[x - 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gCur[x + 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gNext[x - 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gNext[x] - mv) <= 22) ++agree;
+      if (std::abs((int)gNext[x + 1] - mv) <= 22) ++agree;
+      if (agree >= 6) ++impulse;
+    }
+  }
+  return total > 0 ? (double)impulse / (double)total : 0.0;
+}
+
+// Selective impulse denoiser: replaces ONLY isolated salt-and-pepper pixels with their
+// 3x3 median, leaving real character strokes and 1-px table rules untouched.
+inline cv::Mat maybeDenoiseSpeckle(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 80 || w < 80) return bgr;
+  cv::Mat gray, medG;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::medianBlur(gray, medG, 3);
+
+  cv::Mat mask = cv::Mat::zeros(h, w, CV_8U);
+  int impulse = 0;
+  for (int y = 1; y < h - 1; ++y) {
+    const uchar* gPrev = gray.ptr<uchar>(y - 1);
+    const uchar* gCur = gray.ptr<uchar>(y);
+    const uchar* gNext = gray.ptr<uchar>(y + 1);
+    const uchar* mCur = medG.ptr<uchar>(y);
+    uchar* mp = mask.ptr<uchar>(y);
+    for (int x = 1; x < w - 1; ++x) {
+      const int mv = mCur[x];
+      if (std::abs((int)gCur[x] - mv) < 52) continue;
+      int agree = 0;
+      if (std::abs((int)gPrev[x - 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gPrev[x] - mv) <= 22) ++agree;
+      if (std::abs((int)gPrev[x + 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gCur[x - 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gCur[x + 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gNext[x - 1] - mv) <= 22) ++agree;
+      if (std::abs((int)gNext[x] - mv) <= 22) ++agree;
+      if (std::abs((int)gNext[x + 1] - mv) <= 22) ++agree;
+      if (agree >= 6) {
+        mp[x] = 255;
+        ++impulse;
+      }
+    }
+  }
+  const double ratio = (double)impulse / (double)std::max(1, (h - 2) * (w - 2));
+  if (ratio < 0.0012 || ratio > 0.08) return bgr;
+
+  cv::Mat medBgr;
+  cv::medianBlur(bgr, medBgr, 3);
+  cv::Mat out = bgr.clone();
+  medBgr.copyTo(out, mask);
+  if (info) info->speckleDenoised = true;
+  return out;
+}
+
+// Detects faded thermal receipts / low-contrast dot-matrix prints where paper is bright
+// (p90 >= 205) yet even the darkest 2% of ink pixels stay washed-out gray (p02 >= 72).
+inline bool probeFadedInkFast(const cv::Mat& gray, int* outP02 = nullptr, int* outP90 = nullptr) {
+  const int h = gray.rows, w = gray.cols;
+  if (h < 80 || w < 80) return false;
+  const int stepY = std::max(1, h / 128);
+  const int stepX = std::max(1, w / 128);
+  std::vector<uchar> samples;
+  samples.reserve(128 * 128);
+  for (int y = 0; y < h; y += stepY) {
+    const uchar* p = gray.ptr<uchar>(y);
+    for (int x = 0; x < w; x += stepX) samples.push_back(p[x]);
+  }
+  if (samples.size() < 128) return false;
+  const size_t i02 = (samples.size() * 2) / 100;
+  const size_t i90 = (samples.size() * 90) / 100;
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i90, samples.end());
+  const int p90 = (int)samples[i90];
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i02,
+                   samples.begin() + (std::ptrdiff_t)i90);
+  const int p02 = (int)samples[i02];
+  if (outP02) *outP02 = p02;
+  if (outP90) *outP90 = p90;
+  return p90 >= 205 && p02 >= 72 && (p90 - p02) >= 25 && (p90 - p02) <= 165;
+}
+
+inline cv::Mat maybeBoostFadedInk(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 80 || w < 80) return bgr;
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  int p02 = 0, p90 = 255;
+  if (!probeFadedInkFast(gray, &p02, &p90)) return bgr;
+
+  const double lo = (double)std::max(0, p02 - 8);
+  const double hi = (double)std::min(255, p90 + 4);
+  const double span = std::max(24.0, hi - lo);
+  const double gain = 255.0 / span;
+
+  cv::Mat out(h, w, CV_8UC3);
+  for (int y = 0; y < h; ++y) {
+    const uchar* src = bgr.ptr<uchar>(y);
+    uchar* dst = out.ptr<uchar>(y);
+    for (int x = 0; x < w * 3; ++x) {
+      const int v = (int)std::lround(((double)src[x] - lo) * gain);
+      dst[x] = (uchar)std::clamp(v, 0, 255);
+    }
+  }
+  if (info) info->fadedInkBoosted = true;
+  return out;
+}
+
+// Scale- and density-invariant edge sharpness metric: ratio of mean |Laplacian| to mean
+// |Sobel| across strong edge pixels. Crisp digital text scores ~1.25..2.0+; defocused,
+// motion-blurred, or heavily downscaled/upscaled JPEG captures drop below ~0.78.
+inline double probeEdgeSharpnessRatio(const cv::Mat& gray) {
+  const int h = gray.rows, w = gray.cols;
+  if (h < 80 || w < 80) return 1.5;
+  cv::Mat gx, gy, lap;
+  cv::Sobel(gray, gx, CV_32F, 1, 0, 3);
+  cv::Sobel(gray, gy, CV_32F, 0, 1, 3);
+  cv::Laplacian(gray, lap, CV_32F, 3);
+
+  double sumGrad = 0.0;
+  double sumLap = 0.0;
+  int edgeCount = 0;
+  for (int y = 2; y < h - 2; y += 2) {
+    const float* px = gx.ptr<float>(y);
+    const float* py = gy.ptr<float>(y);
+    const float* pl = lap.ptr<float>(y);
+    for (int x = 2; x < w - 2; x += 2) {
+      const float g = std::fabs(px[x]) + std::fabs(py[x]);
+      if (g >= 60.0f) {
+        sumGrad += (double)g;
+        sumLap += (double)std::fabs(pl[x]);
+        ++edgeCount;
+      }
+    }
+  }
+  if (edgeCount < 80) return 1.5;
+  // Normalize Sobel (scale ~4x) vs Laplacian (scale ~4x) directly.
+  return sumLap / std::max(1.0, sumGrad);
+}
+
+inline cv::Mat maybeSharpenBlurry(const cv::Mat& bgr, PreprocessInfo* info) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 80 || w < 80) return bgr;
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  const double ratio = probeEdgeSharpnessRatio(gray);
+  if (ratio >= 0.78) return bgr;
+
+  cv::Mat blur, out;
+  cv::GaussianBlur(bgr, blur, cv::Size(0, 0), 1.15);
+  cv::addWeighted(bgr, 1.45, blur, -0.45, 0.0, out);
+  if (info) info->blurSharpened = true;
+  return out;
+}
+
 inline std::string formatDeg1(double deg) {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%.1f", std::fabs(deg));
@@ -1429,10 +1724,11 @@ inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
       res.reasonZh = "跳过 OpenCV 像素改写与 CV 格线强接管，仅做低置信度 OCR 二次精识";
       break;
     case PreprocessMode::ScanPhoto:
-      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage};
+      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage,
+                           !isPdfPage, !isPdfPage, !isPdfPage, false};
       res.enableRefineLowConf = true;
       res.enableColorRules = false;
-      res.reasonZh = "扫描/拍照增强：去留白 + 倾斜校正 + 阴影匀光 + 低置信度精识";
+      res.reasonZh = "扫描/拍照增强：去留白 + 倾斜校正 + 阴影匀光 + 低质去噪锐化 + 低置信度精识";
       break;
     case PreprocessMode::Interference:
       res.preprocessOpt = {!isPdfPage, false, false, true, true, false};
@@ -1445,6 +1741,13 @@ inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
       res.enableRefineLowConf = true;
       res.enableColorRules = true;
       res.reasonZh = "深色/彩底增强：深色反色 + 彩色格线感知 + 低置信度精识";
+      break;
+    case PreprocessMode::LowQuality:
+      res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage,
+                           true, true, true, false};
+      res.enableRefineLowConf = true;
+      res.enableColorRules = false;
+      res.reasonZh = "低质/模糊/褪色增强：去噪点 + 褪色提对比 + 模糊锐化 + 阴影匀光 + 低置信度精识";
       break;
     case PreprocessMode::Auto:
     case PreprocessMode::Manual:
@@ -1558,17 +1861,32 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
     res.hasColorRules = !res.hasRedStamp && preprocess_detail::probeColorTableFast(smallBgr);
   }
 
-  // 4. Conservative neutral-paper illumination normalization gate (avoids washing out clean tables).
+  // 4. Conservative neutral-paper illumination normalization & low-quality imaging gates.
   const bool needNormalizeScan =
       !isPdfPage && !res.hasDarkBackground &&
       ((bgRange >= 34) || (bgRange >= 24 && p85 < 232));
 
-  res.preprocessOpt.cropMargins = res.hasWideMargins;
+  if (!isPdfPage && !res.hasDarkBackground) {
+    res.hasWindowChrome = preprocess_detail::detectTopWindowChromeHeight(bgr) > 0;
+    const double speckleRatio = preprocess_detail::probeSpeckleNoiseRatio(gray);
+    res.hasSpeckleNoise = (speckleRatio >= 0.0012 && speckleRatio <= 0.08);
+    int p02 = 0, p90 = 255;
+    res.hasFadedInk = preprocess_detail::probeFadedInkFast(gray, &p02, &p90);
+    res.inkFloorP02 = p02;
+    res.sharpnessRatio = preprocess_detail::probeEdgeSharpnessRatio(gray);
+    res.hasBlur = (res.sharpnessRatio < 0.78);
+  }
+
+  res.preprocessOpt.stripWindowChrome = res.hasWindowChrome;
+  res.preprocessOpt.cropMargins = res.hasWideMargins || res.hasWindowChrome;
   res.preprocessOpt.invertDarkMode = res.hasDarkBackground;
   res.preprocessOpt.deskew = needDeskew;
   res.preprocessOpt.removeWatermark = res.hasWatermark;
   res.preprocessOpt.removeRedStamp = res.hasRedStamp;
   res.preprocessOpt.normalizeScan = needNormalizeScan;
+  res.preprocessOpt.denoiseSpeckle = res.hasSpeckleNoise;
+  res.preprocessOpt.boostFadedInk = res.hasFadedInk;
+  res.preprocessOpt.sharpenBlurry = res.hasBlur;
   res.enableColorRules = res.hasColorRules || res.hasDarkBackground;
   res.enableRefineLowConf = true;
   res.gridSensitivity = GridSensitivity::Auto;
@@ -1578,12 +1896,16 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
     if (!res.reasonZh.empty()) res.reasonZh += " + ";
     res.reasonZh += part;
   };
+  if (res.hasWindowChrome) appendReason("去窗口工具栏");
   if (res.hasWideMargins) appendReason("裁剪宽留白");
   if (res.hasDarkBackground) appendReason("深色反色");
   if (needDeskew) appendReason("倾斜校正(" + preprocess_detail::formatDeg1(absSkew) + "°)");
   if (res.hasWatermark) appendReason("去水印");
   if (res.hasRedStamp) appendReason("去红章");
   if (needNormalizeScan) appendReason("阴影匀光");
+  if (res.hasSpeckleNoise) appendReason("去复印噪点");
+  if (res.hasFadedInk) appendReason("褪色对比增强");
+  if (res.hasBlur) appendReason("模糊锐化");
 
   if (!res.preprocessOpt.any()) {
     res.modeNameZh = "原图直出（模型优先）";
@@ -1601,12 +1923,16 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
   if (info) *info = PreprocessInfo{};
   if (bgr.empty() || bgr.type() != CV_8UC3 || !opt.any()) return bgr;
   cv::Mat cur = bgr;
+  if (opt.stripWindowChrome) cur = preprocess_detail::maybeStripWindowChrome(cur, info);
   if (opt.cropMargins) cur = preprocess_detail::autoCropSolidMargins(cur, info);
   if (opt.invertDarkMode) cur = preprocess_detail::maybeInvertDarkMode(cur, info);
   if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, info);
   if (opt.removeWatermark) cur = preprocess_detail::maybeRemoveWatermark(cur, info);
   if (opt.removeRedStamp) cur = preprocess_detail::maybeRemoveRedStamp(cur, info);
   if (opt.normalizeScan) cur = preprocess_detail::maybeNormalizeScannedPage(cur, info);
+  if (opt.denoiseSpeckle) cur = preprocess_detail::maybeDenoiseSpeckle(cur, info);
+  if (opt.boostFadedInk) cur = preprocess_detail::maybeBoostFadedInk(cur, info);
+  if (opt.sharpenBlurry) cur = preprocess_detail::maybeSharpenBlurry(cur, info);
   return cur;
 }
 

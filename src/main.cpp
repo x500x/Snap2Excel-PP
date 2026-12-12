@@ -79,6 +79,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-refine") a.enhance.refineLowConf = true;
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
+    else if (s == "--enhance-low-quality") a.enhance.denoiseSharpen = true;
     else if (s == "--preprocess-mode" && i + 1 < argc) a.preprocessMode = argv[++i];
     else if (s == "--auto-orient") a.enhance.autoOrient = true;
     else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
@@ -221,9 +222,9 @@ int main(int argc, char** argv) {
                  "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
                  "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
                  "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
-                 "[--preprocess-mode auto|raw|scan|interference|dark|manual] "
+                 "[--preprocess-mode auto|raw|scan|interference|dark|low_quality|manual] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
-                 "--enhance-refine --enhance-color-rules --enhance-watermark] "
+                 "--enhance-refine --enhance-color-rules --enhance-watermark --enhance-low-quality] "
                  "[--auto-orient | --no-auto-orient] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
                  "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download]\n");
@@ -251,7 +252,7 @@ int main(int argc, char** argv) {
     tr::PreprocessMode pm = tr::PreprocessMode::Manual;
     if (!tr::parsePreprocessMode(args.preprocessMode, pm)) {
       std::fprintf(stderr,
-                   "--preprocess-mode 只能取 auto（智能自适应）、raw（原图直出）、scan（扫描/拍照）、interference（去水印/红章）、dark（深色/彩底）或 manual（自定义）\n");
+                   "--preprocess-mode 只能取 auto（智能自适应）、raw（原图直出）、scan（扫描/拍照）、interference（去水印/红章）、dark（深色/彩底）、low_quality（低质/模糊/褪色）或 manual（自定义）\n");
       return 2;
     }
     if (pm == tr::PreprocessMode::Manual || pm == tr::PreprocessMode::Auto) {
