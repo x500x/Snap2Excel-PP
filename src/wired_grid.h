@@ -2067,8 +2067,12 @@ inline bool mergePhantomSplitWiredRows(const cv::Mat& bgr, const std::vector<Ocr
     if (minBand[(size_t)(r + 1)] != maxBand[(size_t)(r + 1)]) continue;
     if (minBand[(size_t)r] != minBand[(size_t)(r + 1)]) continue;
 
-    // Require compatible single-row span topology (no cross-row rowspan).
+    // Require compatible single-row span topology (no cross-row rowspan), OR allow
+    // collapsing two phantom-split rows whose OCR boxes lie on the exact same single
+    // visual horizontal line with strictly complementary (disjoint) populated columns
+    // and spans completely internal to {r, r+1}.
     bool spanOk = true;
+    bool internalSpansOnly = true;
     for (int c = 0; c < C; ++c) {
       const CellSpan& s0 = res->spans[(size_t)r][(size_t)c];
       const CellSpan& s1 = res->spans[(size_t)(r + 1)][(size_t)c];
@@ -2076,10 +2080,28 @@ inline bool mergePhantomSplitWiredRows(const cv::Mat& bgr, const std::vector<Ocr
           s1.rowspan > 1 || (s1.anchorRow >= 0 && s1.anchorRow != r + 1) ||
           s0.colspan != s1.colspan || s0.anchorCol != s1.anchorCol) {
         spanOk = false;
-        break;
+      }
+      if ((s0.anchorRow >= 0 && s0.anchorRow < r) ||
+          (s1.anchorRow >= 0 && s1.anchorRow < r) ||
+          s0.rowspan > 2 || s1.rowspan > 1) {
+        internalSpansOnly = false;
       }
     }
-    if (!spanOk) continue;
+    int ne0 = 0, ne1 = 0, bothNe = 0;
+    for (int c = 0; c < C; ++c) {
+      const bool a = !res->grid[(size_t)r][(size_t)c].empty();
+      const bool b = !res->grid[(size_t)(r + 1)][(size_t)c].empty();
+      if (a) ++ne0;
+      if (b) ++ne1;
+      if (a && b) ++bothNe;
+    }
+    const double yOverlap =
+        std::min(rowMaxY[(size_t)r], rowMaxY[(size_t)(r + 1)]) -
+        std::max(rowMinY[(size_t)r], rowMinY[(size_t)(r + 1)]);
+    const bool sameBaselineComplementary =
+        !spanOk && internalSpansOnly && bothNe == 0 && ne0 >= 1 && ne1 >= 1 &&
+        yOverlap >= medH * 0.45;
+    if (!spanOk && !sameBaselineComplementary) continue;
 
     // Require no partial horizontal rule between row r and row r+1.
     const int yLo = std::clamp((int)std::floor(rowMaxY[(size_t)r]) - 1, 0, h - 1);
@@ -2096,24 +2118,26 @@ inline bool mergePhantomSplitWiredRows(const cv::Mat& bgr, const std::vector<Ocr
 
     // Do not merge two dense independent data rows (both populated across >=50% of columns
     // with >=2 overlapping non-empty columns); a genuine wrapped continuation row is sparse.
-    int ne0 = 0, ne1 = 0, bothNe = 0;
-    for (int c = 0; c < C; ++c) {
-      const bool a = !res->grid[(size_t)r][(size_t)c].empty();
-      const bool b = !res->grid[(size_t)(r + 1)][(size_t)c].empty();
-      if (a) ++ne0;
-      if (b) ++ne1;
-      if (a && b) ++bothNe;
-    }
     if (ne0 * 2 >= C && ne1 * 2 >= C && bothNe >= std::min(2, C)) continue;
 
     // Merge row r+1 into row r.
-    for (int c = 0; c < C; ++c) {
-      if (res->spans[(size_t)r][(size_t)c].anchorRow >= 0 ||
-          res->spans[(size_t)r][(size_t)c].anchorCol >= 0) {
-        continue;
+    if (sameBaselineComplementary) {
+      for (int c = 0; c < C; ++c) {
+        if (res->grid[(size_t)r][(size_t)c].empty() &&
+            !res->grid[(size_t)(r + 1)][(size_t)c].empty()) {
+          res->grid[(size_t)r][(size_t)c] = res->grid[(size_t)(r + 1)][(size_t)c];
+        }
+        res->spans[(size_t)r][(size_t)c] = CellSpan{};
       }
-      res->grid[(size_t)r][(size_t)c] =
-          joinCellText(res->grid[(size_t)r][(size_t)c], res->grid[(size_t)(r + 1)][(size_t)c]);
+    } else {
+      for (int c = 0; c < C; ++c) {
+        if (res->spans[(size_t)r][(size_t)c].anchorRow >= 0 ||
+            res->spans[(size_t)r][(size_t)c].anchorCol >= 0) {
+          continue;
+        }
+        res->grid[(size_t)r][(size_t)c] =
+            joinCellText(res->grid[(size_t)r][(size_t)c], res->grid[(size_t)(r + 1)][(size_t)c]);
+      }
     }
     res->grid.erase(res->grid.begin() + (r + 1));
     res->spans.erase(res->spans.begin() + (r + 1));

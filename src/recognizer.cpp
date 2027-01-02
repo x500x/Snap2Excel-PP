@@ -4641,18 +4641,113 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       }
       const bool hasPageDistractor =
           (distractorFrac >= 0.02) || (outsideTextCount >= 2 && distractorFrac >= 0.01);
+      bool outsideHasMissedWiredTable = false;
+      if (!hasPageDistractor && frac < 0.55) {
+        // Guard against PP-DocLayoutV4 detecting only one sub-table (e.g. the bottom
+        // continuation page of a 2-page statement) while missing a larger wired table
+        // above or below it: probe for >= 4 distinct thin horizontal gridlines strictly
+        // on one side (above `b` or below `b`). Requiring bright cell flanks at y-4 and
+        // y+4 rejects solid dark PDF/browser window bars and desk shadows, while requiring
+        // >= 4 rules on one side rejects 1-2 card-frame borders above/below an embedded table.
+        cv::Mat pGray;
+        cv::cvtColor(pageBgr, pGray, cv::COLOR_BGR2GRAY);
+        const int by0 = std::clamp((int)std::floor(b.y1) - 8, 0, pageBgr.rows);
+        const int by1 = std::clamp((int)std::ceil(b.y2) + 8, 0, pageBgr.rows);
+        const int minRowPx = std::max(80, (int)(pageBgr.cols * 0.45));
+        int aboveCount = 0, belowCount = 0;
+        int lastAboveY = -100, lastBelowY = -100;
+        for (int y = 4; y + 4 < pageBgr.rows; ++y) {
+          if (y >= by0 && y <= by1) continue;
+          const bool isAbove = (y < by0);
+          if (isAbove && y - lastAboveY < 12) continue;
+          if (!isAbove && y - lastBelowY < 12) continue;
+          const uchar* gp = pGray.ptr<uchar>(y);
+          const uchar* gpUp = pGray.ptr<uchar>(y - 4);
+          const uchar* gpDn = pGray.ptr<uchar>(y + 4);
+          int linePx = 0;
+          for (int x = 0; x < pageBgr.cols; ++x) {
+            const int v = (int)gp[x];
+            const int up = (int)gpUp[x];
+            const int dn = (int)gpDn[x];
+            if (v < 232 && up >= 215 && dn >= 215 && up >= v + 12 && dn >= v + 12) {
+              ++linePx;
+            }
+          }
+          if (linePx >= minRowPx) {
+            if (isAbove) {
+              ++aboveCount;
+              lastAboveY = y;
+            } else {
+              ++belowCount;
+              lastBelowY = y;
+            }
+            if (aboveCount >= 4 || belowCount >= 4) {
+              outsideHasMissedWiredTable = true;
+              break;
+            }
+          }
+        }
+      }
       const bool highConfCompactTable =
-          (validTables[0].score >= 0.90 && frac < 0.55);
+          (validTables[0].score >= 0.90 && frac < 0.55 && !outsideHasMissedWiredTable);
       if ((frac < 0.65 && hasPageDistractor) || highConfCompactTable) {
+        Box cropBox = b;
+        // Include an immediately-adjacent table_title (or centered light-background
+        // doc_title) sitting right above `b` without widening horizontal crop bounds,
+        // so cropping preserves real table titles while rejecting left-aligned dark
+        // window titlebars and preventing phantom side columns.
+        const double bw = std::max(1.0, b.x2 - b.x1);
+        const double bh = std::max(1.0, b.y2 - b.y1);
+        const double maxTableTitleGap = std::max(90.0, bh * 0.22);
+        const double maxDocTitleGap = std::max(60.0, bh * 0.16);
+        for (const auto& r : allRegions) {
+          const bool isTableTitle = (r.label == "table_title");
+          const bool isDocTitle = (r.label == "doc_title");
+          if (!isTableTitle && !isDocTitle) continue;
+          const double rw = r.box.x2 - r.box.x1;
+          if (rw <= 0.0) continue;
+          const double gapY = b.y1 - r.box.y2;
+          const double maxGap = isTableTitle ? maxTableTitleGap : maxDocTitleGap;
+          if (gapY < -12.0 || gapY > maxGap) continue;
+          const double ovX = std::max(0.0, std::min(b.x2, r.box.x2) - std::max(b.x1, r.box.x1));
+          if (ovX < rw * 0.40) continue;
+          if (isDocTitle) {
+            if (r.box.x1 < b.x1 - bw * 0.06 || r.box.x2 > b.x2 + bw * 0.06) continue;
+            const int rx0 = std::clamp((int)std::floor(r.box.x1), 0, pageBgr.cols - 1);
+            const int ry0 = std::clamp((int)std::floor(r.box.y1), 0, pageBgr.rows - 1);
+            const int rx1 = std::clamp((int)std::ceil(r.box.x2), rx0 + 1, pageBgr.cols);
+            const int ry1 = std::clamp((int)std::ceil(r.box.y2), ry0 + 1, pageBgr.rows);
+            const cv::Scalar mBgr = cv::mean(pageBgr(cv::Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)));
+            const double meanLum = 0.114 * mBgr[0] + 0.587 * mBgr[1] + 0.299 * mBgr[2];
+            if (meanLum < 120.0) continue;  // reject dark PDF/browser window titlebars
+          }
+          bool blockedByBodyText = false;
+          for (const auto& mid : allRegions) {
+            if (mid.label != "text") continue;
+            const double midH = mid.box.y2 - mid.box.y1;
+            if (mid.box.y1 >= r.box.y2 - 4.0 && mid.box.y2 <= b.y1 + 4.0 && midH > 45.0) {
+              blockedByBodyText = true;
+              break;
+            }
+          }
+          if (!blockedByBodyText) {
+            cropBox.y1 = std::min(cropBox.y1, r.box.y1);
+          }
+        }
         TR_LOG_INFO("layout",
-                    "detected 1 table area=%.3f score=%.3f (distractor=%d compact=%d) -> cropping",
-                    frac, validTables[0].score, (int)hasPageDistractor, (int)highConfCompactTable);
+                    "detected 1 table area=%.3f score=%.3f (distractor=%d compact=%d titleExt=%d) -> cropping",
+                    frac, validTables[0].score, (int)hasPageDistractor, (int)highConfCompactTable,
+                    cropBox.y1 < b.y1 - 1.0 ? 1 : 0);
         cv::Rect rc;
-        cv::Mat c = cropWithPad(b, 8, &rc);
+        cv::Mat c = cropWithPad(cropBox, 8, &rc);
         if (!c.empty()) {
           layoutCrops.push_back(std::move(c));
           layoutCropRects.push_back(rc);
         }
+      } else if (outsideHasMissedWiredTable) {
+        TR_LOG_INFO("layout",
+                    "rejected compact single-table crop (area=%.3f) due to missed wired rules outside -> keep full image",
+                    frac);
       }
     }
   }
@@ -6190,6 +6285,114 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       }
       if (arrowHits >= 2) {
         result.grid[0] = std::move(cleanedRow);
+        rebuildHtmlFromGrid(result);
+      }
+    }
+
+    // Normalize trailing/leading empty rows & columns before checking outer wrapper bars
+    // so an empty trailing row cannot hide a bottom pagination footer bar.
+    normalizeTableColumns(result);
+
+    // 3) Strip unambiguous browser/web-app window chrome wrapper rows (URL address bar,
+    //    immediately-following breadcrumb/action toolbar, and bottom pagination footer).
+    //    Strictly gated on single/dual-cell full-width bar topology + unambiguous markers
+    //    so genuine data rows are never affected.
+    if (result.grid.size() >= 4 && result.grid[0].size() >= 3) {
+      auto toLowerAscii = [](const std::string& s) {
+        std::string out = s;
+        for (char& ch : out) {
+          if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        }
+        return out;
+      };
+      auto isChromeBarRow = [&](int r, std::string* joinedOut) -> bool {
+        const int curR = (int)result.grid.size();
+        const int curC = (int)result.grid[0].size();
+        if (r < 0 || r >= curR) return false;
+        const bool hasSpans = (int)result.spans.size() == curR;
+        int ne = 0;
+        std::string joined;
+        for (int c = 0; c < curC; ++c) {
+          if (hasSpans && c < (int)result.spans[(size_t)r].size()) {
+            const CellSpan& sp = result.spans[(size_t)r][(size_t)c];
+            if (sp.rowspan > 1 || (sp.anchorRow >= 0 && sp.anchorRow != r)) return false;
+          }
+          const std::string t = trimStr(result.grid[(size_t)r][(size_t)c]);
+          if (!t.empty()) {
+            ++ne;
+            if (!joined.empty()) joined += " ";
+            joined += t;
+          }
+        }
+        if (ne == 0 || ne > 2 || ne * 2 > curC) return false;
+        if (joinedOut) *joinedOut = std::move(joined);
+        return true;
+      };
+      auto eraseRowAt = [&](int idx) {
+        const int curR = (int)result.grid.size();
+        if (idx < 0 || idx >= curR) return;
+        result.grid.erase(result.grid.begin() + idx);
+        if ((int)result.spans.size() == curR) {
+          result.spans.erase(result.spans.begin() + idx);
+          for (int rr = idx; rr < curR - 1; ++rr) {
+            for (auto& sp : result.spans[(size_t)rr]) {
+              if (sp.anchorRow > idx) sp.anchorRow -= 1;
+              else if (sp.anchorRow == idx) sp.anchorRow = -1;
+            }
+          }
+        }
+        if ((int)result.rowPx.size() == curR) {
+          result.rowPx.erase(result.rowPx.begin() + idx);
+        }
+      };
+
+      bool strippedChrome = false;
+      std::string topText;
+      if (result.grid.size() >= 4 && isChromeBarRow(0, &topText)) {
+        const std::string low = toLowerAscii(topText);
+        if (low.find("http://") != std::string::npos ||
+            low.find("https://") != std::string::npos) {
+          eraseRowAt(0);
+          strippedChrome = true;
+          std::string subText;
+          if (result.grid.size() >= 3 && isChromeBarRow(0, &subText)) {
+            int slashes = 0;
+            for (char ch : subText) {
+              if (ch == '/') ++slashes;
+            }
+            const bool hasBreadcrumb = (subText.find(" / ") != std::string::npos) || slashes >= 2;
+            const bool hasActionBtn =
+                subText.find("[\xE5\xAF\xBC\xE5\x87\xBA]") != std::string::npos ||  // [导出]
+                subText.find("[\xE7\xAD\x9B\xE9\x80\x89]") != std::string::npos ||  // [筛选]
+                subText.find("[\xE6\x9F\xA5\xE8\xAF\xA2]") != std::string::npos ||  // [查询]
+                subText.find("[\xE6\x90\x9C\xE7\xB4\xA2]") != std::string::npos ||  // [搜索]
+                subText.find("[\xE6\x96\xB0\xE5\xA2\x9E]") != std::string::npos;    // [新增]
+            if (hasBreadcrumb || hasActionBtn) {
+              eraseRowAt(0);
+            }
+          }
+        }
+      }
+      std::string botText;
+      if (result.grid.size() >= 3 && isChromeBarRow((int)result.grid.size() - 1, &botText)) {
+        const std::string low = toLowerAscii(botText);
+        const bool hasTotalZh =
+            botText.find("\xE5\x85\xB1") != std::string::npos &&  // 共
+            botText.find("\xE6\x9D\xA1") != std::string::npos;    // 条
+        const bool hasPager =
+            low.find("< 1") != std::string::npos || low.find("<1") != std::string::npos ||
+            low.find("1 2") != std::string::npos ||
+            botText.find("\xE4\xB8\x8A\xE4\xB8\x80\xE9\xA1\xB5") != std::string::npos ||  // 上一页
+            botText.find("\xE4\xB8\x8B\xE4\xB8\x80\xE9\xA1\xB5") != std::string::npos;    // 下一页
+        const bool hasTotalEn =
+            low.find("page ") != std::string::npos && low.find(" of ") != std::string::npos &&
+            (low.find('<') != std::string::npos || low.find('>') != std::string::npos);
+        if ((hasTotalZh && hasPager) || hasTotalEn) {
+          eraseRowAt((int)result.grid.size() - 1);
+          strippedChrome = true;
+        }
+      }
+      if (strippedChrome) {
         rebuildHtmlFromGrid(result);
       }
     }

@@ -49,9 +49,14 @@ def main() -> int:
     ap.add_argument("--cli", default=str(resolve_default_cli()))
     ap.add_argument("--models", default=str(ROOT / "models"))
     ap.add_argument("--suite-dir", default=str(ROOT / "verify" / "benchmarks" / "watermark_test"))
+    ap.add_argument("--profile", choices=("auto", "core"), default="auto",
+                    help="auto=shipping default auto + all DL models (no manual flags); core=deterministic 6-model self + --enhance-watermark")
+    ap.add_argument("--enhance-watermark", action="store_true",
+                    help="Explicitly force --enhance-watermark even in auto profile")
     ap.add_argument("--limit", type=int, default=0, help="Optional cap on positive cases (always includes negative controls 27 & 28)")
     ap.add_argument("--min-neg-teds", type=float, default=96.0, help="Minimum TEDS on clean negative controls")
     ap.add_argument("--min-pos-loose", type=float, default=85.0, help="Minimum mean Loose recall on watermarked cases")
+    ap.add_argument("--min-pos-teds", type=float, default=80.0, help="Minimum mean TEDS on watermarked cases")
     args = ap.parse_args()
 
     suite = pathlib.Path(args.suite_dir)
@@ -83,23 +88,34 @@ def main() -> int:
         print("[X] no matched watermark input/ground_truth pairs found", flush=True)
         return 1
 
-    out_root = ROOT / "out" / "verify" / "watermark"
+    out_root = ROOT / "out" / "verify" / f"watermark_{args.profile}"
     gt_xlsx_dir = out_root / "gt_xlsx"
     wm_xlsx_dir = out_root / "wm_xlsx"
     gt_xlsx_dir.mkdir(parents=True, exist_ok=True)
     wm_xlsx_dir.mkdir(parents=True, exist_ok=True)
 
-    base_flags = [
+    core_flags = [
         "--models", str(args.models),
         "--algorithm", "self",
         "--no-dl", "--no-slanext", "--no-layout", "--no-doc-ori", "--no-auto-download",
     ]
+    if args.profile == "auto":
+        run_flags = ["--models", str(args.models), "--algorithm", "auto", "--no-auto-download"]
+        use_enhance = bool(args.enhance_watermark)
+    else:
+        run_flags = list(core_flags)
+        use_enhance = True
 
-    # Cache clean ground_truth .xlsx files so re-runs only infer watermarked inputs
-    missing_gt = [gt for _, gt, _ in pairs if not (gt_xlsx_dir / f"{gt.stem}.xlsx").is_file()]
+    # Regenerate clean ground-truth .xlsx under the same profile whenever missing or older than CLI
+    cli_mtime = cli_path.stat().st_mtime if cli_path.is_file() else 0.0
+    missing_gt = [
+        gt for _, gt, _ in pairs
+        if not (gt_xlsx_dir / f"{gt.stem}.xlsx").is_file()
+        or (gt_xlsx_dir / f"{gt.stem}.xlsx").stat().st_mtime < cli_mtime
+    ]
     if missing_gt:
-        print(f"[watermark] generating {len(missing_gt)} clean ground-truth reference workbook(s)...", flush=True)
-        rc = subprocess.run([str(cli_path), *map(str, missing_gt), *base_flags, "--out-dir", str(gt_xlsx_dir)]).returncode
+        print(f"[watermark:{args.profile}] generating {len(missing_gt)} clean ground-truth reference workbook(s)...", flush=True)
+        rc = subprocess.run([str(cli_path), *map(str, missing_gt), *run_flags, "--out-dir", str(gt_xlsx_dir)]).returncode
         if rc != 0:
             print(f"[X] ground-truth CLI run failed ({rc})", flush=True)
             return 1
@@ -110,12 +126,13 @@ def main() -> int:
             stale.unlink()
 
     t0 = time.perf_counter()
-    print(f"[watermark] running --enhance-watermark on {len(pairs)} sample(s)...", flush=True)
+    extra_wm = ["--enhance-watermark"] if use_enhance else []
+    print(f"[watermark:{args.profile}] running {'--enhance-watermark' if use_enhance else 'out-of-the-box auto'} on {len(pairs)} sample(s)...", flush=True)
     rc = subprocess.run([
         str(cli_path),
         *(str(inp) for inp, _, _ in pairs),
-        *base_flags,
-        "--enhance-watermark",
+        *run_flags,
+        *extra_wm,
         "--out-dir", str(wm_xlsx_dir),
     ]).returncode
     dt = time.perf_counter() - t0
@@ -158,22 +175,28 @@ def main() -> int:
     mean_neg_teds = statistics.mean(neg_teds) if neg_teds else 100.0
     if pos_loose and mean_pos_loose < args.min_pos_loose:
         failures += 1
+    if pos_teds and mean_pos_teds < args.min_pos_teds:
+        failures += 1
 
     report_dir = ROOT / "out" / "verify" / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "watermark_eval.json").write_text(
+    report_name = f"watermark_eval_{args.profile}.json"
+    (report_dir / report_name).write_text(
         json.dumps({
+            "profile": args.profile,
+            "enhance_watermark_flag": use_enhance,
             "elapsed_sec": round(dt, 2),
             "mean_positive_teds": round(mean_pos_teds, 2),
             "mean_positive_loose": round(mean_pos_loose, 2),
             "mean_negative_control_teds": round(mean_neg_teds, 2),
+            "failures": failures,
             "items": items,
         }, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     print(
-        f"[summary:watermark] pos TEDS={mean_pos_teds:.1f}% Loose={mean_pos_loose:.1f}% | "
-        f"neg-ctrl TEDS={mean_neg_teds:.1f}% ({dt:.1f}s)",
+        f"[summary:watermark:{args.profile}] pos TEDS={mean_pos_teds:.1f}% Loose={mean_pos_loose:.1f}% | "
+        f"neg-ctrl TEDS={mean_neg_teds:.1f}% failures={failures} ({dt:.1f}s)",
         flush=True,
     )
     return 0 if failures == 0 else 1

@@ -71,6 +71,7 @@ def prepare_multiscale_gt(repo: Path, seeds: List[str], scales: List[float], gt_
 def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-scale metamorphic stress test")
     parser.add_argument("--cli", default="build/Snap2Excel-PP-cli.exe")
+    parser.add_argument("--algorithm", choices=("auto", "self"), default="auto")
     parser.add_argument("--out-dir", default="out/verify/multiscale")
     parser.add_argument("--scales", default="0.75,0.85,1.0,1.25,1.5")
     parser.add_argument("--batch-size", type=int, default=20)
@@ -78,20 +79,20 @@ def main() -> None:
 
     repo = Path.cwd()
     scales = [float(s.strip()) for s in args.scales.split(",") if s.strip()]
-    out_root = repo / args.out_dir
+    out_root = repo / f"{args.out_dir}_{args.algorithm}"
     gt_root = out_root / "gt"
     infer_dir = out_root / "infer"
     json_out = out_root / "report.json"
 
     prepared = prepare_multiscale_gt(repo, DEFAULT_SEEDS, scales, gt_root)
-    print(f"Prepared {len(prepared)} seed tables x {len(scales)} scales = {len(prepared) * len(scales)} images in {gt_root}")
+    print(f"Prepared {len(prepared)} seed tables x {len(scales)} scales = {len(prepared) * len(scales)} images in {gt_root} (algo={args.algorithm})")
 
     cmd = [
         sys.executable,
         str(repo / "tools" / "verify_accuracy.py"),
         "--cli", str(repo / args.cli),
         "--gt-dir", str(gt_root),
-        "--algorithms", "self",
+        "--algorithms", args.algorithm,
         "--out-dir", str(infer_dir),
         "--metric", "all",
         "--batch-size", str(args.batch_size),
@@ -104,7 +105,7 @@ def main() -> None:
         sys.exit(proc.returncode)
 
     data = json.loads(json_out.read_text(encoding="utf-8"))
-    items = data.get("algorithms", {}).get("self", {}).get("items", [])
+    items = data.get("algorithms", {}).get(args.algorithm, {}).get("items", [])
     by_seed: Dict[str, List[dict]] = {}
     for it in items:
         cat = it.get("category", "")

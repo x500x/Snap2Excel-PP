@@ -2125,8 +2125,64 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
     return true;
   }
 
+  // Adaptive neutral primary-text luminance floor: on normal tables (p0.5 <= 114),
+  // inkShift = 0 (bit-for-bit identical behavior). On washed-out / WeChat-compressed
+  // thin-font tables (p0.5 = 125..175), primary text sits directly in the faint-gray
+  // band while real translucent watermarks remain lighter (205..240); lifting the text
+  // guards by `inkShift` prevents false table-row periodicity AND protects gray digits
+  // during genuine watermark removal.
+  int inkShift = 0;
+  {
+    const int sy = std::max(1, h / 160);
+    const int sx = std::max(1, w / 160);
+    std::vector<uchar> neutLum;
+    neutLum.reserve(160 * 160);
+    for (int y = 0; y < h; y += sy) {
+      const uchar* bp = img.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      for (int x = 0; x < w; x += sx) {
+        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+        if (std::max({b, g, r}) - std::min({b, g, r}) < 36) {
+          neutLum.push_back(gp[x]);
+        }
+      }
+    }
+    if (neutLum.size() >= 256) {
+      const size_t i005 = (neutLum.size() * 5) / 1000;
+      std::nth_element(neutLum.begin(), neutLum.begin() + (std::ptrdiff_t)i005, neutLum.end());
+      if (neutLum[i005] > 114) {
+        inkShift = std::clamp((int)neutLum[i005] - 114, 0, 62);
+      }
+    }
+  }
+  const int darkTextAcThr = (inkShift > 0) ? std::min(206, 138 + inkShift + 22) : 138;
+  const int sampleInkThr = (inkShift > 0) ? std::min(202, 100 + inkShift + 56) : 100;
+  const int verifyInkThr = (inkShift > 0) ? std::min(204, 120 + inkShift + 38) : 120;
+  const int nearInkThr = (inkShift > 0) ? std::min(204, 122 + inkShift + 36) : 122;
+
   cv::Mat guard = guardIn;
   if (guard.empty() || guard.size() != img.size()) guard = buildTextAndGridGuard(img, gray);
+  if (inkShift > 0) {
+    // Low-contrast / washed-out primary text (gray 125..204) escapes buildTextAndGridGuard's
+    // fixed <95 dark-text threshold; protect its strokes + 3px halo in `guard` while leaving
+    // lighter translucent watermarks (215..245) untouched for periodic detection & removal.
+    cv::Mat lcText = cv::Mat::zeros(h, w, CV_8U);
+    for (int y = 0; y < h; ++y) {
+      const uchar* bp = img.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      uchar* dst = lcText.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (gp[x] < darkTextAcThr) {
+          const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+          if (std::max({b, g, r}) - std::min({b, g, r}) < 48) dst[x] = 255;
+        }
+      }
+    }
+    cv::dilate(lcText, lcText, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+    cv::Mat mergedGuard;
+    cv::bitwise_or(guard, lcText, mergedGuard);
+    guard = std::move(mergedGuard);
+  }
   cv::Mat guardDil3, guardDil5;
   cv::dilate(guard, guardDil3, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
   cv::dilate(guard, guardDil5, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
@@ -2201,7 +2257,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
       const uchar* gp = srcGray.ptr<uchar>(ry0 + y) + rx0;
       uchar* dp = darkText.ptr<uchar>(y);
       for (int x = 0; x < rw; ++x) {
-        if (gp[x] < 138) dp[x] = 255;
+        if (gp[x] < darkTextAcThr) dp[x] = 255;
       }
     }
     cv::dilate(darkText, darkText, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(7, 7)));
@@ -3132,7 +3188,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const uchar* gp = s2Gray.ptr<uchar>(y);
           const uchar* gdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
           for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
-            if ((gdp && gdp[x] != 0) || gp[x] < 100) continue;
+            if ((gdp && gdp[x] != 0) || gp[x] < sampleInkThr) continue;
             const int bgLum = ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
             if (bgLum < 155) continue;
             const double n1 = std::floor(a + 0.5);
@@ -3264,7 +3320,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const uchar* gdp = (y < guardDil3.rows) ? guardDil3.ptr<uchar>(y) : nullptr;
           const int sy = std::min(5, (y * 6) / remH);
           for (int x = 0; x < w; x += vStep, a += inv00 * vStep, b += inv10 * vStep) {
-            if ((gdp && gdp[x] != 0) || gp[x] < 120) continue;
+            if ((gdp && gdp[x] != 0) || gp[x] < verifyInkThr) continue;
             const int bgLum = ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
             if (bgLum < 155) continue;
             const double n1 = std::floor(a + 0.5);
@@ -3423,7 +3479,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const uchar* gp = s2Gray.ptr<uchar>(y);
           const uchar* gdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
           for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
-            if ((gdp && gdp[x] != 0) || gp[x] < 108) continue;
+            if ((gdp && gdp[x] != 0) || gp[x] < std::max(108, sampleInkThr)) continue;
             const int bgLum = ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
             if (bgLum < 150) continue;
             const double n1 = std::floor(a + 0.5);
@@ -3688,7 +3744,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
         const uchar* gp = s2Gray.ptr<uchar>(y);
         uchar* dp = nearDarkInk3.ptr<uchar>(y);
         for (int x = 0; x < w; ++x) {
-          if (gp[x] < 122) dp[x] = 255;
+          if (gp[x] < nearInkThr) dp[x] = 255;
         }
       }
       cv::dilate(nearDarkInk3, nearDarkInk3,

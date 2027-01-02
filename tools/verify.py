@@ -5,8 +5,9 @@ Tiers:
   pdf      (~4s)   Electronic PDF native text-layer golden + --doc (.docx) OOXML integrity gate
   golden   (~40s)  [DEFAULT] fast + pdf + deterministic 6-model core OCR cell & merge golden gate
   dl       (~90s)  Shipping default Auto + full auxiliary DL models TEDS / S-TEDS gate
-  bench    (var)   Accuracy / robustness benchmark suites (--suite complex80|ext12|watermark|multiscale|shangmi|edge|docx_scan|docx_public|docx_all)
-  release  (~45s)  fast + golden + PE64 / DELAYLOAD / transitive DLL dependency closure audit
+  realworld (~6m)  fast + golden + real-world long/watermarked tables in BOTH core and shipping auto
+  bench    (var)   Accuracy / robustness suites (default --algorithms auto; --suite complex80|ext12|watermark|multiscale|shangmi|edge|docx_scan|docx_public|docx_all)
+  release  (~10m)  fast + scanned/electronic DOCX + golden (core & dl) + realworld (auto) + PE64 / DELAYLOAD / DLL closure audit
 
 Maintenance:
   python tools/verify.py --clean-out   # Purge out/verify/* without touching NTFS Junctions or dataset caches
@@ -115,7 +116,7 @@ def main() -> int:
     ap.add_argument("--models", default=str(ROOT / "models"))
     ap.add_argument("--build-dir", default="build", help="Target folder for --tier release bundle audit")
     ap.add_argument("--limit", type=int, default=0, help="Optional sample limit for watermark/docx benchmark")
-    ap.add_argument("--algorithms", default="self", help="Comma-separated algorithms for --tier bench (default: self)")
+    ap.add_argument("--algorithms", default="auto", help="Comma-separated algorithms for --tier bench (default: auto)")
     ap.add_argument("--run-id", default="", help="Optional isolated run ID for QA-01 provenance & non-stale outputs")
     ap.add_argument("--json-out", default="", help="Optional explicit JSON report output path")
     ap.add_argument("--extra-args", default="", help="Optional extra CLI arguments passed to underlying benchmark")
@@ -146,9 +147,12 @@ def main() -> int:
     inc_flags = ["--incremental"] if args.incremental else []
 
     if args.tier in ("golden", "realworld", "release"):
+        docx_cmd = [py, str(ROOT / "tools" / "verify_docx.py"), "--cli", args.cli, "--models", args.models]
+        if args.tier == "release":
+            docx_cmd.append("--include-ocr")
         steps.append((
-            "Full-Page Word (.docx) OOXML Pipeline",
-            [py, str(ROOT / "tools" / "verify_docx.py"), "--cli", args.cli, "--models", args.models],
+            "Full-Page Word (.docx) OOXML Pipeline" + (" (+OCR)" if args.tier == "release" else ""),
+            docx_cmd,
         ))
         steps.append((
             "Core Deterministic Golden Regression (Cells + Merges)",
@@ -157,14 +161,24 @@ def main() -> int:
 
     if args.tier == "realworld":
         steps.append((
-            "Extended Real-World Long-Table & Triage Non-Degradation",
-            [py, str(ROOT / "tools" / "verify_realworld.py"), "--cli", args.cli, "--models", args.models, *inc_flags],
+            "Extended Real-World Long-Table & Triage (core profile)",
+            [py, str(ROOT / "tools" / "verify_realworld.py"), "--profile", "core", "--cli", args.cli, "--models", args.models, *inc_flags],
+        ))
+        steps.append((
+            "Extended Real-World Long-Table & Triage (shipping auto)",
+            [py, str(ROOT / "tools" / "verify_realworld.py"), "--profile", "auto", "--cli", args.cli, "--models", args.models, *inc_flags],
         ))
 
-    if args.tier == "dl":
+    if args.tier in ("dl", "release"):
         steps.append((
             "Full-DL & Auto Router Regression (TEDS / S-TEDS)",
             [py, str(ROOT / "tools" / "verify_golden.py"), "--profile", "dl", "--cli", args.cli, "--models", args.models, *inc_flags],
+        ))
+
+    if args.tier == "release":
+        steps.append((
+            "Extended Real-World Long-Table & Triage (shipping auto)",
+            [py, str(ROOT / "tools" / "verify_realworld.py"), "--profile", "auto", "--cli", args.cli, "--models", args.models, *inc_flags],
         ))
 
     if args.tier == "bench":
@@ -177,15 +191,29 @@ def main() -> int:
             "holdout_pub": ROOT / "verify" / "benchmarks" / "private" / "holdout_public",
             "holdout_synth": ROOT / "verify" / "benchmarks" / "private" / "holdout_synth",
         }
-        if args.suite == "watermark":
-            wm_cmd = [py, str(ROOT / "tools" / "verify_watermark.py"), "--cli", args.cli, "--models", args.models]
+        if args.suite == "shangmi":
+            sm_cmd = [
+                py, str(ROOT / "tools" / "verify_realworld.py"),
+                "--profile", "core" if args.algorithms == "self" else "auto",
+                "--only", "shangmi",
+                "--cli", args.cli,
+                "--models", args.models,
+                *inc_flags,
+            ]
+            if args.json_out:
+                sm_cmd += ["--json-out", args.json_out]
+            steps.append((f"Real-World Shangmi Scrolling Tables (profile={'core' if args.algorithms == 'self' else 'auto'})", sm_cmd))
+        elif args.suite == "watermark":
+            wm_prof = "core" if args.algorithms == "self" else "auto"
+            wm_cmd = [py, str(ROOT / "tools" / "verify_watermark.py"), "--profile", wm_prof, "--cli", args.cli, "--models", args.models]
             if args.limit > 0:
                 wm_cmd += ["--limit", str(args.limit)]
-            steps.append(("Watermark Interference & Negative-Control Benchmark", wm_cmd))
+            steps.append((f"Watermark Interference & Negative-Control ({wm_prof})", wm_cmd))
         elif args.suite == "multiscale":
+            ms_algo = "self" if args.algorithms == "self" else "auto"
             steps.append((
-                "Multi-Scale Metamorphic Cliff Stress Test",
-                [py, str(ROOT / "tools" / "verify_multiscale.py"), "--cli", args.cli],
+                f"Multi-Scale Metamorphic Cliff Stress Test ({ms_algo})",
+                [py, str(ROOT / "tools" / "verify_multiscale.py"), "--cli", args.cli, "--algorithm", ms_algo],
             ))
         elif args.suite in ("docx_scan", "docx_public", "docx_all"):
             sub = args.suite.replace("docx_", "")

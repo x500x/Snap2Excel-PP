@@ -652,6 +652,7 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
   const bool fixesCrossRuleOverSplit =
       neuralEv.crossRuleCellMerges >= 2 && cvEv.crossRuleCellMerges == 0 &&
       cvEv.cols == neuralEv.cols && cvEv.rows >= 2 && cvEv.rows < neuralEv.rows &&
+      cvEv.crammedMultiLineRows <= neuralEv.crammedMultiLineRows &&
       cvEv.energy() <= neuralEv.energy() * 0.60 &&
       cvEv.totalChars >= static_cast<int>(refChars * 0.98) &&
       (neuralEv.matchedOcrBoxes == 0 ||
@@ -664,13 +665,17 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
   // genuine blank rows inside the physical grid are expected, whereas neural structure
   // models collapse columns and scramble spatial order. Allow CV blank rows when neural
   // has severe structural collapse and CV cuts energy >= 40% while unlocking significantly
-  // more populated cells.
+  // more populated cells — but never when CV drops columns and explodes rows (> 1.5x OCR
+  // rows, e.g. horizontal paper-grain texture stripes falsely slicing every row in half).
   const double eCvStruct = eCv - 3.0 * static_cast<double>(cvEv.interiorBlankRows);
   const bool severeSparseWiredRecovery =
       (neuralEv.spatialOrderViolations >= 4 || neuralEv.crossRuleCellMerges >= 4) &&
       eCv < eNeural - 1e-6 &&
       eCvStruct <= eNeural * 0.65 &&
       cvEv.spatialOrderViolations < neuralEv.spatialOrderViolations &&
+      cvEv.cols >= neuralEv.cols &&
+      (cvEv.rows <= std::max(neuralEv.rows + 4, static_cast<int>(ocrRows * 1.5 + 2)) ||
+       cvEv.cols >= neuralEv.cols + 3) &&
       cvEv.nonEmptyCells >= neuralEv.nonEmptyCells + 4;
 
   // Hard fidelity guardrails: never drop significant OCR text or invent interior blank rows.
@@ -820,16 +825,38 @@ inline bool shouldAcceptVlmCandidate(const TableEvidenceReport& selfEv,
 
   const bool isTierA = (tier && std::string(tier) == "tier_a_ocr");
   const double minCharRatio = isTierA ? 0.75 : 0.85;
+  const bool gridFootprintConsistent =
+      std::abs(vlmEv.rows - selfEv.rows) <= std::max(2, selfEv.rows / 3) &&
+      std::abs(vlmEv.cols - selfEv.cols) <= std::max(2, selfEv.cols / 3);
   if (selfEv.totalChars > 0) {
     if (vlmEv.totalChars < static_cast<int>(selfEv.totalChars * minCharRatio)) return false;
+    // On Tier-A severe OCR degradation (blur/low-res where PP-OCR drops >50% of glyphs),
+    // VLM legitimately recovers 1.5x-2.8x as many characters as PP-OCR while matching the
+    // table's row/col footprint. Still cap at 2.8x to reject runaway hallucination loops.
+    const double maxCharMult = (isTierA && gridFootprintConsistent) ? 2.80 : 1.45;
     const int maxAllowedChars =
-        std::max(selfEv.totalChars + 24, static_cast<int>(selfEv.totalChars * 1.45));
+        std::max(selfEv.totalChars + (isTierA ? 120 : 24),
+                 static_cast<int>(selfEv.totalChars * maxCharMult));
     if (vlmEv.totalChars > maxAllowedChars) return false;
   }
 
   if (isTierA) {
-    return vlmEv.spatialOrderViolations <= selfEv.spatialOrderViolations &&
-           vlmEv.blankRowRatio() <= std::max(0.25, selfEv.blankRowRatio() + 0.10);
+    if (vlmEv.blankRowRatio() > std::max(0.25, selfEv.blankRowRatio() + 0.10)) return false;
+    // In Tier-A OCR degradation, PP-OCR itself produced low-confidence garbled tokens
+    // ("EUE", "225", "1") that falsely substring-match wrong VLM cells and inflate
+    // vlmEv.spatialOrderViolations. Accept VLM when it keeps spatial order, or matches
+    // the exact table (rows, cols) with clean cell density & >=95% of self's char count,
+    // or recovers >=1.25x characters with consistent footprint and near-zero blank rows.
+    if (vlmEv.spatialOrderViolations <= selfEv.spatialOrderViolations) return true;
+    const bool exactGridClean =
+        vlmEv.rows == selfEv.rows && vlmEv.cols == selfEv.cols &&
+        vlmEv.blankRowRatio() <= std::max(0.10, selfEv.blankRowRatio()) &&
+        vlmEv.nonEmptyCells >= static_cast<int>(selfEv.nonEmptyCells * 0.85) &&
+        vlmEv.totalChars >= static_cast<int>(selfEv.totalChars * 0.95);
+    return exactGridClean ||
+           (gridFootprintConsistent &&
+            vlmEv.blankRowRatio() <= 0.15 &&
+            vlmEv.totalChars >= static_cast<int>(selfEv.totalChars * 1.25));
   }
 
   // Structural escalation (Tier B / Tier C): VLM must demonstrably reduce defects.
