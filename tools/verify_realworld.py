@@ -53,6 +53,8 @@ def main() -> int:
     ap.add_argument("--cli", default=str(resolve_default_cli()))
     ap.add_argument("--models", default=str(ROOT / "models"))
     ap.add_argument("--manifest", default=str(ROOT / "verify" / "realworld_manifest.json"))
+    ap.add_argument("--profile", choices=("core", "auto"), default="core",
+                    help="core=deterministic manifest base_args; auto=out-of-the-box default auto + full DL models")
     ap.add_argument("--only", nargs="*", default=None, help="Filter by case id substring(s)")
     ap.add_argument("--incremental", action="store_true", help="Reuse up-to-date outputs newer than CLI & input")
     ap.add_argument("--skip-infer", action="store_true", help="Verify existing outputs without running CLI")
@@ -65,8 +67,12 @@ def main() -> int:
         return 1
 
     manifest = json.loads(pathlib.Path(args.manifest).read_text(encoding="utf-8"))
-    base_args: list[str] = list(manifest.get("base_args", []))
-    out_dir = ROOT / "out" / "verify" / "realworld"
+    if args.profile == "auto":
+        base_args: list[str] = ["--algorithm", "auto", "--no-auto-download"]
+        out_dir = ROOT / "out" / "verify" / "realworld_auto"
+    else:
+        base_args = list(manifest.get("base_args", []))
+        out_dir = ROOT / "out" / "verify" / "realworld"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     active_cases: list[dict[str, Any]] = []
@@ -106,7 +112,10 @@ def main() -> int:
             if act.exists():
                 act.unlink()
             extra = list(case.get("extra_args", []))
-            print(f"[run:realworld] {cid} ({inp.name}) ...", flush=True)
+            if args.profile == "auto":
+                # Out-of-the-box user default test: do not force manual --enhance-watermark
+                extra = [x for x in extra if x != "--enhance-watermark"]
+            print(f"[run:realworld:{args.profile}] {cid} ({inp.name}) ...", flush=True)
             t0 = time.perf_counter()
             cmd = [
                 str(cli_path),
@@ -202,10 +211,17 @@ def main() -> int:
 
     report_dir = ROOT / "out" / "verify" / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
-    report_path = pathlib.Path(args.json_out) if args.json_out else (report_dir / "realworld.json")
+    if args.json_out:
+        report_path = pathlib.Path(args.json_out)
+        if not report_path.is_absolute():
+            report_path = (ROOT / report_path).resolve()
+    else:
+        report_path = report_dir / ("realworld_auto.json" if args.profile == "auto" else "realworld.json")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
         json.dumps(
             {
+                "profile": args.profile,
                 "total_cases": len(active_cases),
                 "passed": len(active_cases) - failures,
                 "failed": failures,
@@ -218,9 +234,13 @@ def main() -> int:
         + "\n",
         encoding="utf-8",
     )
+    try:
+        rel_report = report_path.relative_to(ROOT).as_posix()
+    except ValueError:
+        rel_report = str(report_path)
     print(
-        f"[summary:realworld] {len(active_cases) - failures}/{len(active_cases)} case(s) passed, "
-        f"{failures} failed ({total_dt:.1f}s) -> {report_path.relative_to(ROOT).as_posix()}",
+        f"[summary:realworld:{args.profile}] {len(active_cases) - failures}/{len(active_cases)} case(s) passed, "
+        f"{failures} failed ({total_dt:.1f}s) -> {rel_report}",
         flush=True,
     )
     return 0 if failures == 0 else 1

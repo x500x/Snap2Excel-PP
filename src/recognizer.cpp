@@ -4530,12 +4530,21 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // Stage 1: Model-driven layout detection (PP-DocLayoutV4 / PP-DocLayout_plus-L).
   // Splits multi-table pages in neural reading order and trims heavy surrounding
   // margins/photos/prose. Tightly cropped single tables pass through untouched.
+  // Skip on extreme-aspect scrolling captures (e.g. 1657x11857, 1768x10078, 844x10130):
+  // PP-DocLayoutV4 resizes to 800x800 where 10k-px tables collapse to ~4px/row and
+  // produce tiny partial-slice boxes that would crop away 80%+ of the table; stacked
+  // multi-table scrolling captures are handled at 1:1 resolution by self_wired.
   std::vector<cv::Mat> layoutCrops;
   std::vector<cv::Rect> layoutCropRects;
+  const int layoutMaxSide = std::max(pageBgr.rows, pageBgr.cols);
+  const int layoutMinSide = std::max(1, std::min(pageBgr.rows, pageBgr.cols));
+  const bool extremeAspectForLayout =
+      OcrPipeline::isExtremeTall(pageBgr.rows, pageBgr.cols) ||
+      (layoutMaxSide >= 3000 && layoutMaxSide >= layoutMinSide * 3);
   const std::string effLayoutDir = !dirs.layoutDet.empty()
                                        ? dirs.layoutDet
                                        : resolveEffectiveDir("", "PP-DocLayoutV4", true);
-  if (!dirs.useCloudOcr && !isPdfPage &&
+  if (!dirs.useCloudOcr && !isPdfPage && !extremeAspectForLayout &&
       ensureOptionalModel(effLayoutDir, "layout", cancel)) {
     pageReport(7, L"正在分析页面版面…");
     if (!layoutDet) {
@@ -4571,13 +4580,45 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       return pageBgr(rc).clone();
     };
     if (validTables.size() >= 2) {
-      TR_LOG_INFO("layout", "detected %zu tables -> multi-table split", validTables.size());
+      // Guard against partial-fragment false splits on a single full-frame table:
+      // if detected table boxes cover < 55% of the page while non-table regions explain
+      // < 5% of the remaining area, keep the full image intact rather than discarding rows.
+      double totalTableFrac = 0.0;
       for (const auto& t : validTables) {
-        cv::Rect rc;
-        cv::Mat c = cropWithPad(t.box, 8, &rc);
-        if (!c.empty()) {
-          layoutCrops.push_back(std::move(c));
-          layoutCropRects.push_back(rc);
+        totalTableFrac +=
+            pageArea > 0.0 ? ((t.box.x2 - t.box.x1) * (t.box.y2 - t.box.y1)) / pageArea : 0.0;
+      }
+      double nonTableFrac = 0.0;
+      for (const auto& r : allRegions) {
+        if (r.label == "table" || r.label == "figure_title" || r.label == "table_title") continue;
+        const double ra = std::max(0.0, r.box.x2 - r.box.x1) * std::max(0.0, r.box.y2 - r.box.y1);
+        if (ra <= 0.0 || pageArea <= 0.0) continue;
+        bool insideTable = false;
+        for (const auto& t : validTables) {
+          const double ix = std::max(0.0, std::min(t.box.x2, r.box.x2) - std::max(t.box.x1, r.box.x1));
+          const double iy = std::max(0.0, std::min(t.box.y2, r.box.y2) - std::max(t.box.y1, r.box.y1));
+          if ((ix * iy) / ra >= 0.25) {
+            insideTable = true;
+            break;
+          }
+        }
+        if (!insideTable) nonTableFrac += ra / pageArea;
+      }
+      const bool suspiciousPartialSplit = (totalTableFrac < 0.55 && nonTableFrac < 0.05);
+      if (suspiciousPartialSplit) {
+        TR_LOG_INFO("layout",
+                    "rejected suspicious partial %zu-table split (tableArea=%.3f nonTable=%.3f) -> keep full image",
+                    validTables.size(), totalTableFrac, nonTableFrac);
+      } else {
+        TR_LOG_INFO("layout", "detected %zu tables (tableArea=%.3f) -> multi-table split",
+                    validTables.size(), totalTableFrac);
+        for (const auto& t : validTables) {
+          cv::Rect rc;
+          cv::Mat c = cropWithPad(t.box, 8, &rc);
+          if (!c.empty()) {
+            layoutCrops.push_back(std::move(c));
+            layoutCropRects.push_back(rc);
+          }
         }
       }
     } else if (validTables.size() == 1) {
@@ -4634,10 +4675,20 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // Produces watermark-, shadow-, and color-immune semantic H/V grid-line masks that
   // wired_grid.h, hasStrongWiredGrid(), and table_scorer.h consume directly (with CV
   // morphology kept only as fallback when WiredLineUNet is unavailable).
+  // Skip on extreme-tall or ultra-high-res images (>4000px or >2800px with aspect >=2:1):
+  // WiredLineUNet resizes globally to 1024x1024 (up to 11.6x vertical squash on 11857px
+  // scrolling screenshots), which blurs/shifts 1px partial horizontal sub-row rules and
+  // destroys merges; full-resolution 1:1 CV rules are pixel-exact on these captures.
   cv::Mat neuralHMask, neuralVMask;
+  const int wlMaxSide = std::max(bgr.rows, bgr.cols);
+  const int wlMinSide = std::max(1, std::min(bgr.rows, bgr.cols));
+  const bool skipGlobalWiredUnet =
+      OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) ||
+      wlMaxSide > 4000 ||
+      (wlMaxSide > 2800 && wlMaxSide >= wlMinSide * 2);
   const std::string effWiredLineDir = resolveEffectiveDir(dirs.wiredLineSeg, "WiredLineUNet", false);
   if (dirs.preferDeepLearning && !dirs.useCloudOcr && !dirs.useTencentOcr &&
-      dirs.enhance.mode != PreprocessMode::RawModel &&
+      dirs.enhance.mode != PreprocessMode::RawModel && !skipGlobalWiredUnet &&
       ensureOptionalModel(effWiredLineDir, "wired_line_seg", cancel, /*requireYml=*/false)) {
     try {
       if (!wiredLineSeg) {
@@ -5052,7 +5103,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   //   collapse (E >= 24.0) and accept only when it cuts defect score by at least half.
   const bool isWiredEsc =
       result.tableCls == "wired_table" && !dirs.wiredStructure.empty() &&
-      dirs.wiredStructure != dirs.structure;
+      dirs.wiredStructure != dirs.structure &&
+      !OcrPipeline::isExtremeTall(bgr.rows, bgr.cols);
   const bool isWirelessEsc =
       result.tableCls == "wireless_table" && !dirs.wirelessStructure.empty() &&
       dirs.wirelessStructure != dirs.structure;
@@ -5165,6 +5217,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   const int outerRows = (int)result.grid.size();
   const int outerCols = result.grid.empty() ? 0 : (int)result.grid[0].size();
   const int ocrRows = estimateOcrRows(ocrBoxes);
+  bool selfWiredAccepted = false;
   // The rebuild is attempted even when the classifier says wireless: a scan whose
   // rules are visible is judged by the rules themselves. It is a few ms of CV and
   // reuses the OCR boxes, so the strict checks inside (strictly rectangular merges,
@@ -5324,7 +5377,6 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     const bool largeFormatWiredPdf =
         isPdfPage && dirs.enhance.mode != PreprocessMode::RawModel &&
         result.tableCls == "wired_table" && std::max(bgr.rows, bgr.cols) >= 3400;
-    bool selfWiredAccepted = false;
     if (!wirelessRefined && allowCvGridEval &&
         (OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) || largeFormatWiredPdf)) {
       const std::vector<mineru::OcrItem> ocrItems =
@@ -5779,7 +5831,17 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         result, routeOcrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
 
     // Stage 1: Fast MinerU Basic fallback when SelfDeveloped shows residual anomalies.
+    // On extreme-tall scrolling wired tables already solved at 1:1 resolution by self_wired
+    // with high OCR match (>=94%) and clean physical alignment, skip MinerU Basic (which
+    // re-runs full OCR + 488px SLANet_plus for minutes only to be rejected; note legitimate
+    // multi-line paragraph cells in tall tables can increment crammedMultiLineRows).
+    const bool extremeTallSelfWiredHealthy =
+        OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) && selfWiredAccepted &&
+        result.tableCls == "wired_table" && finalEv.rows >= 15 && finalEv.cols >= 4 &&
+        finalEv.ocrMatchRatio() >= 0.94 && finalEv.blankRowRatio() < 0.25 &&
+        finalEv.crossRuleCellMerges * 20 <= std::max(20, finalEv.matchedOcrBoxes);
     const bool needsMineruFallback =
+        !extremeTallSelfWiredHealthy &&
         (finalEv.energy() >= 18.0 || finalEv.ocrMatchRatio() < 0.92 ||
          finalEv.blankRowRatio() >= 0.30 || finalEv.crammedMultiLineRows >= 1);
     if (needsMineruFallback) {

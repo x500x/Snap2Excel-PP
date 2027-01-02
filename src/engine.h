@@ -1498,11 +1498,8 @@ class Engine {
     const int inferSt = detail::ovInferChecked(ov.reqInfer, ov_->req, &inferSehEx);
     cleanupInputs();
     if (inferSehEx != 0) {
-      if (!usingGpu_) {
-        fallbackFromOpenVinoCpu();
-        return run(inputs);
-      }
-      throw std::runtime_error("OpenVINO ov_infer_request_infer crashed (SEH)");
+      fallbackFromOpenVinoCpu();
+      return run(inputs);
     }
     if (inferSt != detail::OpenVinoApi::kOk) {
       throw std::runtime_error("OpenVINO ov_infer_request_infer failed");

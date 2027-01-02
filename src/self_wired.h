@@ -1359,14 +1359,16 @@ inline std::map<int, std::vector<mineru::OcrItem>> matchOcrCellWithInk(
 }
 
 // Re-recognizes empty (or empty-text) cells with tight-cropping around compact interior ink
-// so tiny single-char glyphs (such as lone "/" or "-") are not shrunk away before CTC rec.
+// so tiny single-char glyphs (such as lone "/" or "-") are not shrunk away before CTC rec,
+// while protecting against faint watermark strokes and splitting multi-line missed cells into
+// individual text lines so single-line RecModel recovers the full cell text cleanly.
 inline void fillBlankRecTight(const cv::Mat& bgr,
                               const std::vector<mineru::Poly4x2>& cwPolygons,
                               std::map<int, std::vector<mineru::OcrItem>>& cellBoxMap,
                               const mineru::BlankCellRecFn& recFn) {
   if (!recFn || bgr.empty()) return;
   std::vector<cv::Mat> crops;
-  std::vector<int> cellIndices;
+  std::vector<int> cropCellIndices;
 
   for (size_t i = 0; i < cwPolygons.size(); ++i) {
     auto it = cellBoxMap.find(static_cast<int>(i));
@@ -1398,7 +1400,7 @@ inline void fillBlankRecTight(const cv::Mat& bgr,
       cellBoxMap[static_cast<int>(i)].push_back(std::move(emptyItem));
       continue;
     }
-    cv::Mat recCrop = crop;
+    std::vector<cv::Mat> cellSubCrops;
     if (crop.rows > 26 && crop.cols > 12) {
       cv::Mat gray;
       if (crop.channels() == 3)
@@ -1411,11 +1413,13 @@ inline void fillBlankRecTight(const cv::Mat& bgr,
       const int marginY = std::min(3, crop.rows / 6);
       int hist[256] = {};
       int bgTotal = 0;
+      int minInteriorVal = 255;
       for (int r = marginY; r < crop.rows - marginY; ++r) {
         const uchar* gp = gray.ptr<uchar>(r);
         for (int c = marginX; c < crop.cols - marginX; ++c) {
           ++hist[gp[c]];
           ++bgTotal;
+          if (gp[c] < minInteriorVal) minInteriorVal = gp[c];
         }
       }
       int bgVal = 255;
@@ -1430,23 +1434,83 @@ inline void fillBlankRecTight(const cv::Mat& bgr,
           }
         }
       }
+      // On crisp high-contrast cells (dark text on bright background, contrast >= 110),
+      // raise the ink threshold above faint diagonal/logo watermarks (~30-55 diff) so
+      // single-char cells ("/") crop only the live glyph instead of adjacent watermark strokes.
+      const int maxContrast = bgVal - minInteriorVal;
+      const int inkDiffThresh =
+          (maxContrast >= 110) ? std::max(58, (maxContrast * 45) / 100) : 42;
       int ix0 = crop.cols, iy0 = crop.rows, ix1 = -1, iy1 = -1, inkCnt = 0;
+      std::vector<int> rowInk((size_t)crop.rows, 0);
       for (int r = marginY; r < crop.rows - marginY; ++r) {
         const uchar* gp = gray.ptr<uchar>(r);
         for (int c = marginX; c < crop.cols - marginX; ++c) {
-          if (bgVal - static_cast<int>(gp[c]) >= 42) {
+          if (bgVal - static_cast<int>(gp[c]) >= inkDiffThresh) {
             ix0 = std::min(ix0, c);
             iy0 = std::min(iy0, r);
             ix1 = std::max(ix1, c);
             iy1 = std::max(iy1, r);
             ++inkCnt;
+            ++rowInk[(size_t)r];
           }
         }
       }
       if (inkCnt >= 4 && ix1 >= ix0 && iy1 >= iy0) {
         const int inkW = ix1 - ix0 + 1;
         const int inkH = iy1 - iy0 + 1;
-        if (inkH >= 4 && inkW >= 2 && (inkH * 10 < crop.rows * 7)) {
+        // Multi-line missed cell recovery: split stacked text lines along horizontal zero-ink
+        // valleys so single-line RecModel recognizes every line cleanly instead of squashing
+        // 2-6 lines together into garbled tokens.
+        if (inkH >= 36 && inkW >= 12) {
+          std::vector<std::pair<int, int>> lineSpans;
+          int curStart = -1;
+          int gapLen = 0;
+          for (int r = iy0; r <= iy1; ++r) {
+            if (rowInk[(size_t)r] > 0) {
+              if (curStart < 0) curStart = r;
+              gapLen = 0;
+            } else if (curStart >= 0) {
+              ++gapLen;
+              if (gapLen >= 2) {
+                const int endR = r - gapLen;
+                if (endR - curStart + 1 >= 8) {
+                  lineSpans.push_back({curStart, endR});
+                }
+                curStart = -1;
+                gapLen = 0;
+              }
+            }
+          }
+          if (curStart >= 0 && iy1 - curStart + 1 >= 8) {
+            lineSpans.push_back({curStart, iy1});
+          }
+          if (lineSpans.size() >= 2 && lineSpans.size() <= 8) {
+            for (const auto& sp : lineSpans) {
+              int lx0 = crop.cols, lx1 = -1;
+              for (int r = sp.first; r <= sp.second; ++r) {
+                const uchar* gp = gray.ptr<uchar>(r);
+                for (int c = marginX; c < crop.cols - marginX; ++c) {
+                  if (bgVal - static_cast<int>(gp[c]) >= inkDiffThresh) {
+                    lx0 = std::min(lx0, c);
+                    lx1 = std::max(lx1, c);
+                  }
+                }
+              }
+              if (lx1 < lx0) continue;
+              const int lh = sp.second - sp.first + 1;
+              const int padY = std::clamp(lh / 4, 2, 6);
+              const int padX = std::clamp(std::max(lh / 2, 5), 5, 14);
+              const int cx0 = std::max(0, lx0 - padX);
+              const int cy0 = std::max(0, sp.first - padY);
+              const int cx1 = std::min(crop.cols, lx1 + 1 + padX);
+              const int cy1 = std::min(crop.rows, sp.second + 1 + padY);
+              if (cx1 > cx0 && cy1 > cy0) {
+                cellSubCrops.push_back(crop(cv::Rect(cx0, cy0, cx1 - cx0, cy1 - cy0)).clone());
+              }
+            }
+          }
+        }
+        if (cellSubCrops.empty() && inkH >= 4 && inkW >= 2 && (inkH * 10 < crop.rows * 7)) {
           const int padY = std::clamp(inkH / 3, 4, 10);
           const int padX = std::clamp(std::max(inkH / 2, 6), 6, 16);
           const int cx0 = std::max(0, ix0 - padX);
@@ -1454,35 +1518,48 @@ inline void fillBlankRecTight(const cv::Mat& bgr,
           const int cx1 = std::min(crop.cols, ix1 + 1 + padX);
           const int cy1 = std::min(crop.rows, iy1 + 1 + padY);
           if (cx1 > cx0 && cy1 > cy0) {
-            recCrop = crop(cv::Rect(cx0, cy0, cx1 - cx0, cy1 - cy0));
+            cellSubCrops.push_back(crop(cv::Rect(cx0, cy0, cx1 - cx0, cy1 - cy0)).clone());
           }
         }
       }
     }
-    crops.push_back(recCrop.clone());
-    cellIndices.push_back(static_cast<int>(i));
+    if (cellSubCrops.empty()) {
+      cellSubCrops.push_back(crop.clone());
+    }
+    for (auto& sc : cellSubCrops) {
+      crops.push_back(std::move(sc));
+      cropCellIndices.push_back(static_cast<int>(i));
+    }
   }
 
   if (crops.empty()) return;
   const auto recResults = recFn(crops);
   if (recResults.size() != crops.size()) return;
-  for (size_t j = 0; j < cellIndices.size(); ++j) {
-    const int ci = cellIndices[j];
+  std::map<int, std::pair<std::string, double>> joinedByCell;
+  for (size_t j = 0; j < cropCellIndices.size(); ++j) {
+    const int ci = cropCellIndices[j];
+    if (shouldDropBlankCellRecResult(recResults[j].first, recResults[j].second)) continue;
+    const std::string piece = trimSpaces(mineru::escapeHtml(recResults[j].first));
+    if (piece.empty()) continue;
+    auto& acc = joinedByCell[ci];
+    if (!acc.first.empty()) acc.first += "\n";
+    acc.first += piece;
+    acc.second = (acc.second <= 0.0) ? recResults[j].second : std::min(acc.second, recResults[j].second);
+  }
+  std::unordered_set<int> visitedCells(cropCellIndices.begin(), cropCellIndices.end());
+  for (int ci : visitedCells) {
     const auto& box = cwPolygons[(size_t)ci];
     mineru::OcrItem item;
     item.quad = box;
     item.rect = quadToRect02(box);
-    if (shouldDropBlankCellRecResult(recResults[j].first, recResults[j].second)) {
-      item.text.clear();
-      item.score = 0.1;
-    } else {
-      item.text = mineru::escapeHtml(recResults[j].first);
-      item.score = recResults[j].second;
-    }
-    if (!item.text.empty()) {
+    auto it = joinedByCell.find(ci);
+    if (it != joinedByCell.end() && !it->second.first.empty()) {
+      item.text = it->second.first;
+      item.score = it->second.second;
       cellBoxMap[ci].clear();
       cellBoxMap[ci].push_back(std::move(item));
     } else if (cellBoxMap[ci].empty()) {
+      item.score = 0.1;
       cellBoxMap[ci].push_back(std::move(item));
     }
   }
