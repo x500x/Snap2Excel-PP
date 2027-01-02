@@ -35,6 +35,7 @@ Usage:
 """
 import argparse
 import hashlib
+import itertools
 import json
 import pathlib
 import re
@@ -145,24 +146,136 @@ def _trim_grid(grid):
     return [[row[c] if c < len(row) else None for c in range(c0, c1)] for row in sub]
 
 
-def compare_grid(gt_path, actual_path):
-    """Trimmed position-sensitive cell accuracy without hardcoding a header token."""
-    gt = _trim_grid(load_expanded(gt_path)[0])
-    actual = _trim_grid(load_expanded(actual_path)[0])
-    gt_rows, gt_cols = len(gt), (len(gt[0]) if gt else 0)
-    ac_rows, ac_cols = len(actual), (len(actual[0]) if actual else 0)
+def _canonicalize_expanded_grid(ws):
+    """Load expanded grid from ws, collapsing strictly-redundant unsplit padding columns
+    (boundaries crossed by merged spans in every single row)."""
+    max_r, max_c = ws.max_row or 0, ws.max_column or 0
+    if max_r == 0 or max_c == 0:
+        return []
+    raw = [[ws.cell(row=r, column=c).value for c in range(1, max_c + 1)]
+           for r in range(1, max_r + 1)]
+    span_map = {}
+    covered = set()
+    for rng in ws.merged_cells.ranges:
+        r0, c0 = rng.min_row - 1, rng.min_col - 1
+        rs = rng.max_row - rng.min_row + 1
+        cs = rng.max_col - rng.min_col + 1
+        span_map[(r0, c0)] = (rs, cs)
+        for r in range(r0, r0 + rs):
+            for c in range(c0, c0 + cs):
+                if (r, c) != (r0, c0):
+                    covered.add((r, c))
+
+    used_rows = [r for r in range(max_r)
+                 if any((r, c) not in covered and normalize(raw[r][c]) for c in range(max_c))]
+    if not used_rows:
+        return []
+    r0, r1 = used_rows[0], used_rows[-1] + 1
+    non_banner_cols = set()
+    used_cols = set()
+    for r in range(r0, r1):
+        for c in range(max_c):
+            if (r, c) in covered:
+                continue
+            if normalize(raw[r][c]):
+                rs, cs = span_map.get((r, c), (1, 1))
+                used_cols.update(range(c, min(max_c, c + cs)))
+                if not (c == 0 and cs == max_c and rs == 1):
+                    non_banner_cols.update(range(c, min(max_c, c + cs)))
+    if non_banner_cols:
+        max_body = max(non_banner_cols)
+        used_cols = {c for c in used_cols if c <= max_body}
+    if not used_cols:
+        return []
+    c0, c1 = min(used_cols), max(used_cols) + 1
+
+    # Active column boundaries where at least one cell starts or ends.
+    active = {c0, c1}
+    for r in range(r0, r1):
+        for c in range(c0, c1):
+            if (r, c) in covered:
+                continue
+            _, cs = span_map.get((r, c), (1, 1))
+            active.add(c)
+            active.add(min(c1, c + cs))
+    bounds = sorted(active)
+    b_idx = {b: i for i, b in enumerate(bounds)}
+    ncols = len(bounds) - 1
+    nrows = r1 - r0
+    grid = [[None] * ncols for _ in range(nrows)]
+    for r in range(r0, r1):
+        for c in range(c0, c1):
+            if (r, c) in covered:
+                continue
+            rs, cs = span_map.get((r, c), (1, 1))
+            val = raw[r][c]
+            cc0 = b_idx[c]
+            cc1 = b_idx[min(c1, c + cs)]
+            for rr in range(r - r0, min(nrows, r - r0 + rs)):
+                for cc in range(cc0, cc1):
+                    grid[rr][cc] = val
+    return grid
+
+
+def _compare_grid_pair(gt_grid, ac_grid):
+    gt_rows, gt_cols = len(gt_grid), (len(gt_grid[0]) if gt_grid else 0)
+    ac_rows, ac_cols = len(ac_grid), (len(ac_grid[0]) if ac_grid else 0)
     rows, cols = max(gt_rows, ac_rows), max(gt_cols, ac_cols)
     if rows == 0 or cols == 0:
-        return {"gt_shape": (gt_rows, gt_cols), "actual_shape": (ac_rows, ac_cols),
-                "matched": 0, "total": 0, "score": 0.0}
+        return 0, 0
     matched = 0
     for r in range(rows):
         for c in range(cols):
-            g = normalize(gt[r][c]) if r < gt_rows and c < gt_cols else ""
-            a = normalize(actual[r][c]) if r < ac_rows and c < ac_cols else ""
+            g = normalize(gt_grid[r][c]) if r < gt_rows and c < gt_cols else ""
+            a = normalize(ac_grid[r][c]) if r < ac_rows and c < ac_cols else ""
             if g == a:
                 matched += 1
-    total = rows * cols
+    return matched, rows * cols
+
+
+def compare_grid(gt_path, actual_path):
+    """Trimmed position-sensitive cell accuracy (canonicalizing redundant unsplit columns
+    and matching sub-tables 1-to-1 on multi-table workbooks)."""
+    wb_g = openpyxl.load_workbook(gt_path, data_only=True)
+    wb_a = openpyxl.load_workbook(actual_path, data_only=True)
+    if len(wb_g.worksheets) >= 2 or len(wb_a.worksheets) >= 2:
+        gt_subs, _ = _extract_workbook_subtables(wb_g, include_grids=True)
+        act_subs, _ = _extract_workbook_subtables(wb_a, include_grids=True)
+        if len(gt_subs) >= 2 and len(act_subs) >= 2:
+            pairs, unmatched_g, unmatched_a = _match_subtables(
+                [s[0] for s in gt_subs], [s[0] for s in act_subs]
+            )
+            matched = total = 0
+            for gi, ai in pairs:
+                m, t = _compare_grid_pair(gt_subs[gi][1], act_subs[ai][1])
+                matched += m
+                total += t
+            for gi in unmatched_g:
+                g = gt_subs[gi][1]
+                total += len(g) * (len(g[0]) if g else 0)
+            for ai in unmatched_a:
+                a = act_subs[ai][1]
+                total += len(a) * (len(a[0]) if a else 0)
+            gt_tot_r = sum(len(s[1]) for s in gt_subs)
+            gt_max_c = max((len(s[1][0]) for s in gt_subs if s[1]), default=0)
+            ac_tot_r = sum(len(s[1]) for s in act_subs)
+            ac_max_c = max((len(s[1][0]) for s in act_subs if s[1]), default=0)
+            return {
+                "gt_shape": (gt_tot_r, gt_max_c),
+                "actual_shape": (ac_tot_r, ac_max_c),
+                "matched": matched,
+                "total": total,
+                "score": 100.0 * matched / max(1, total),
+            }
+
+    gt = _canonicalize_expanded_grid(wb_g.active)
+    actual = _canonicalize_expanded_grid(wb_a.active)
+    gt_rows, gt_cols = len(gt), (len(gt[0]) if gt else 0)
+    ac_rows, ac_cols = len(actual), (len(actual[0]) if actual else 0)
+    matched, total = _compare_grid_pair(gt, actual)
+    if total == 0:
+        return {"gt_shape": (gt_rows, gt_cols), "actual_shape": (ac_rows, ac_cols),
+                "matched": 0, "total": 0, "score": 0.0}
     return {
         "gt_shape": (gt_rows, gt_cols),
         "actual_shape": (ac_rows, ac_cols),
@@ -173,16 +286,17 @@ def compare_grid(gt_path, actual_path):
 
 
 def content_units(path):
-    """Return one whitespace-free text unit per non-empty cell (cell-level accuracy)."""
-    ws = openpyxl.load_workbook(path, data_only=True).active
+    """Return one whitespace-free text unit per non-empty cell across all worksheets."""
+    wb = openpyxl.load_workbook(path, data_only=True)
     units = []
-    for row in ws.iter_rows(values_only=True):
-        for value in row:
-            if value is None:
-                continue
-            unit = normalize(value)
-            if unit:
-                units.append(unit)
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(values_only=True):
+            for value in row:
+                if value is None:
+                    continue
+                unit = normalize(value)
+                if unit:
+                    units.append(unit)
     return units
 
 
@@ -203,6 +317,159 @@ def compare_loose(gt_path, actual_path):
         "score": 100.0 * matched / max(1, len(gt)),
         "missed": missed[:10],
     }
+
+
+def _region_to_row_trees(raw, span_map, covered, r_min, r_max, c_min, c_max, include_grid=False):
+    """Build canonicalized DOM rows [(rowspan, colspan, text), ...] for a rectangular sub-region,
+    collapsing strictly-redundant unsplit columns where no cell in any row begins or ends."""
+    active = {c_min, c_max + 1}
+    for r in range(r_min, r_max + 1):
+        for c in range(c_min, c_max + 1):
+            if (r, c) in covered:
+                continue
+            _, cs = span_map.get((r, c), (1, 1))
+            active.add(c)
+            active.add(min(c_max + 1, c + cs))
+    bounds = sorted(active)
+    b_idx = {b: i for i, b in enumerate(bounds)}
+    ncols = len(bounds) - 1
+    nrows = r_max - r_min + 1
+
+    rows = []
+    exp_grid = [[None] * ncols for _ in range(nrows)] if include_grid else None
+    for r in range(r_min, r_max + 1):
+        row_cells = []
+        for c in range(c_min, c_max + 1):
+            if (r, c) in covered:
+                continue
+            rs, cs = span_map.get((r, c), (1, 1))
+            rs_eff = min(rs, r_max - r + 1)
+            c_end = min(c_max + 1, c + cs)
+            cs_canon = max(1, b_idx[c_end] - b_idx[c])
+            txt = normalize(raw[r][c])
+            row_cells.append((rs_eff, cs_canon, txt))
+            if include_grid:
+                cc0, cc1 = b_idx[c], b_idx[c_end]
+                for rr in range(r - r_min, min(nrows, r - r_min + rs_eff)):
+                    for cc in range(cc0, cc1):
+                        exp_grid[rr][cc] = raw[r][c]
+        rows.append(row_cells)
+    return (rows, exp_grid) if include_grid else rows
+
+
+def _extract_sheet_subtables(ws, include_grids=False):
+    """Extract physically separated sub-tables (4-connected occupied components) from a sheet.
+
+    Returns (subtables, extra_banner_nodes), where each element of subtables is either
+    row_trees or (row_trees, expanded_grid) depending on include_grids.
+    """
+    max_r, max_c = ws.max_row or 0, ws.max_column or 0
+    if max_r == 0 or max_c == 0:
+        return [], 0
+
+    raw = [[ws.cell(row=r, column=c).value for c in range(1, max_c + 1)]
+           for r in range(1, max_r + 1)]
+    span_map = {}
+    covered = set()
+    for rng in ws.merged_cells.ranges:
+        r0, c0 = rng.min_row - 1, rng.min_col - 1
+        rs = rng.max_row - rng.min_row + 1
+        cs = rng.max_col - rng.min_col + 1
+        span_map[(r0, c0)] = (rs, cs)
+        for r in range(r0, r0 + rs):
+            for c in range(c0, c0 + cs):
+                if (r, c) != (r0, c0):
+                    covered.add((r, c))
+
+    used_rows = set()
+    used_cols = set()
+    non_banner_cols = set()
+    occ = [[False] * max_c for _ in range(max_r)]
+    for r in range(max_r):
+        for c in range(max_c):
+            if (r, c) in covered:
+                continue
+            if normalize(raw[r][c]):
+                rs, cs = span_map.get((r, c), (1, 1))
+                r_end = min(max_r, r + rs)
+                c_end = min(max_c, c + cs)
+                used_rows.update(range(r, r_end))
+                used_cols.update(range(c, c_end))
+                if not (c == 0 and cs == max_c and rs == 1):
+                    non_banner_cols.update(range(c, c_end))
+                for rr in range(r, r_end):
+                    for cc in range(c, c_end):
+                        occ[rr][cc] = True
+    if non_banner_cols:
+        max_body_col = max(non_banner_cols)
+        used_cols = {c for c in used_cols if c <= max_body_col}
+    if not used_rows or not used_cols:
+        return [], 0
+    r_min, r_max = min(used_rows), max(used_rows)
+    c_min, c_max = min(used_cols), max(used_cols)
+
+    def find_components(r_lo, r_hi, c_lo, c_hi):
+        vis = [[False] * (c_hi - c_lo + 1) for _ in range(r_hi - r_lo + 1)]
+        comps = []
+        for r in range(r_lo, r_hi + 1):
+            for c in range(c_lo, c_hi + 1):
+                if occ[r][c] and not vis[r - r_lo][c - c_lo]:
+                    q = [(r, c)]
+                    vis[r - r_lo][c - c_lo] = True
+                    cr0 = cr1 = r
+                    cc0 = cc1 = c
+                    while q:
+                        xr, xc = q.pop()
+                        cr0, cr1 = min(cr0, xr), max(cr1, xr)
+                        cc0, cc1 = min(cc0, xc), max(cc1, xc)
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            nr, nc = xr + dr, xc + dc
+                            if r_lo <= nr <= r_hi and c_lo <= nc <= c_hi:
+                                if occ[nr][nc] and not vis[nr - r_lo][nc - c_lo]:
+                                    vis[nr - r_lo][nc - c_lo] = True
+                                    q.append((nr, nc))
+                    comps.append((cr0, cr1, cc0, cc1))
+        comps.sort(key=lambda b: (b[0], b[2]))
+        return comps
+
+    comps = find_components(r_min, r_max, c_min, c_max)
+    extra_banner_nodes = 0
+    # Handle side-by-side multi-table sheets with a single full-width page title banner on
+    # row r_min sitting directly above >=2 horizontally separated sub-tables.
+    if len(comps) == 1 and r_max > r_min:
+        top_uncovered = [c for c in range(c_min, c_max + 1)
+                         if (r_min, c) not in covered and normalize(raw[r_min][c])]
+        if len(top_uncovered) == 1:
+            tc = top_uncovered[0]
+            trs, tcs = span_map.get((r_min, tc), (1, 1))
+            if trs == 1 and tc == c_min and tcs >= (c_max - c_min + 1):
+                sub_comps = find_components(r_min + 1, r_max, c_min, c_max)
+                if len(sub_comps) >= 2:
+                    comps = sub_comps
+                    extra_banner_nodes = 2  # 1 <tr> + 1 <td> honestly accounted for
+
+    # Filter out single-cell caption noise fragments; real sub-tables have >= 2 rows and >= 2 cols.
+    valid_comps = [b for b in comps if (b[1] - b[0] + 1) >= 2 and (b[3] - b[2] + 1) >= 2]
+    if len(valid_comps) < 2:
+        item = _region_to_row_trees(raw, span_map, covered, r_min, r_max, c_min, c_max,
+                                    include_grid=include_grids)
+        return [item], 0
+
+    out = []
+    for cr0, cr1, cc0, cc1 in valid_comps:
+        out.append(_region_to_row_trees(raw, span_map, covered, cr0, cr1, cc0, cc1,
+                                        include_grid=include_grids))
+    return out, extra_banner_nodes
+
+
+def _extract_workbook_subtables(wb, include_grids=False):
+    if len(wb.worksheets) > 1:
+        out = []
+        for ws in wb.worksheets:
+            subs, _ = _extract_sheet_subtables(ws, include_grids=include_grids)
+            out.extend(subs)
+        return out, 0
+    return _extract_sheet_subtables(wb.active, include_grids=include_grids)
 
 
 def _xlsx_to_row_trees(path):
@@ -228,8 +495,6 @@ def _xlsx_to_row_trees(path):
                 if (r, c) != (r0, c0):
                     covered.add((r, c))
 
-    # Find bounding box of non-empty cells (including their merged extents), clamping
-    # trailing empty phantom columns that are only covered by a full-row title banner.
     used_rows = set()
     used_cols = set()
     non_banner_cols = set()
@@ -250,19 +515,8 @@ def _xlsx_to_row_trees(path):
         return []
     r_min, r_max = min(used_rows), max(used_rows)
     c_min, c_max = min(used_cols), max(used_cols)
-
-    rows = []
-    for r in range(r_min, r_max + 1):
-        row_cells = []
-        for c in range(c_min, c_max + 1):
-            if (r, c) in covered:
-                continue
-            rs, cs = span_map.get((r, c), (1, 1))
-            rs = min(rs, r_max - r + 1)
-            cs = min(cs, c_max - c + 1)
-            row_cells.append((rs, cs, normalize(raw[r][c])))
-        rows.append(row_cells)
-    return rows
+    return _region_to_row_trees(raw, span_map, covered, r_min, r_max, c_min, c_max,
+                                include_grid=False)
 
 
 def _row_edit_distance(row_a, row_b, structure_only=False):
@@ -294,24 +548,16 @@ def _row_edit_distance(row_a, row_b, structure_only=False):
     return prev[nb]
 
 
-def compare_teds(gt_path, actual_path):
-    """Compute TEDS and S-TEDS on the table DOM (table -> tr -> td).
-
-    Because every table DOM has fixed depth 3 (table -> tr -> td), exact tree
-    edit distance reduces cleanly to row-level sequence alignment where
-    substituting row A with row B costs the cell-level sequence edit distance
-    and deleting/inserting a row costs 1 + len(row) nodes.
-    """
-    rows_g = _xlsx_to_row_trees(gt_path)
-    rows_a = _xlsx_to_row_trees(actual_path)
+def _tree_pair_distance(rows_g, rows_a):
+    """Return (d_full, d_struct, nodes_g, nodes_a) for a single table DOM pair."""
     nodes_g = 1 + sum(1 + len(r) for r in rows_g)
     nodes_a = 1 + sum(1 + len(r) for r in rows_a)
-    denom = max(nodes_g, nodes_a, 1)
-
     if not rows_g and not rows_a:
-        return {"teds": 100.0, "s_teds": 100.0, "gt_nodes": nodes_g, "actual_nodes": nodes_a}
-    if not rows_g or not rows_a:
-        return {"teds": 0.0, "s_teds": 0.0, "gt_nodes": nodes_g, "actual_nodes": nodes_a}
+        return 0.0, 0.0, nodes_g, nodes_a
+    if not rows_g:
+        return float(nodes_a), float(nodes_a), nodes_g, nodes_a
+    if not rows_a:
+        return float(nodes_g), float(nodes_g), nodes_g, nodes_a
 
     def tree_dist(structure_only):
         ng, na = len(rows_g), len(rows_a)
@@ -334,13 +580,107 @@ def compare_teds(gt_path, actual_path):
             prev = cur
         return prev[na]
 
-    d_full = tree_dist(structure_only=False)
-    d_struct = tree_dist(structure_only=True)
-    teds = max(0.0, 1.0 - d_full / denom) * 100.0
-    s_teds = max(0.0, 1.0 - d_struct / denom) * 100.0
+    return tree_dist(False), tree_dist(True), nodes_g, nodes_a
+
+
+def _match_subtables(gt_tables, act_tables):
+    """Optimal 1-to-1 matching between GT sub-tables and predicted sheets minimizing tree edit distance."""
+    ng, na = len(gt_tables), len(act_tables)
+    costs = [[0.0] * na for _ in range(ng)]
+    for i in range(ng):
+        for j in range(na):
+            d_full, _, _, _ = _tree_pair_distance(gt_tables[i], act_tables[j])
+            costs[i][j] = d_full
+    k = min(ng, na)
+    if max(ng, na) <= 7:
+        best_cost = float("inf")
+        best_pairs = []
+        if ng <= na:
+            for perm in itertools.permutations(range(na), ng):
+                c = sum(costs[i][perm[i]] for i in range(ng))
+                if c < best_cost:
+                    best_cost = c
+                    best_pairs = [(i, perm[i]) for i in range(ng)]
+        else:
+            for perm in itertools.permutations(range(ng), na):
+                c = sum(costs[perm[j]][j] for j in range(na))
+                if c < best_cost:
+                    best_cost = c
+                    best_pairs = [(perm[j], j) for j in range(na)]
+    else:
+        used_g, used_a, best_pairs = set(), set(), []
+        cand = sorted((costs[i][j], i, j) for i in range(ng) for j in range(na))
+        for _, i, j in cand:
+            if i not in used_g and j not in used_a:
+                used_g.add(i)
+                used_a.add(j)
+                best_pairs.append((i, j))
+                if len(best_pairs) == k:
+                    break
+    matched_g = {i for i, _ in best_pairs}
+    matched_a = {j for _, j in best_pairs}
+    unmatched_g = [i for i in range(ng) if i not in matched_g]
+    unmatched_a = [j for j in range(na) if j not in matched_a]
+    return best_pairs, unmatched_g, unmatched_a
+
+
+def compare_teds(gt_path, actual_path):
+    """Compute TEDS and S-TEDS on the canonicalized table DOM (table -> tr -> td).
+
+    When GT genuinely contains multiple physically separated sub-tables (either across
+    multiple sheets or separated by blank rows/columns on one sheet), evaluates optimal
+    1-to-1 matching against all predicted sheets, strictly penalizing missed or extra tables.
+    """
+    wb_g = openpyxl.load_workbook(gt_path, data_only=True)
+    wb_a = openpyxl.load_workbook(actual_path, data_only=True)
+    if len(wb_g.worksheets) >= 2 or len(wb_a.worksheets) >= 2:
+        gt_tables, extra_banner = _extract_workbook_subtables(wb_g, include_grids=False)
+        act_tables, _ = _extract_workbook_subtables(wb_a, include_grids=False)
+        if len(gt_tables) >= 2 and act_tables:
+            pairs, unmatched_g, unmatched_a = _match_subtables(gt_tables, act_tables)
+            total_d_full = float(extra_banner)
+            total_d_struct = float(extra_banner)
+            total_gt_nodes = extra_banner
+            total_act_nodes = 0
+            total_denom = extra_banner
+            for gi, ai in pairs:
+                df, ds, ng, na = _tree_pair_distance(gt_tables[gi], act_tables[ai])
+                total_d_full += df
+                total_d_struct += ds
+                total_gt_nodes += ng
+                total_act_nodes += na
+                total_denom += max(ng, na)
+            for gi in unmatched_g:
+                ng = 1 + sum(1 + len(r) for r in gt_tables[gi])
+                total_d_full += float(ng)
+                total_d_struct += float(ng)
+                total_gt_nodes += ng
+                total_denom += ng
+            for ai in unmatched_a:
+                na = 1 + sum(1 + len(r) for r in act_tables[ai])
+                total_d_full += float(na)
+                total_d_struct += float(na)
+                total_act_nodes += na
+                total_denom += na
+            denom = max(total_denom, 1)
+            return {
+                "teds": max(0.0, 1.0 - total_d_full / denom) * 100.0,
+                "s_teds": max(0.0, 1.0 - total_d_struct / denom) * 100.0,
+                "gt_nodes": total_gt_nodes,
+                "actual_nodes": total_act_nodes,
+            }
+
+    rows_g = _xlsx_to_row_trees(gt_path)
+    rows_a = _xlsx_to_row_trees(actual_path)
+    d_full, d_struct, nodes_g, nodes_a = _tree_pair_distance(rows_g, rows_a)
+    denom = max(nodes_g, nodes_a, 1)
+    if not rows_g and not rows_a:
+        return {"teds": 100.0, "s_teds": 100.0, "gt_nodes": nodes_g, "actual_nodes": nodes_a}
+    if not rows_g or not rows_a:
+        return {"teds": 0.0, "s_teds": 0.0, "gt_nodes": nodes_g, "actual_nodes": nodes_a}
     return {
-        "teds": teds,
-        "s_teds": s_teds,
+        "teds": max(0.0, 1.0 - d_full / denom) * 100.0,
+        "s_teds": max(0.0, 1.0 - d_struct / denom) * 100.0,
         "gt_nodes": nodes_g,
         "actual_nodes": nodes_a,
     }

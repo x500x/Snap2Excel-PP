@@ -264,55 +264,368 @@ def numeric_values_business_equal(gt_raw: str, act_raw: str) -> tuple[bool, str]
     return False, "numeric_parse_error"
 
 
-def _load_trimmed_sheet(path: pathlib.Path) -> dict[str, Any]:
-    wb = openpyxl.load_workbook(path, data_only=True)
-    sheet_count = len(wb.worksheets)
-    ws = wb.active
+def _canonicalize_trimmed_region(
+    raw: list[list[Any]],
+    merges: set[tuple[int, int, int, int]],
+    r0: int,
+    r1: int,
+    c0: int,
+    c1: int,
+) -> dict[str, Any]:
+    """Trim a worksheet sub-region and collapse strictly-redundant unsplit padding columns."""
+    span_map: dict[tuple[int, int], tuple[int, int]] = {}
+    covered: set[tuple[int, int]] = set()
+    for mr0, mc0, mr1, mc1 in merges:
+        if mr0 >= r0 and mr1 < r1 and mc0 >= c0 and mc1 < c1:
+            rs = mr1 - mr0 + 1
+            cs = mc1 - mc0 + 1
+            span_map[(mr0, mc0)] = (rs, cs)
+            for rr in range(mr0, mr1 + 1):
+                for cc in range(mc0, mc1 + 1):
+                    if (rr, cc) != (mr0, mc0):
+                        covered.add((rr, cc))
+
+    active = {c0, c1}
+    for r in range(r0, r1):
+        for c in range(c0, c1):
+            if (r, c) in covered:
+                continue
+            _, cs = span_map.get((r, c), (1, 1))
+            active.add(c)
+            active.add(min(c1, c + cs))
+    bounds = sorted(active)
+    b_idx = {b: i for i, b in enumerate(bounds)}
+    nrows = r1 - r0
+    ncols = len(bounds) - 1
+
+    trimmed = [[""] * ncols for _ in range(nrows)]
+    norm_merges: set[tuple[int, int, int, int]] = set()
+    for r in range(r0, r1):
+        for c in range(c0, c1):
+            if (r, c) in covered:
+                continue
+            rs, cs = span_map.get((r, c), (1, 1))
+            cc0 = b_idx[c]
+            cc1 = b_idx[min(c1, c + cs)] - 1
+            rr0 = r - r0
+            rr1 = min(nrows - 1, rr0 + rs - 1)
+            trimmed[rr0][cc0] = strict_business_norm(raw[r][c])
+            if rr1 > rr0 or cc1 > cc0:
+                norm_merges.add((rr0, cc0, rr1, cc1))
+    return {
+        "rows": trimmed,
+        "merges": norm_merges,
+        "shape": (nrows, ncols),
+    }
+
+
+def _extract_ws_subtables(ws: Any) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int]:
+    """Extract physically separated 4-connected sub-tables from a worksheet."""
     max_r, max_c = ws.max_row or 0, ws.max_column or 0
     if max_r == 0 or max_c == 0:
-        wb.close()
-        return {"sheet_count": sheet_count, "rows": [], "merges": set(), "shape": (0, 0)}
-
+        return None, [], 0
     raw = [
         [ws.cell(row=r, column=c).value for c in range(1, max_c + 1)]
         for r in range(1, max_r + 1)
     ]
     merges: set[tuple[int, int, int, int]] = set()
+    span_map: dict[tuple[int, int], tuple[int, int]] = {}
+    covered: set[tuple[int, int]] = set()
     for rng in ws.merged_cells.ranges:
         if rng.max_row > rng.min_row or rng.max_col > rng.min_col:
             merges.add((rng.min_row - 1, rng.min_col - 1, rng.max_row - 1, rng.max_col - 1))
+        r0, c0 = rng.min_row - 1, rng.min_col - 1
+        rs, cs = rng.max_row - rng.min_row + 1, rng.max_col - rng.min_col + 1
+        span_map[(r0, c0)] = (rs, cs)
+        for rr in range(r0, r0 + rs):
+            for cc in range(c0, c0 + cs):
+                if (rr, cc) != (r0, c0):
+                    covered.add((rr, cc))
 
-    non_empty_rows = [
-        r for r in range(max_r) if any(strict_business_norm(v) for v in raw[r])
-    ]
-    if not non_empty_rows:
-        wb.close()
-        return {"sheet_count": sheet_count, "rows": [], "merges": set(), "shape": (0, 0)}
-    r0, r1 = non_empty_rows[0], non_empty_rows[-1] + 1
-    non_empty_cols = [
-        c for c in range(max_c)
-        if any(strict_business_norm(raw[r][c]) for r in range(r0, r1))
-    ]
-    if not non_empty_cols:
-        wb.close()
-        return {"sheet_count": sheet_count, "rows": [], "merges": set(), "shape": (0, 0)}
-    c0, c1 = non_empty_cols[0], non_empty_cols[-1] + 1
+    occ = [[False] * max_c for _ in range(max_r)]
+    non_empty_rows: set[int] = set()
+    non_empty_cols: set[int] = set()
+    non_banner_cols: set[int] = set()
+    for r in range(max_r):
+        for c in range(max_c):
+            if (r, c) in covered:
+                continue
+            if strict_business_norm(raw[r][c]):
+                rs, cs = span_map.get((r, c), (1, 1))
+                re_ = min(max_r, r + rs)
+                ce_ = min(max_c, c + cs)
+                non_empty_rows.update(range(r, re_))
+                non_empty_cols.update(range(c, ce_))
+                if not (c == 0 and cs == max_c and rs == 1):
+                    non_banner_cols.update(range(c, ce_))
+                for rr in range(r, re_):
+                    for cc in range(c, ce_):
+                        occ[rr][cc] = True
+    if non_banner_cols:
+        max_body = max(non_banner_cols)
+        non_empty_cols = {c for c in non_empty_cols if c <= max_body}
+    if not non_empty_rows or not non_empty_cols:
+        return None, [], 0
+    r0, r1 = min(non_empty_rows), max(non_empty_rows) + 1
+    c0, c1 = min(non_empty_cols), max(non_empty_cols) + 1
 
-    trimmed = [
-        [strict_business_norm(raw[r][c]) for c in range(c0, c1)]
-        for r in range(r0, r1)
-    ]
-    norm_merges = {
-        (mr0 - r0, mc0 - c0, mr1 - r0, mc1 - c0)
-        for (mr0, mc0, mr1, mc1) in merges
-        if mr0 >= r0 and mr1 < r1 and mc0 >= c0 and mc1 < c1
-    }
+    def find_comps(r_lo: int, r_hi: int, c_lo: int, c_hi: int) -> list[tuple[int, int, int, int]]:
+        vis = [[False] * (c_hi - c_lo) for _ in range(r_hi - r_lo)]
+        comps: list[tuple[int, int, int, int]] = []
+        for r in range(r_lo, r_hi):
+            for c in range(c_lo, c_hi):
+                if occ[r][c] and not vis[r - r_lo][c - c_lo]:
+                    q = [(r, c)]
+                    vis[r - r_lo][c - c_lo] = True
+                    cr0 = cr1 = r
+                    cc0 = cc1 = c
+                    while q:
+                        xr, xc = q.pop()
+                        cr0, cr1 = min(cr0, xr), max(cr1, xr)
+                        cc0, cc1 = min(cc0, xc), max(cc1, xc)
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            nr, nc = xr + dr, xc + dc
+                            if r_lo <= nr < r_hi and c_lo <= nc < c_hi:
+                                if occ[nr][nc] and not vis[nr - r_lo][nc - c_lo]:
+                                    vis[nr - r_lo][nc - c_lo] = True
+                                    q.append((nr, nc))
+                    comps.append((cr0, cr1 + 1, cc0, cc1 + 1))
+        comps.sort(key=lambda b: (b[0], b[2]))
+        return comps
+
+    comps = find_comps(r0, r1, c0, c1)
+    banner_cells = 0
+    if len(comps) == 1 and r1 - r0 > 1:
+        top_cells = [c for c in range(c0, c1)
+                     if (r0, c) not in covered and strict_business_norm(raw[r0][c])]
+        if len(top_cells) == 1:
+            tc = top_cells[0]
+            trs, tcs = span_map.get((r0, tc), (1, 1))
+            if trs == 1 and tc == c0 and tcs >= (c1 - c0):
+                sub_comps = find_comps(r0 + 1, r1, c0, c1)
+                if len(sub_comps) >= 2:
+                    comps = sub_comps
+                    banner_cells = 1
+
+    valid = [b for b in comps if (b[1] - b[0]) >= 2 and (b[3] - b[2]) >= 2]
+    whole = _canonicalize_trimmed_region(raw, merges, r0, r1, c0, c1)
+    if len(valid) < 2:
+        return whole, [whole], 0
+    return whole, [_canonicalize_trimmed_region(raw, merges, cr0, cr1, cc0, cc1) for cr0, cr1, cc0, cc1 in valid], banner_cells
+
+
+def _load_trimmed_sheet(path: pathlib.Path) -> dict[str, Any]:
+    wb = openpyxl.load_workbook(path, data_only=True)
+    sheet_count = len(wb.worksheets)
+    whole, subs, banner_cells = _extract_ws_subtables(wb.active)
+    all_subs: list[dict[str, Any]] = []
+    if sheet_count > 1:
+        for ws in wb.worksheets:
+            _, ws_subs, _ = _extract_ws_subtables(ws)
+            all_subs.extend(ws_subs)
+        banner_cells = 0
+    else:
+        all_subs = subs
     wb.close()
+    if whole is None:
+        return {"sheet_count": sheet_count, "rows": [], "merges": set(), "shape": (0, 0),
+                "subtables": [], "banner_cells": 0}
     return {
         "sheet_count": sheet_count,
-        "rows": trimmed,
-        "merges": norm_merges,
-        "shape": (len(trimmed), len(trimmed[0]) if trimmed else 0),
+        "rows": whole["rows"],
+        "merges": whole["merges"],
+        "shape": whole["shape"],
+        "subtables": all_subs,
+        "banner_cells": banner_cells,
+    }
+
+
+def _subtable_token_bag(sub: dict[str, Any]) -> Counter[str]:
+    bag: Counter[str] = Counter()
+    for row in sub["rows"]:
+        for v in row:
+            nv = relaxed_compare_norm(v)
+            if nv:
+                bag[nv] += 1
+    return bag
+
+
+def _evaluate_multi_subtable_loss(
+    gt_subs: list[dict[str, Any]],
+    act_subs: list[dict[str, Any]],
+    banner_cells: int,
+    s_teds_score: float,
+) -> dict[str, Any]:
+    """Evaluate business loss across optimally matched sub-tables on multi-table workbooks."""
+    ng, na = len(gt_subs), len(act_subs)
+    gt_bags = [_subtable_token_bag(s) for s in gt_subs]
+    act_bags = [_subtable_token_bag(s) for s in act_subs]
+
+    # Match each GT sub-table to the actual sheet with highest token overlap.
+    used_g: set[int] = set()
+    used_a: set[int] = set()
+    pairs: list[tuple[int, int]] = []
+    cand = []
+    for i in range(ng):
+        for j in range(na):
+            ov = sum(min(gt_bags[i][k], act_bags[j][k]) for k in gt_bags[i])
+            tot = max(1, sum(gt_bags[i].values()) + sum(act_bags[j].values()))
+            cand.append((2.0 * ov / tot, i, j))
+    cand.sort(reverse=True)
+    for _, i, j in cand:
+        if i not in used_g and j not in used_a:
+            used_g.add(i)
+            used_a.add(j)
+            pairs.append((i, j))
+
+    sheet_count_match = (ng == na)
+    all_dim_match = sheet_count_match
+    all_merges_match = sheet_count_match
+    all_cells_match = sheet_count_match and (banner_cells == 0)
+    empty_mismatch = banner_cells
+    text_typos = 0
+    text_omissions = banner_cells
+    gt_non_empty = banner_cells
+    key_total = 0
+    key_errors = 0
+    key_missing = 0
+    key_extra = 0
+    critical_errors = 0
+    shift_hits = 0
+    sample_diffs: list[dict[str, Any]] = []
+
+    for gi, ai in pairs:
+        g_rows, a_rows = gt_subs[gi]["rows"], act_subs[ai]["rows"]
+        gr, gc = gt_subs[gi]["shape"]
+        ar, ac = act_subs[ai]["shape"]
+        dm = (gr == ar and gc == ac)
+        mm = (gt_subs[gi]["merges"] == act_subs[ai]["merges"])
+        all_dim_match = all_dim_match and dm
+        all_merges_match = all_merges_match and mm
+
+        gt_key_fields: list[tuple[int, int, str]] = []
+        for r in range(gr):
+            for c in range(gc):
+                v = g_rows[r][c]
+                if v:
+                    gt_non_empty += 1
+                    if is_key_numeric_field(v):
+                        gt_key_fields.append((r, c, v))
+        key_total += len(gt_key_fields)
+        gt_num_coords = {(r, c) for r, c, _ in gt_key_fields}
+
+        for r in range(max(gr, ar)):
+            for c in range(max(gc, ac)):
+                gv = g_rows[r][c] if r < gr and c < gc else ""
+                av = a_rows[r][c] if r < ar and c < ac else ""
+                if bool(gv) != bool(av):
+                    empty_mismatch += 1
+                    if gv and not av:
+                        text_omissions += 1
+                elif gv and relaxed_compare_norm(gv) != relaxed_compare_norm(av):
+                    text_typos += 1
+
+        for r, c, gv in gt_key_fields:
+            av = a_rows[r][c] if (r < ar and c < ac) else ""
+            ok, why = numeric_values_business_equal(gv, av)
+            if not ok:
+                key_errors += 1
+                if why == "missing_value":
+                    key_missing += 1
+                if why in ("sign_error", "magnitude_error", "id_or_leading_zero_loss", "currency_mismatch"):
+                    critical_errors += 1
+                if len(sample_diffs) < 8:
+                    sample_diffs.append({"row": r + 1, "col": c + 1, "gt": gv, "actual": av, "reason": why})
+
+        for r in range(ar):
+            for c in range(ac):
+                if (r, c) not in gt_num_coords and is_key_numeric_field(a_rows[r][c]):
+                    gv = g_rows[r][c] if (r < gr and c < gc) else ""
+                    if not gv:
+                        key_extra += 1
+
+        pair_clean = (
+            dm and mm
+            and all(
+                (
+                    numeric_values_business_equal(g_rows[r][c], a_rows[r][c])[0]
+                    if is_key_numeric_field(g_rows[r][c])
+                    else relaxed_compare_norm(g_rows[r][c]) == relaxed_compare_norm(a_rows[r][c])
+                )
+                for r in range(gr)
+                for c in range(gc)
+            )
+        )
+        all_cells_match = all_cells_match and pair_clean
+
+    for gi in range(ng):
+        if gi in used_g:
+            continue
+        all_cells_match = False
+        for row in gt_subs[gi]["rows"]:
+            for v in row:
+                if v:
+                    gt_non_empty += 1
+                    text_omissions += 1
+                    empty_mismatch += 1
+                    if is_key_numeric_field(v):
+                        key_total += 1
+                        key_errors += 1
+                        key_missing += 1
+                        critical_errors += 1
+
+    structure_exact = sheet_count_match and all_dim_match and all_merges_match and (empty_mismatch == 0)
+    cats: list[str] = []
+    if not sheet_count_match:
+        cats.append("multi_table_miss_or_merge")
+    if not all_dim_match or not all_merges_match:
+        cats.append("structure_dim_or_merge_error")
+    if not all_dim_match and s_teds_score < 85.0:
+        cats.append("row_or_col_shift")
+    if text_omissions > 0:
+        cats.append("text_omission")
+    if text_typos > 0:
+        cats.append("char_typo")
+    if key_errors > 0:
+        cats.append("numeric_value_error")
+    if not cats and not all_cells_match:
+        cats.append("visual_style")
+
+    if not sheet_count_match:
+        stage = "table_detection"
+    elif not all_dim_match or not all_merges_match:
+        stage = "grid_structure"
+    elif key_errors > 0 or text_omissions > 0 or text_typos > 0:
+        stage = "ocr_text_or_number"
+    else:
+        stage = "none"
+
+    if not sheet_count_match:
+        impact = "critical_data_loss"
+    elif critical_errors > 0:
+        impact = "critical_numeric_error"
+    elif not all_dim_match or not all_merges_match or key_errors > 0:
+        impact = "structural_rework" if (not all_dim_match or not all_merges_match) else "numeric_rework"
+    elif not all_cells_match:
+        impact = "minor_text_edit"
+    else:
+        impact = "clean"
+
+    return {
+        "table_clean": all_cells_match,
+        "structure_exact": structure_exact,
+        "sheet_count_match": sheet_count_match,
+        "gt_cells_non_empty": gt_non_empty,
+        "key_numeric_total": key_total,
+        "key_numeric_errors": key_errors,
+        "key_numeric_missing": key_missing,
+        "key_numeric_extra": key_extra,
+        "critical_numeric_errors": critical_errors,
+        "shift_hits": shift_hits,
+        "error_categories": cats,
+        "earliest_stage": stage,
+        "user_impact": impact,
+        "sample_numeric_diffs": sample_diffs,
     }
 
 
@@ -355,6 +668,10 @@ def evaluate_business_loss(
         }
 
     act = _load_trimmed_sheet(actual_path)
+    if (gt["sheet_count"] >= 2 or act["sheet_count"] >= 2) and len(gt.get("subtables", [])) >= 2 and act.get("subtables"):
+        return _evaluate_multi_subtable_loss(
+            gt["subtables"], act["subtables"], gt.get("banner_cells", 0), s_teds_score
+        )
     act_rows = act["rows"]
     ar, ac = act["shape"]
     sheet_count_match = (gt["sheet_count"] == act["sheet_count"])

@@ -1779,6 +1779,261 @@ inline void populateAndBuildHtml(
   *matchedCount = matched;
 }
 
+// Reconstructs compound / staggered-row wired forms (e.g. customs declarations,
+// contracts, medical reports, air waybills) where every row band has crisp full-width
+// horizontal rules but different rows split vertically at non-aligned X coordinates
+// (e.g. 3 cols, 4 cols, 5 cols, 2 cols, 7 cols). Full-height vertical projections drop
+// single-row vertical dividers; scanning per-band dark vertical walls builds the exact
+// minimal atomic X-grid and pixel-exact colspans without affecting standard tables.
+inline bool tryCompoundStaggeredWiredGrid(
+    const cv::Mat& workBgr, const cv::Mat& workGray, const cv::Mat& hMask, const cv::Mat& vMask,
+    const std::vector<OcrBox>& workOcrBoxes, const cv::Mat& fullBgr,
+    const std::vector<OcrBox>& fullOcrBoxes, double workScale, const TableResult& neuralRes,
+    const table_scorer::TableEvidenceReport& neuralEv, const WiredGridConfig& cfg,
+    const std::function<std::vector<std::string>(const std::vector<cv::Mat>&)>& recBatch,
+    TableResult* out, table_scorer::TableEvidenceReport* cvEvOut) {
+  const int h = workGray.rows, w = workGray.cols;
+  if (h < 120 || w < 200 || neuralRes.grid.empty() || neuralRes.grid[0].empty()) return false;
+  const int outerCols = static_cast<int>(neuralRes.grid[0].size());
+
+  std::vector<int> rowProj((size_t)h, 0), colProj((size_t)w, 0);
+  for (int y = 0; y < h; ++y) rowProj[(size_t)y] = cv::countNonZero(hMask.row(y));
+  for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
+
+  int yFirst = -1, yLast = -1, xFirst = -1, xLast = -1;
+  for (int y = 0; y < h; ++y) {
+    if (rowProj[(size_t)y] >= w / 4) {
+      if (yFirst < 0) yFirst = y;
+      yLast = y;
+    }
+  }
+  for (int x = 0; x < w; ++x) {
+    if (colProj[(size_t)x] >= h / 4) {
+      if (xFirst < 0) xFirst = x;
+      xLast = x;
+    }
+  }
+  if (yFirst < 0 || xFirst < 0) return false;
+  const int effW = xLast - xFirst + 1;
+  const int effH = yLast - yFirst + 1;
+  if (effW < 200 || effH < 120) return false;
+
+  std::vector<double> heights;
+  double ocrMinY = 1e18, ocrMaxY = -1e18;
+  for (const auto& b : workOcrBoxes) {
+    if (b.text.empty()) continue;
+    heights.push_back(b.rect.y2 - b.rect.y1);
+    ocrMinY = std::min(ocrMinY, b.rect.y1);
+    ocrMaxY = std::max(ocrMaxY, b.rect.y2);
+  }
+  const double medH = medianOr(heights, 10.0);
+  const int effMinRowGap =
+      std::max(cfg.minRowGapPx, std::clamp((int)std::lround(medH * 0.45), 6, 18));
+  const int rowThresh = std::max(3, (int)(effW * cfg.lineProjMinRatio));
+
+  std::vector<char> rowKeep((size_t)h, 0);
+  for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
+  std::vector<int> workYs = clusterProjectionPeaks(rowProj, rowKeep, effMinRowGap);
+  if (workYs.size() < 5) return false;
+
+  const GridContrastProfile prof = estimateGridContrastProfile(workGray);
+  const int darkWallThr = std::clamp(prof.bgLuminance - 40, 120, 195);
+  const int minBandH = std::max(14, (int)std::lround(medH * 1.15));
+
+  cv::Mat combinedVMask = vMask.clone();
+  std::vector<int> allBandXs;
+  std::vector<std::vector<int>> distinctSchemas;
+
+  for (size_t ri = 0; ri + 1 < workYs.size(); ++ri) {
+    const int yTop = workYs[ri];
+    const int yBot = workYs[ri + 1];
+    const int y0 = yTop + 2;
+    const int y1 = yBot - 2;
+    const int bandH = y1 - y0;
+    if (bandH < minBandH) continue;
+
+    std::vector<const OcrBox*> bandOcr;
+    for (const auto& b : workOcrBoxes) {
+      if (b.text.empty()) continue;
+      if (b.rect.y2 > (double)y0 + 2.0 && b.rect.y1 < (double)y1 - 2.0) {
+        bandOcr.push_back(&b);
+      }
+    }
+
+    std::vector<int> rawHits;
+    for (int x = xFirst; x <= xLast; ++x) {
+      const bool isInterior = (x > xFirst + 4 && x < xLast - 4);
+      const int xL = std::max(0, x - 4);
+      const int xR = std::min(w - 1, x + 4);
+      int hits = 0;
+      for (int y = y0; y < y1; ++y) {
+        if (vMask.at<uchar>(y, x) != 0) {
+          ++hits;
+        } else {
+          const int gv = (int)workGray.at<uchar>(y, x);
+          if (gv < darkWallThr) {
+            if (!isInterior ||
+                ((int)workGray.at<uchar>(y, xL) >= gv + 20 &&
+                 (int)workGray.at<uchar>(y, xR) >= gv + 20)) {
+              ++hits;
+            }
+          }
+        }
+      }
+      if (hits * 100 < bandH * 72) continue;
+      if (isInterior) {
+        bool cutsText = false;
+        for (const OcrBox* ob : bandOcr) {
+          if ((double)x > ob->rect.x1 + 3.0 && (double)x < ob->rect.x2 - 3.0) {
+            cutsText = true;
+            break;
+          }
+        }
+        if (cutsText) continue;
+      }
+      rawHits.push_back(x);
+    }
+    if (rawHits.size() < 2) continue;
+
+    std::vector<int> bandXs;
+    int bSum = rawHits[0], bCnt = 1;
+    for (size_t k = 1; k < rawHits.size(); ++k) {
+      if (rawHits[k] - rawHits[k - 1] <= 6) {
+        bSum += rawHits[k];
+        ++bCnt;
+      } else {
+        bandXs.push_back((bSum + bCnt / 2) / bCnt);
+        bSum = rawHits[k];
+        bCnt = 1;
+      }
+    }
+    bandXs.push_back((bSum + bCnt / 2) / bCnt);
+    if (bandXs.size() < 2) continue;
+
+    for (int bx : bandXs) {
+      allBandXs.push_back(bx);
+      const int px0 = std::max(0, bx - 1);
+      const int px1 = std::min(w, bx + 2);
+      combinedVMask(cv::Rect(px0, yTop, px1 - px0, std::max(1, yBot - yTop + 1))).setTo(255);
+    }
+
+    bool seenSchema = false;
+    for (const auto& s : distinctSchemas) {
+      if (s.size() == bandXs.size()) {
+        bool same = true;
+        for (size_t k = 0; k < s.size(); ++k) {
+          if (std::abs(s[k] - bandXs[k]) > 10) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          seenSchema = true;
+          break;
+        }
+      }
+    }
+    if (!seenSchema) distinctSchemas.push_back(std::move(bandXs));
+  }
+
+  // Strict compound-form signature: >= 3 genuinely distinct per-row column layouts AND
+  // >= 3 distinct per-row column counts (e.g. 2-col, 3-col, 4-col, 5-col, 7-col rows),
+  // guaranteeing standard rectangular or colored-header/zebra tables never trigger.
+  std::vector<int> colCountSet;
+  for (const auto& s : distinctSchemas) {
+    const int cc = (int)s.size() - 1;
+    if (std::find(colCountSet.begin(), colCountSet.end(), cc) == colCountSet.end()) {
+      colCountSet.push_back(cc);
+    }
+  }
+  if (distinctSchemas.size() < 3 || colCountSet.size() < 3 || allBandXs.size() < 6) return false;
+
+  std::sort(allBandXs.begin(), allBandXs.end());
+  std::vector<int> workXs;
+  int clSum = allBandXs[0], clCnt = 1, clLast = allBandXs[0];
+  for (size_t k = 1; k < allBandXs.size(); ++k) {
+    if (allBandXs[k] - clLast <= 8) {
+      clSum += allBandXs[k];
+      ++clCnt;
+      clLast = allBandXs[k];
+    } else {
+      workXs.push_back((clSum + clCnt / 2) / clCnt);
+      clSum = allBandXs[k];
+      clCnt = 1;
+      clLast = allBandXs[k];
+    }
+  }
+  workXs.push_back((clSum + clCnt / 2) / clCnt);
+
+  const int C = (int)workXs.size() - 1;
+  if (C < 5 || C > 28) return false;
+
+  // Include outer title / footer OCR bands outside yFirst..yLast (matching detectGridCoordinates).
+  const double margin = std::max(10.0, medH * 0.5);
+  if (!workOcrBoxes.empty()) {
+    if (workYs.front() > (int)(medH * 0.5) && ocrMinY < workYs.front() - margin) {
+      workYs.insert(workYs.begin(), 0);
+    }
+    if (workYs.back() < h - 1 && ocrMaxY > workYs.back() + margin) {
+      workYs.push_back(h - 1);
+    }
+  }
+
+  // Require either strictly finer atomic columns or repair of trailing phantom empty cells.
+  int neuralTrailingEmpty = 0;
+  for (size_t r = 0; r < neuralRes.grid.size(); ++r) {
+    for (int c = outerCols - 1; c >= 0; --c) {
+      const bool covered = (r < neuralRes.spans.size() && (size_t)c < neuralRes.spans[r].size() &&
+                            (neuralRes.spans[r][(size_t)c].anchorRow >= 0 ||
+                             neuralRes.spans[r][(size_t)c].anchorCol >= 0));
+      if (covered) continue;
+      if (neuralRes.grid[r][(size_t)c].empty()) ++neuralTrailingEmpty;
+      else break;
+    }
+  }
+  if (C <= outerCols && neuralTrailingEmpty < 2) return false;
+
+  std::vector<CellRegion> regions;
+  if (!buildMergedCellsFromMasks(hMask, combinedVMask, workGray, workXs, workYs, cfg, &regions,
+                                 &workBgr)) {
+    return false;
+  }
+
+  std::vector<int> xs = workXs, ys = workYs;
+  if (workScale < 1.0) {
+    for (int& x : xs) {
+      if (x == workBgr.cols - 1) x = fullBgr.cols - 1;
+      else x = std::clamp((int)std::lround(x / workScale), 0, fullBgr.cols - 1);
+    }
+    for (int& y : ys) {
+      if (y == workBgr.rows - 1) y = fullBgr.rows - 1;
+      else y = std::clamp((int)std::lround(y / workScale), 0, fullBgr.rows - 1);
+    }
+  }
+
+  TableResult res;
+  int matched = 0;
+  populateAndBuildHtml(regions, fullOcrBoxes, xs, ys, &res, &matched, &fullBgr, recBatch);
+  if (res.grid.empty() || res.grid[0].empty()) return false;
+
+  const table_scorer::TableEvidenceReport cvEv = table_scorer::evaluateTableEvidence(
+      res, workOcrBoxes, hMask, combinedVMask, workBgr.cols, workBgr.rows,
+      /*allowSplitMultiColBox=*/true);
+
+  if (cvEv.rows < neuralEv.rows) return false;
+  if (cvEv.crossRuleCellMerges > 0 || cvEv.spatialOrderViolations > 0 ||
+      cvEv.unmatchedOcrBoxes > 0 || cvEv.interiorBlankRows > 0) {
+    return false;
+  }
+  if (cvEv.energy() > neuralEv.energy() + 1e-6) return false;
+  if (cvEv.totalChars < static_cast<int>(neuralEv.totalChars * 0.98)) return false;
+  if (cvEv.nonEmptyCells < neuralEv.nonEmptyCells) return false;
+
+  if (cvEvOut) *cvEvOut = cvEv;
+  *out = std::move(res);
+  return true;
+}
+
 }  // namespace wired_detail
 
 // Rebuilds a wired table from its own rules and compares the CV candidate against the
@@ -1840,6 +2095,13 @@ inline bool reconstructWiredTableFromGridLines(
     const table_scorer::TableEvidenceReport neuralEv = table_scorer::evaluateTableEvidence(
         neuralRes, *ocrForWork, hMask, vMask, workBgr.cols, workBgr.rows);
     if (neuralEvOut) *neuralEvOut = neuralEv;
+
+    if (tier == wired_detail::MaskTier::Standard &&
+        wired_detail::tryCompoundStaggeredWiredGrid(
+            workBgr, workGray, hMask, vMask, *ocrForWork, bgr, ocrBoxes, workScale, neuralRes,
+            neuralEv, tierCfg, recBatch, out, cvEvOut)) {
+      return true;
+    }
 
     std::vector<int> workXs, workYs;
     const bool hasCoords = wired_detail::detectGridCoordinates(
