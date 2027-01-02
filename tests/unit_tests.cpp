@@ -9,15 +9,21 @@
 #include <string>
 #include <vector>
 
+#include "atomic_export.h"
+#include "batch_state.h"
 #include "binary_delta.h"
 #include "doc_docx.h"
 #include "export_formats.h"
+#include "financial_value.h"
 #include "github_direct.h"
 #include "vlm_policy.h"
 #include "miniz.h"
 #include "ooxml_common.h"
 #include "pdf_merge.h"
+#include "proofread_engine.h"
 #include "table_candidates.h"
+#include "workspace_io.h"
+#include "workspace_state.h"
 #include "xlsx.h"
 #include "yaml_lite.h"
 
@@ -1056,6 +1062,448 @@ void testCandidateTournamentAndPdfWiredPreservation() {
   CHECK(bank.grid[1][3] == "李建国（房租）");
 }
 
+void testFinancialThreeLayerAndRules() {
+  using namespace tr::fin;
+
+  // REV-03 mandatory edge-case vectors
+  auto vZero = parseFinancialCell("00123");
+  CHECK(vZero.kind == SemanticKind::Identifier && !vZero.exportAsNumber && vZero.rawText == "00123");
+
+  auto vId18 = parseFinancialCell("11010119900307123X");
+  CHECK(vId18.kind == SemanticKind::Identifier && !vId18.exportAsNumber);
+
+  auto vCard16 = parseFinancialCell("6222021001123456");
+  CHECK(vCard16.kind == SemanticKind::Identifier && !vCard16.exportAsNumber);
+
+  auto vMobile = parseFinancialCell("13800138000");
+  CHECK(vMobile.kind == SemanticKind::Identifier && !vMobile.exportAsNumber);
+
+  auto vNeg = parseFinancialCell("-0.01");
+  CHECK(vNeg.okNumeric && vNeg.exportAsNumber && vNeg.hasExactFixed && vNeg.scaledMicros == -10000LL);
+
+  auto vUniNeg = parseFinancialCell("\xE2\x88\x92" "0.01");  // U+2212 minus
+  CHECK(vUniNeg.okNumeric && vUniNeg.hasExactFixed && vUniNeg.scaledMicros == -10000LL);
+
+  auto vAcc = parseFinancialCell("(1,234.50)");
+  CHECK(vAcc.okNumeric && vAcc.isAccountingNeg && vAcc.hasExactFixed &&
+        vAcc.scaledMicros == -1234500000LL && vAcc.exportAsNumber);
+
+  auto vPct = parseFinancialCell("1.20%");
+  CHECK(vPct.okNumeric && vPct.isPercent && vPct.exportAsNumber &&
+        std::abs(vPct.numericValue - 0.012) < 1e-9);
+
+  auto vCommaOk = parseFinancialCell("1,234");
+  CHECK(vCommaOk.okNumeric && vCommaOk.exportAsNumber && vCommaOk.scaledMicros == 1234000000LL);
+
+  // Malformed comma & European decimal MUST stay text (never guess!)
+  auto vBadComma = parseFinancialCell("1,234,56");
+  CHECK(vBadComma.kind == SemanticKind::Ambiguous && !vBadComma.exportAsNumber);
+  auto vEuro = parseFinancialCell("1.234,56");
+  CHECK(vEuro.kind == SemanticKind::Ambiguous && !vEuro.exportAsNumber);
+
+  // Ambiguous short date vs valid/invalid leap-year date
+  auto vAmbDate = parseFinancialCell("03/04/05");
+  CHECK(vAmbDate.kind == SemanticKind::Ambiguous && !vAmbDate.exportAsNumber);
+  auto vLeapOk = parseFinancialCell("2024-02-29");
+  CHECK(vLeapOk.isDate && vLeapOk.exportAsNumber);
+  auto vLeapBad = parseFinancialCell("2023-02-29");
+  CHECK(!vLeapBad.isDate && !vLeapBad.exportAsNumber);
+
+  // Placeholder dash distinct from empty and distinct from 0
+  auto vDash = parseFinancialCell("\xE2\x80\x94");  // —
+  CHECK(vDash.kind == SemanticKind::PlaceholderDash && !vDash.okNumeric && !vDash.exportAsNumber);
+
+  // Chinese 万元 unit preserved (not silently stripped into raw Excel number)
+  auto vWan = parseFinancialCell("12.5\xE4\xB8\x87\xE5\x85\x83");  // 12.5万元
+  CHECK(vWan.okNumeric && vWan.unitScale == UnitScale::WanYuan && !vWan.exportAsNumber);
+
+  // Force-text override respects user intent
+  auto vForced = parseFinancialCell("123.45", /*forceText=*/true);
+  CHECK(vForced.okNumeric && !vForced.exportAsNumber && vForced.reason == "explicit_user_text");
+
+  // Exact fixed-point sum: 0.10 + 0.20 == 0.30, intentional 500 mismatch flagged without altering details,
+  // and mixed currency/unit rows skipped rather than summed!
+  std::vector<std::vector<std::string>> finRows = {
+      {"项目", "精确小数", "差500元", "混币种", "混单位"},
+      {"A", "0.10", "1,000.00", "¥100.00", "10万元"},
+      {"B", "0.20", "2,000.00", "$100.00", "5元"},
+      {"合计", "0.30", "3,500.00", "¥200.00", "15万元"},
+  };
+  auto audits = auditFinancialSums(finRows);
+  bool okDec = false, okDiff500 = false, okMixCurr = false, okMixUnit = false;
+  for (const auto& a : audits) {
+    if (a.row == 3 && a.col == 1) okDec = (a.status == SumCheckStatus::Matched && a.diffMicros == 0);
+    if (a.row == 3 && a.col == 2) {
+      okDiff500 = (a.status == SumCheckStatus::Mismatch && std::llabs(a.diffMicros - 500000000LL) == 0);
+    }
+    if (a.row == 3 && a.col == 3) okMixCurr = (a.status == SumCheckStatus::SkippedMixedCurrency && a.formula.empty());
+    if (a.row == 3 && a.col == 4) okMixUnit = (a.status == SumCheckStatus::SkippedMixedUnit && a.formula.empty());
+  }
+  CHECK(okDec && okDiff500 && okMixCurr && okMixUnit);
+
+  // Separate writeSumFormulas toggle: verifySums=true + writeSumFormulas=false must emit ZERO <f> formulas!
+  tr::XlsxOptions noFormulaOpt;
+  noFormulaOpt.smartTypes = true;
+  noFormulaOpt.verifySums = true;
+  noFormulaOpt.writeSumFormulas = false;
+  const std::string bytesNoF = tr::buildXlsxBytes(finRows, "NoFormula", nullptr, nullptr, noFormulaOpt);
+  CHECK(bytesNoF.find("<f>") == std::string::npos);
+  CHECK(bytesNoF.find("FFFEE2E2") != std::string::npos);  // mismatch highlight still present
+
+  // User forceTextMask prevents smart numeric conversion even with smartTypes=true
+  std::vector<std::vector<bool>> forceMask(4, std::vector<bool>(5, false));
+  forceMask[1][1] = true;
+  const std::string bytesMask =
+      tr::buildXlsxBytes(finRows, "Mask", nullptr, nullptr, noFormulaOpt, nullptr, nullptr, nullptr, &forceMask);
+  CHECK(bytesMask.find("t=\"inlineStr\"><is><t xml:space=\"preserve\">0.10</t>") != std::string::npos);
+
+  // REV-04 financial rules: running balance + OCR 0/O confusion + reverse-order safe guard
+  std::vector<std::vector<std::string>> stmtRows = {
+      {"交易日期", "交易金额", "余额", "身份证号"},
+      {"2026-01-01", "100.00", "1,000.00", "110101199001011234"},
+      {"2026-01-02", "-200.00", "800.00", "11010119900101123"},  // 17 chars -> length anomaly
+      {"2026-01-03", "+500.00", "1,300.00", "110101199001011234"},
+      {"2026-01-04", "10O.00", "1,500.00", "110101199001011234"},  // 'O' in numeric col!
+      {"2026-01-05", "-100.00", "1,200.00", "110101199001011234"}, // expected 1400, actual 1200!
+  };
+  auto rw = auditFinancialRules(stmtRows);
+  bool sawOcrConf = false, sawIdLen = false, sawBalErr = false;
+  for (const auto& w : rw) {
+    if (w.kind == RuleWarningKind::OcrDigitConfusion && w.row == 4 && w.col == 1) sawOcrConf = true;
+    if (w.kind == RuleWarningKind::IdLengthAnomaly && w.row == 2 && w.col == 3) sawIdLen = true;
+    if (w.kind == RuleWarningKind::RunningBalanceMismatch && w.row == 5 && w.col == 2) sawBalErr = true;
+  }
+  CHECK(sawOcrConf && sawIdLen && sawBalErr);
+}
+
+void testProofreadEngineHonestyAndNav() {
+  using namespace tr::proofread;
+
+  // Case 1: All unknown confidence (-1.0) and 0 applicable sums -> MUST NOT claim "置信度良好" or "校验通过"
+  std::vector<std::vector<std::string>> gUnknown = {{"科目", "金额"}, {"办公费", "100.00"}};
+  std::vector<std::vector<float>> cUnknown(2, std::vector<float>(2, -1.0f));
+  SheetProofreadInput in1;
+  in1.grid = &gUnknown;
+  in1.legacyConf = &cUnknown;
+  auto rep1 = analyzeSheet(in1);
+  CHECK(rep1.totalContentCells == 4 && rep1.scoredCells == 0 && rep1.unscoredCells == 4);
+  CHECK(rep1.sumChecksApplicable == 0 && rep1.flagged.empty());
+  const std::string sum1 = formatSheetSummaryUtf8(rep1);
+  CHECK(sum1.find("未发现已检查项目中的异常") != std::string::npos);
+  CHECK(sum1.find("未评估 4 格") != std::string::npos);
+  CHECK(sum1.find("未找到可校验合计") != std::string::npos);
+  CHECK(sum1.find("所有单元格置信度良好") == std::string::npos);
+
+  // Case 2: Boundary 0.849 vs 0.85 + merged covered slave not double-counted + multi-reason cell counted once
+  std::vector<std::vector<std::string>> gMix = {
+      {"项目", "金额"},
+      {"A", "100.00"},
+      {"B", "200.00"},
+      {"合计", "350.00"},  // sum mismatch AND low conf 0.70 -> ONE flagged cell with 2 reasons!
+  };
+  std::vector<std::vector<CellProofreadMeta>> meta(4, std::vector<CellProofreadMeta>(2));
+  meta[1][1].modelConf = 0.849f;  // flagged!
+  meta[2][1].modelConf = 0.850f;  // NOT flagged!
+  meta[3][1].modelConf = 0.700f;  // low conf + sum mismatch -> 1 cell, 2 reasons!
+  SheetProofreadInput in2;
+  in2.grid = &gMix;
+  in2.meta = &meta;
+  auto rep2 = analyzeSheet(in2);
+  CHECK(rep2.flagged.size() == 2);
+  const CellFlagItem* fSum = rep2.flagAt(3, 1);
+  CHECK(fSum != nullptr && fSum->reasons.size() == 2 && fSum->hasSumMismatch);
+
+  // Circular F8 / Shift+F8 visits every flagged cell exactly once
+  int i0 = findNextFlaggedIndex(rep2, -1, -1, false);
+  int i1 = findNextFlaggedIndex(rep2, rep2.flagged[(size_t)i0].row, rep2.flagged[(size_t)i0].col, false);
+  int i2 = findNextFlaggedIndex(rep2, rep2.flagged[(size_t)i1].row, rep2.flagged[(size_t)i1].col, false);
+  int iRev = findNextFlaggedIndex(rep2, rep2.flagged[(size_t)i0].row, rep2.flagged[(size_t)i0].col, true);
+  CHECK(i0 == 0 && i1 == 1 && i2 == 0 && iRev == 1);
+
+  // Anonymized exception CSV must NOT leak raw text "合计" or raw monetary value "350.00"
+  auto wbRep = analyzeWorkbook({in2});
+  const std::string csv = exportAnonymizedExceptionCsv(wbRep, "anon_doc_01", 7);
+  CHECK(csv.find("anon_doc_01,7,1,B4") != std::string::npos);
+  CHECK(csv.find("sum_mismatch") != std::string::npos);
+  CHECK(csv.find("合计") == std::string::npos);
+  CHECK(csv.find("350.00") == std::string::npos);
+}
+
+void testWorkspaceHistoryAndStructuralMapping() {
+  using namespace tr::workspace;
+
+  DocumentSession doc;
+  const uint64_t gen1 = doc.beginNewDocument("test.png", "fp123", false, false);
+  CHECK(doc.isTaskCurrent(doc.documentId, gen1));
+
+  // Build 3 sheets to verify multi-sheet isolation
+  doc.sheets.resize(3);
+  for (int s = 0; s < 3; ++s) {
+    TableState ts;
+    ts.sheetName = "S" + std::to_string(s + 1);
+    ts.grid = {{"Item", "Val"}, {"A", "100"}, {"B", "200"}, {"Total", "300"}};
+    std::vector<std::vector<float>> conf(4, std::vector<float>(2, 0.96f));
+    conf[1][1] = 0.65f;  // low conf on (1,1)
+    std::vector<std::vector<tr::CellNormRect>> boxes(4, std::vector<tr::CellNormRect>(2));
+    boxes[1][1] = {0.5f, 0.25f, 0.9f, 0.5f};
+    ts.initMetaFromRecognition(conf, boxes, s, 0);
+    doc.sheets[(size_t)s].resetFromRecognition(ts);
+  }
+  doc.markSaved();
+  CHECK(!doc.hasUnsavedWork());
+
+  // Edit low-conf cell on sheet 0: modelConf MUST remain 0.65f (never faked to 1.0!)
+  auto& s0 = doc.sheets[0];
+  CHECK(s0.editCell(1, 1, "150"));
+  CHECK(doc.hasUnsavedWork());
+  CHECK(std::fabs(s0.current.meta[1][1].modelConf - 0.65f) < 1e-4f);
+  CHECK(s0.current.meta[1][1].userEdited && !s0.current.meta[1][1].userVerified);
+  // Sheet 1 & 2 completely untouched
+  CHECK(!doc.sheets[1].isModifiedFromOriginal() && !doc.sheets[2].isModifiedFromOriginal());
+
+  // Explicitly verify, then edit again -> old verification MUST be invalidated!
+  CHECK(s0.verifyCell(1, 1));
+  CHECK(s0.current.meta[1][1].isVerificationValidFor("150"));
+  CHECK(s0.editCell(1, 1, "160"));
+  CHECK(!s0.current.meta[1][1].isVerificationValidFor("160"));
+
+  // Undo & redo preserve metadata cleanly
+  CHECK(s0.undo());
+  CHECK(s0.current.grid[1][1] == "150" && s0.current.meta[1][1].isVerificationValidFor("150"));
+  CHECK(s0.redo());
+  CHECK(s0.current.grid[1][1] == "160" && !s0.current.meta[1][1].isVerificationValidFor("160"));
+
+  // Insert row at index 1: (1,1) shifts to (2,1), new row (1,1) has unknown conf (-1.0f)!
+  CHECK(s0.insertRows(1, 1));
+  CHECK(s0.current.rows() == 5);
+  CHECK(s0.current.meta[1][1].modelConf < 0.0f);
+  CHECK(std::fabs(s0.current.meta[2][1].modelConf - 0.65f) < 1e-4f);
+  CHECK(s0.current.meta[2][1].origin.hasExactBox);
+
+  // Insert col at index 0: (2,1) shifts to (2,2), new col 0 is unknown (-1.0f)
+  CHECK(s0.insertCols(0, 1));
+  CHECK(s0.current.cols() == 3);
+  CHECK(s0.current.meta[2][0].modelConf < 0.0f);
+  CHECK(std::fabs(s0.current.meta[2][2].modelConf - 0.65f) < 1e-4f);
+
+  // Undo both structural edits -> exact restoration!
+  CHECK(s0.undo() && s0.undo());
+  CHECK(s0.current.rows() == 4 && s0.current.cols() == 2);
+  CHECK(std::fabs(s0.current.meta[1][1].modelConf - 0.65f) < 1e-4f);
+
+  // Stale background task generation rejected
+  const uint64_t gen2 = doc.nextTaskGeneration();
+  CHECK(!doc.isTaskCurrent(doc.documentId, gen1));
+  CHECK(doc.isTaskCurrent(doc.documentId, gen2));
+}
+
+void testWorkspacePersistenceAndRecovery() {
+  using namespace tr::workspace;
+  using namespace tr::workspace_io;
+
+  const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "snap2excel_ut_ws";
+  std::filesystem::create_directories(tmpDir);
+  const std::string srcFile = (tmpDir / "src.txt").string();
+  {
+    std::ofstream f(srcFile, std::ios::binary);
+    f << "source-image-bytes-v1";
+  }
+
+  DocumentSession doc;
+  doc.beginNewDocument(srcFile, computeSourceFingerprint(srcFile), /*sensitive=*/false, false);
+  doc.sheets.resize(1);
+  TableState ts;
+  ts.sheetName = "Sheet1";
+  ts.grid = {{"A", "B"}, {"1", "2"}};
+  ts.initMetaFromRecognition({{0.9f, 0.7f}, {0.95f, 0.6f}},
+                             {{{0, 0, 0.5f, 0.5f}, {0.5f, 0, 1, 0.5f}},
+                              {{0, 0.5f, 0.5f, 1}, {0.5f, 0.5f, 1, 1}}}, 0, 0);
+  doc.sheets[0].resetFromRecognition(ts);
+  doc.sheets[0].editCell(1, 1, "200");
+  doc.sheets[0].verifyCell(1, 1);
+
+  DraftPolicy pol;
+  const std::string wsPath = (tmpDir / "session_1.s2ew").string();
+  std::wstring err;
+  CHECK(saveWorkspaceFile(wsPath, doc, pol, "1.3.4", "sess-1", &err));
+
+  // Save a second generation so `.bak` exists with v1
+  doc.sheets[0].editCell(1, 0, "100");
+  CHECK(saveWorkspaceFile(wsPath, doc, pol, "1.3.4", "sess-1", &err));
+
+  auto loaded = loadWorkspaceWithBackupFallback(wsPath);
+  CHECK(loaded.status == LoadStatus::Ok && loaded.sourceExists && loaded.sourceFingerprintMatched);
+  CHECK(loaded.session.sheets.size() == 1 && loaded.session.sheets[0].current.grid[1][0] == "100");
+  CHECK(loaded.session.sheets[0].current.meta[1][1].isVerificationValidFor("200"));
+  CHECK(loaded.session.sheets[0].current.meta[1][1].origin.hasExactBox);
+
+  // Corrupt primary draft -> must automatically recover previous generation from `.bak`!
+  {
+    std::ofstream corrupt(wsPath, std::ios::binary | std::ios::trunc);
+    corrupt << "CORRUPTED_MID_CRASH";
+  }
+  auto recovered = loadWorkspaceWithBackupFallback(wsPath);
+  CHECK(recovered.status == LoadStatus::OkFromBackup);
+  CHECK(recovered.session.sheets[0].current.grid[1][1] == "200");
+
+  // Sensitive document blocked from auto-saving on disk!
+  DocumentSession sens = doc;
+  sens.isSensitive = true;
+  const std::string sensPath = (tmpDir / "sensitive.s2ew").string();
+  std::filesystem::remove(sensPath);
+  CHECK(!saveWorkspaceFile(sensPath, sens, pol, "1.3.4", "sess-2", &err, /*isExplicitUserSave=*/false));
+  CHECK(!std::filesystem::exists(sensPath));
+
+  // Unknown newer schema version rejected & never overwritten!
+  WorkspaceFileMeta futureMeta;
+  futureMeta.schemaVersion = 99u;
+  const std::string futureBytes = serializeWorkspaceBytes(doc, futureMeta);
+  const std::string futurePath = (tmpDir / "future_v99.s2ew").string();
+  {
+    std::ofstream f(futurePath, std::ios::binary | std::ios::trunc);
+    f.write(futureBytes.data(), static_cast<std::streamsize>(futureBytes.size()));
+  }
+  auto futRes = loadWorkspaceWithBackupFallback(futurePath);
+  CHECK(futRes.status == LoadStatus::NewerSchemaUnsupported);
+  CHECK(!saveWorkspaceFile(futurePath, doc, pol, "1.3.4", "sess-1", &err, /*isExplicitUserSave=*/true));
+
+  // Source modification disables ungrounded bbox overlay on recovery
+  {
+    std::ofstream f(srcFile, std::ios::binary | std::ios::trunc);
+    f << "MODIFIED_SOURCE_FILE_CONTENT";
+  }
+  auto afterMod = loadWorkspaceWithBackupFallback(wsPath);
+  CHECK(afterMod.status == LoadStatus::OkFromBackup && afterMod.sourceExists &&
+        !afterMod.sourceFingerprintMatched);
+  CHECK(!afterMod.session.sheets[0].current.meta[1][1].origin.hasExactBox);
+}
+
+void testAtomicExportAndBatchIdempotency() {
+  using namespace tr::atomic_io;
+  using namespace tr::batch;
+
+  const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "snap2excel_ut_io";
+  std::filesystem::create_directories(tmpDir);
+
+  // OUT-01: Pre-existing target file MUST remain untouched when export fails validation
+  const std::string targetXlsx = (tmpDir / "protected.xlsx").string();
+  const std::string sentinel = "EXISTING_GOOD_WORKBOOK_SENTINEL_BYTES";
+  {
+    std::ofstream f(targetXlsx, std::ios::binary | std::ios::trunc);
+    f.write(sentinel.data(), static_cast<std::streamsize>(sentinel.size()));
+  }
+  std::wstring err;
+  const std::string badZip = "NOT_A_VALID_ZIP_PAYLOAD_AT_ALL_012345678901234567890123456789012345";
+  CHECK(!writeFileBytesAtomic(targetXlsx, badZip.data(), badZip.size(), {"[Content_Types].xml"}, &err));
+  std::string afterFail;
+  CHECK(tr::readFileBytes(targetXlsx, afterFail) && afterFail == sentinel);
+
+  // Excel cell limit check rejects >32767 char cell cleanly without silent truncation
+  std::vector<std::vector<std::string>> hugeCell = {{std::string(40000, 'X')}};
+  std::string capErr;
+  CHECK(!checkExcelGridLimits(hugeCell, capErr) && !capErr.empty());
+
+  // SAVE-03: Batch queue collision, recursive guard, idempotent resume, user-edit protection, WPS no-replay
+  BatchQueue q;
+  q.batchId = "b-001";
+  q.outputDir = (tmpDir / "out").string();
+  std::filesystem::create_directories(q.outputDir);
+
+  BatchItem it1;
+  it1.inputPath = (tmpDir / "folderA" / "report.png").string();
+  it1.sourceFingerprint = "fpA";
+  it1.configKey = "auto";
+  BatchItem it2;
+  it2.inputPath = (tmpDir / "folderB" / "report.png").string();  // duplicate stem!
+  it2.sourceFingerprint = "fpB";
+  it2.configKey = "auto";
+  BatchItem it3;
+  it3.inputPath = (tmpDir / "out" / "recursive.png").string();  // inside outputDir!
+  it3.sourceFingerprint = "fpC";
+  it3.configKey = "auto";
+  BatchItem it4;
+  it4.inputPath = (tmpDir / "folderA" / "wps_job.png").string();
+  it4.sourceFingerprint = "fpD";
+  it4.hasExternalSideEffect = true;
+  it4.state = ItemState::Running;  // interrupted mid-WPS write!
+
+  q.items = {it1, it2, it3, it4};
+  q.resolveOutputCollisions(".xlsx");
+  CHECK(q.items[0].outputPath != q.items[1].outputPath);
+  CHECK(q.items[1].outputPath.find("report-2.xlsx") != std::string::npos);
+  CHECK(q.items[2].state == ItemState::Skipped);
+
+  // Commit item 0, verify idempotent skip on resume, then simulate user edit -> protected!
+  {
+    std::ofstream f(q.items[0].outputPath, std::ios::binary | std::ios::trunc);
+    f << "COMMITTED_OUTPUT_V1";
+  }
+  q.markCommitted(q.items[0]);
+  CHECK(!q.shouldRunOnResume(q.items[0]));  // already committed & intact -> skip
+  {
+    std::ofstream f(q.items[0].outputPath, std::ios::binary | std::ios::trunc);
+    f << "USER_MANUALLY_EDITED_EXCEL_CONTENT";
+  }
+  CHECK(!q.shouldRunOnResume(q.items[0]));  // user edited -> NEVER overwrite!
+  CHECK(q.items[0].state == ItemState::NeedsUser &&
+        q.items[0].failureClass == FailureClass::UserModifiedTarget);
+
+  // Interrupted WPS item MUST NOT auto-replay!
+  CHECK(!q.shouldRunOnResume(q.items[3]));
+  CHECK(q.items[3].state == ItemState::NeedsUser &&
+        q.items[3].failureClass == FailureClass::ExternalSideEffectAmbiguous);
+
+  // Checkpoint save/load round-trip
+  const std::string ckptPath = (tmpDir / "batch.ckpt").string();
+  CHECK(q.saveCheckpoint(ckptPath, &err));
+  BatchQueue qLoaded;
+  CHECK(qLoaded.loadCheckpoint(ckptPath) && qLoaded.items.size() == 4);
+  CHECK(qLoaded.items[1].outputPath == q.items[1].outputPath);
+}
+
+void testPdfMergeNonContiguousAndAccountGuard() {
+  using namespace tr;
+  // 1. Non-contiguous pages (1-3, 5) MUST NOT auto-merge across the gap (page 4 skipped).
+  PdfPageTable p1;
+  p1.pageStart = 1;
+  p1.pageEnd = 3;
+  p1.grid = {{"交易日期", "摘要", "金额"}, {"2026-01-01", "工资", "10000.00"}};
+  PdfPageTable p5;
+  p5.pageStart = 5;
+  p5.pageEnd = 5;
+  p5.grid = {{"交易日期", "摘要", "金额"}, {"2026-01-20", "房租", "-3000.00"}};
+  auto nonContig = mergePdfPageTables({p1, p5}, /*stripPageNoise=*/true);
+  CHECK(nonContig.size() == 2);
+  CHECK(nonContig[0].pageStart == 1 && nonContig[0].pageEnd == 3);
+  CHECK(nonContig[1].pageStart == 5 && nonContig[1].pageEnd == 5);
+
+  // 2. Consecutive pages with conflicting explicit account metadata MUST stay separate!
+  PdfPageTable acctA;
+  acctA.pageStart = 1;
+  acctA.pageEnd = 1;
+  acctA.grid = {{"账号：6222021234560001", "", ""},
+                {"交易日期", "摘要", "金额"},
+                {"2026-01-01", "入账", "500.00"}};
+  PdfPageTable acctB;
+  acctB.pageStart = 2;
+  acctB.pageEnd = 2;
+  acctB.grid = {{"账号：6222029999998888", "", ""},
+                {"交易日期", "摘要", "金额"},
+                {"2026-01-02", "出账", "-100.00"}};
+  auto diffAccts = mergePdfPageTables({acctA, acctB}, /*stripPageNoise=*/true);
+  CHECK(diffAccts.size() == 2);
+
+  // 3. Consecutive pages of the SAME statement/account still merge cleanly & dedupe header.
+  PdfPageTable acctA2;
+  acctA2.pageStart = 2;
+  acctA2.pageEnd = 2;
+  acctA2.grid = {{"交易日期", "摘要", "金额"}, {"2026-01-03", "消费", "-50.00"}};
+  auto sameAcct = mergePdfPageTables({acctA, acctA2}, /*stripPageNoise=*/true);
+  CHECK(sameAcct.size() == 1);
+  CHECK(sameAcct[0].grid.size() == 4);
+  CHECK(sameAcct[0].pageStart == 1 && sameAcct[0].pageEnd == 2);
+}
+
 int main(int argc, char** argv) {
   testOoxmlSanitizeAndZip();
   testVlmEscalationAndDevicePolicy();
@@ -1064,6 +1512,12 @@ int main(int argc, char** argv) {
   testYamlLiteParser();
   testSmartNumberParsing();
   testCommercialXlsxStyleAndSumAudit();
+  testFinancialThreeLayerAndRules();
+  testProofreadEngineHonestyAndNav();
+  testWorkspaceHistoryAndStructuralMapping();
+  testWorkspacePersistenceAndRecovery();
+  testAtomicExportAndBatchIdempotency();
+  testPdfMergeNonContiguousAndAccountGuard();
   testXlsxGenerationAndSheetNames();
   testMarkdownAndTextExport();
   testDocxTableAndChartOoxml();

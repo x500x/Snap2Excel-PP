@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Snap2Excel-PP Independent Blind Test Manifest (QA-03)",
+  "type": "object",
+  "required": ["schema_version", "tier", "frozen_at", "target_quotas", "samples"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "tier": { "type": "string", "enum": ["pilot_100", "full_1000"] },
+    "frozen_at": { "type": "string" },
+    "target_quotas": {
+      "type": "object",
+      "properties": {
+        "bank_statement": { "type": "integer" },
+        "financial_report": { "type": "integer" },
+        "engineering_boq": { "type": "integer" },
+        "invoice_detail": { "type": "integer" },
+        "general_screenshot": { "type": "integer" },
+        "phone_photo": { "type": "integer" },
+        "borderless_threeline": { "type": "integer" },
+        "multipage_pdf": { "type": "integer" },
+        "extreme": { "type": "integer" }
+      }
+    },
+    "samples": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id", "primary_scenario", "input_relpath", "gt_xlsx_relpath",
+          "input_sha256", "template_family", "license", "usage_rights",
+          "anonymized", "language", "layout_type", "retention_until",
+          "annotators", "arbitrated"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "primary_scenario": {
+            "type": "string",
+            "enum": [
+              "bank_statement", "financial_report", "engineering_boq",
+              "invoice_detail", "general_screenshot", "phone_photo",
+              "borderless_threeline", "multipage_pdf", "extreme"
+            ]
+          },
+          "input_relpath": { "type": "string" },
+          "gt_xlsx_relpath": { "type": "string" },
+          "input_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "template_family": { "type": "string" },
+          "license": { "type": "string" },
+          "usage_rights": { "type": "string" },
+          "anonymized": { "type": "boolean" },
+          "language": { "type": "string" },
+          "layout_type": { "type": "string" },
+          "retention_until": { "type": "string" },
+          "annotators": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
+          "arbitrated": { "type": "boolean" },
+          "unreadable_regions": { "type": "array", "items": { "type": "object" } },
+          "page_count": { "type": "integer", "minimum": 1 },
+          "expected_table_count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    }
+  }
+}

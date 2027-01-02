@@ -157,6 +157,18 @@ SPDX-License-Identifier: MIT
 Licensed under the MIT License.
 
 ================================================================================
+minidocx & pugixml
+================================================================================
+
+minidocx (https://github.com/totravel/minidocx)
+Copyright (c) 2022-2024 Xie Zequn
+Licensed under the MIT License. Full text: third_party/minidocx/LICENSE.
+
+pugixml 1.13 (https://pugixml.org)
+Copyright (c) 2006-2022 Arseny Kapoulkine
+Licensed under the MIT License.
+
+================================================================================
 miniz
 ================================================================================
 
@@ -199,7 +211,16 @@ The model files used by Snap2Excel-PP are not part of this source repository.
 They are downloaded separately at runtime and remain subject to their own
 upstream licenses:
 
-  - MinerU2.5-Pro-1.2B (OpenDataLab)
-  - PP-OCR, PP-LCNet, SLANet_plus and RT-DETR-L models (PaddlePaddle)
+  - MinerU2.5-Pro-1.2B (OpenDataLab — MinerU Open Source License: Apache-2.0
+    plus commercial threshold & online-service attribution terms)
+  - PP-OCR, PP-LCNet, SLANet/SLANeXt, RT-DETR-L, PP-DocLayout, UVDoc, and
+    PP-FormulaNet_plus-M models (PaddlePaddle — Apache License 2.0)
+  - Big-LaMa inpainting weights (Samsung AI — Apache License 2.0)
+  - RealESRGAN_x4v3 weights (Tencent ARC / Xintao Wang — BSD 3-Clause License)
+  - WatermarkDet_YOLO11 optional detector weights (derived from YOLO11;
+    commercial/enterprise redistribution requires verifying upstream Ultralytics
+    AGPL-3.0 compliance or disabling/replacing with an Apache-2.0 detector)
+  - WiredLineUNet grid-line segmentation weights (Snap2Excel-PP — Apache License 2.0)
 
-Refer to each model's distribution page for its license terms.
+Refer to each model's distribution page and docs/compliance/license_ledger.md
+for complete license terms and commercial redistribution obligations.

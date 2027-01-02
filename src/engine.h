@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -1004,7 +1006,12 @@ class Engine {
   }
 
   // Zero-allocation single-input/single-output path: reuses `out.data` capacity across calls.
-  void runSingleInto(const Tensor& in, Tensor& out, bool shrinkCpuArena = false) {
+  // Optional `timeoutMs` / `cancel` attaches a race-free Ort::RunOptions::SetTerminate() watchdog
+  // so autoregressive ONNX models (e.g. PP-FormulaNet_plus-M) can never hang indefinitely.
+  void runSingleInto(const Tensor& in, Tensor& out, bool shrinkCpuArena = false,
+                     int timeoutMs = 0, const std::atomic<bool>* cancel = nullptr,
+                     bool* timedOut = nullptr) {
+    if (timedOut) *timedOut = false;
     if (inputNames_.size() != 1) throw std::runtime_error("model expects != 1 input");
     if (outputNames_.size() != 1) throw std::runtime_error("model expects != 1 output");
     if (ov_) {
@@ -1019,15 +1026,79 @@ class Engine {
         memInfo, const_cast<float*>(in.data.data()), in.data.size(), shp.data(), shp.size());
     const char* inName = inputNames_[0].c_str();
     const char* outName = outputNames_[0].c_str();
+    const bool needWatchdog = (timeoutMs > 0 || cancel != nullptr);
     Ort::RunOptions runOpts{nullptr};
-    if (shrinkCpuArena && !usingGpu_) {
+    if ((shrinkCpuArena && !usingGpu_) || needWatchdog) {
       runOpts = Ort::RunOptions{};
-      runOpts.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+      if (shrinkCpuArena && !usingGpu_) {
+        runOpts.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+      }
     }
+
+    std::mutex wdMtx;
+    std::condition_variable wdCv;
+    bool wdDone = false;
+    std::atomic<bool> wdTimedOut{false};
+    std::atomic<bool> wdCancelled{false};
+    std::thread wdThread;
+    struct WatchdogGuard {
+      std::mutex& mtx;
+      std::condition_variable& cv;
+      bool& done;
+      std::thread& thr;
+      void stop() {
+        if (!thr.joinable()) return;
+        {
+          std::lock_guard<std::mutex> lk(mtx);
+          done = true;
+        }
+        cv.notify_all();
+        thr.join();
+      }
+      ~WatchdogGuard() { stop(); }
+    } wdGuard{wdMtx, wdCv, wdDone, wdThread};
+
+    if (needWatchdog) {
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 3600000);
+      wdThread = std::thread([&]() {
+        std::unique_lock<std::mutex> lk(wdMtx);
+        while (!wdDone) {
+          if (cancel && cancel->load(std::memory_order_relaxed)) {
+            wdCancelled.store(true, std::memory_order_relaxed);
+            try {
+              runOpts.SetTerminate();
+            } catch (...) {
+            }
+            break;
+          }
+          if (timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) {
+            wdTimedOut.store(true, std::memory_order_relaxed);
+            try {
+              runOpts.SetTerminate();
+            } catch (...) {
+            }
+            break;
+          }
+          wdCv.wait_for(lk, std::chrono::milliseconds(40));
+        }
+      });
+    }
+
     std::vector<Ort::Value> ortOuts;
     try {
       ortOuts = session_->Run(runOpts, &inName, &inVal, 1, &outName, 1);
+      wdGuard.stop();
     } catch (const Ort::Exception&) {
+      wdGuard.stop();
+      if (wdTimedOut.load(std::memory_order_relaxed)) {
+        if (timedOut) *timedOut = true;
+        out = Tensor{};
+        return;
+      }
+      if (wdCancelled.load(std::memory_order_relaxed)) {
+        throw;
+      }
       if (usingCuda_) {
         fallbackFromCuda();
       } else if (usingDml_) {

@@ -2357,14 +2357,44 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
     if (!allUnspanned || (int)matchedRows.size() < 4 || maxX - minX < 24) continue;
 
     const int spanW = maxX - minX;
+    // Identify leading non-numeric spanning header rows (e.g. "Projected benefit / obligation
+    // exceeds / plan assets" sitting above two glued year columns "2016 2015") so they become
+    // colspan=2 spanning headers instead of blocking the data-row zero-ink river split!
+    auto rowLooksNumericOrShortPair = [&](int r) -> bool {
+      const std::string& txt = res->grid[(size_t)r][(size_t)c];
+      int digits = 0;
+      for (unsigned char ch : txt) {
+        if (ch >= '0' && ch <= '9') ++digits;
+      }
+      if (digits >= 2) return true;
+      if (txt.find("N/A") != std::string::npos || txt.find("—") != std::string::npos) return true;
+      return false;
+    };
+    std::vector<int> dataRows;
+    std::vector<int> topHeaderRows;
+    bool seenData = false;
+    for (int r : matchedRows) {
+      if (!seenData && r < 5 && !rowLooksNumericOrShortPair(r)) {
+        topHeaderRows.push_back(r);
+      } else {
+        seenData = true;
+        dataRows.push_back(r);
+      }
+    }
+    const bool useHeaderSplitMode = (!topHeaderRows.empty() && dataRows.size() >= 4);
+    const std::vector<int>& probeRows = useHeaderSplitMode ? dataRows : matchedRows;
+
     std::vector<int> inkRows((size_t)spanW, 0);
     std::vector<int> bothSidesRows((size_t)spanW, 0);
-    for (int r : matchedRows) {
+    std::vector<int> boxHeights;
+    boxHeights.reserve(probeRows.size());
+    for (int r : probeRows) {
       const auto& br = cellRect[(size_t)r][(size_t)c].rect;
       const int bx0 = (int)std::floor(br.x1);
       const int by0 = (int)std::floor(br.y1);
       const int bx1 = (int)std::ceil(br.x2);
       const int by1 = (int)std::ceil(br.y2);
+      if (by1 > by0) boxHeights.push_back(by1 - by0);
       std::vector<int> prof;
       boxInkProfile(bx0, by0, bx1, by1, &prof);
       const int w = (int)prof.size();
@@ -2382,7 +2412,14 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
       }
     }
 
-    const int needBoth = std::max(4, (int)std::ceil((double)matchedRows.size() * 0.80));
+    int colMedianBoxH = 18;
+    if (!boxHeights.empty()) {
+      std::nth_element(boxHeights.begin(), boxHeights.begin() + (ptrdiff_t)(boxHeights.size() / 2),
+                       boxHeights.end());
+      colMedianBoxH = boxHeights[boxHeights.size() / 2];
+    }
+
+    const int needBoth = std::max(4, (int)std::ceil((double)probeRows.size() * 0.80));
     int bestMid = -1, bestLen = 0;
     int curStart = -1;
     for (int gx = 4; gx < spanW - 4; ++gx) {
@@ -2404,12 +2441,16 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
         bestMid = curStart + len / 2;
       }
     }
-    if (bestMid < 0 || bestLen < 4) continue;
+    // When skipping spanning header rows (useHeaderSplitMode), require a genuine wide
+    // inter-column gutter rather than a narrow intra-number kerning gap (e.g. after '.').
+    const int minRiverLen =
+        useHeaderSplitMode ? std::max(10, (int)std::round((double)colMedianBoxH * 0.45)) : 4;
+    if (bestMid < 0 || bestLen < minRiverLen) continue;
 
     const int splitX = minX + bestMid;
     std::vector<cv::Mat> colCrops;
-    colCrops.reserve(matchedRows.size() * 2);
-    for (int r : matchedRows) {
+    colCrops.reserve(probeRows.size() * 2);
+    for (int r : probeRows) {
       const auto& br = cellRect[(size_t)r][(size_t)c].rect;
       const int bx0 = (int)std::floor(br.x1);
       const int by0 = (int)std::floor(br.y1);
@@ -2420,19 +2461,74 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
     }
     const std::vector<std::string> recs = recBatch(colCrops);
     if (recs.size() != colCrops.size()) continue;
+
+    auto endsWithDanglingPunct = [](const std::string& s) -> bool {
+      if (s.empty()) return false;
+      const char ch = s.back();
+      if (ch == '.' || ch == ',' || ch == '-' || ch == '+' || ch == '(' || ch == '/') return true;
+      if (s.size() >= 2 && (unsigned char)s[s.size() - 2] == 0xC2 &&
+          (unsigned char)s[s.size() - 1] == 0xB1) {
+        return true;  // UTF-8 "±"
+      }
+      return false;
+    };
+    auto startsWithContPunct = [](const std::string& s) -> bool {
+      if (s.empty()) return false;
+      const char ch = s.front();
+      if (ch == '.' || ch == ',' || ch == ')' || ch == '%' || ch == '/') return true;
+      if (s.size() >= 2 && (unsigned char)s[0] == 0xC2 && (unsigned char)s[1] == 0xB1) {
+        return true;  // UTF-8 "±"
+      }
+      return false;
+    };
+    auto isSingleDecimalOrErrorBarToken = [](const std::string& raw) -> bool {
+      size_t a = 0, b = raw.size();
+      while (a < b && (unsigned char)raw[a] <= ' ') ++a;
+      while (b > a && (unsigned char)raw[b - 1] <= ' ') --b;
+      if (a >= b) return false;
+      int dots = 0, digs = 0, pmCount = 0;
+      for (size_t i = a; i < b; ++i) {
+        const unsigned char u = (unsigned char)raw[i];
+        if (u <= ' ') return false;  // internal space => could be two columns
+        if (u >= '0' && u <= '9') {
+          ++digs;
+        } else if (u == '.') {
+          ++dots;
+        } else if (u == ',' || u == '-' || u == '+' || u == '(' || u == ')' || u == '%' ||
+                   u == '$') {
+          continue;
+        } else if (u == 0xC2 && i + 1 < b && (unsigned char)raw[i + 1] == 0xB1) {
+          ++pmCount;
+          ++i;
+        } else {
+          return false;
+        }
+      }
+      if (digs < 2) return false;
+      if (pmCount == 1 && dots <= 2) return true;  // e.g. "89.42±0.31"
+      return (pmCount == 0 && dots == 1);          // e.g. "22.18", "-38.20"
+    };
+
     int bothOk = 0;
     int preservesOrig = 0;
+    int brokenTokenSplits = 0;
     std::vector<std::string> uniqL, uniqR;
-    uniqL.reserve(matchedRows.size());
-    uniqR.reserve(matchedRows.size());
-    for (size_t i = 0; i < matchedRows.size(); ++i) {
+    uniqL.reserve(probeRows.size());
+    uniqR.reserve(probeRows.size());
+    for (size_t i = 0; i < probeRows.size(); ++i) {
       const std::string nL = normText(recs[i * 2]);
       const std::string nR = normText(recs[i * 2 + 1]);
       if (!nL.empty() && !nR.empty()) {
+        const std::string& origRaw = res->grid[(size_t)probeRows[i]][(size_t)c];
+        if (endsWithDanglingPunct(nL) || startsWithContPunct(nR) ||
+            isSingleDecimalOrErrorBarToken(origRaw)) {
+          ++brokenTokenSplits;
+          continue;
+        }
         ++bothOk;
         uniqL.push_back(nL);
         uniqR.push_back(nR);
-        const std::string origN = normText(res->grid[(size_t)matchedRows[i]][(size_t)c]);
+        const std::string origN = normText(origRaw);
         // Reject phantom icon/chrome splits where one half already equals the full original text
         // (e.g. a file icon next to "winhttp.dll" where rec(left)="图", rec(right)="winhttp.dll").
         if (nL != origN && nR != origN &&
@@ -2446,11 +2542,22 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
     uniqL.erase(std::unique(uniqL.begin(), uniqL.end()), uniqL.end());
     std::sort(uniqR.begin(), uniqR.end());
     uniqR.erase(std::unique(uniqR.begin(), uniqR.end()), uniqR.end());
-    // Reject constant prefix/suffix unit splits (e.g. "258 KB" / "5 KB" where every right half is "KB").
-    if (bothOk < needBoth || preservesOrig < needBoth || uniqL.size() < 2 || uniqR.size() < 2) {
+    // Reject constant prefix/suffix unit splits (e.g. "258 KB" / "5 KB" where every right half is "KB")
+    // and decimal/number-slicing splits (e.g. "22.18" -> "22." | "18" on decimal-aligned tables).
+    if (brokenTokenSplits >= 2 || bothOk < needBoth || preservesOrig < needBoth ||
+        uniqL.size() < 2 || uniqR.size() < 2) {
       continue;
     }
     // Insert new column at c + 1 across grid, spans, and colPx.
+    std::vector<char> isTopHdrRow((size_t)R, 0);
+    if (useHeaderSplitMode) {
+      for (int hr : topHeaderRows) {
+        if (hr >= 0 && hr < R) isTopHdrRow[(size_t)hr] = 1;
+      }
+    }
+    if (res->spans.empty() && useHeaderSplitMode) {
+      res->spans.assign((size_t)R, std::vector<CellSpan>((size_t)curC));
+    }
     for (int r = 0; r < R; ++r) {
       const bool banner = isFullRowBanner(r);
       res->grid[(size_t)r].insert(res->grid[(size_t)r].begin() + c + 1, "");
@@ -2459,6 +2566,14 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
           ++res->spans[(size_t)r][0].colspan;
           res->spans[(size_t)r].insert(res->spans[(size_t)r].begin() + c + 1,
                                        CellSpan{1, 1, r, 0});
+        } else if (isTopHdrRow[(size_t)r]) {
+          res->spans[(size_t)r][(size_t)c].colspan =
+              std::max(1, res->spans[(size_t)r][(size_t)c].colspan) + 1;
+          res->spans[(size_t)r].insert(res->spans[(size_t)r].begin() + c + 1,
+                                       CellSpan{1, 1, r, c});
+          for (size_t k = (size_t)c + 2; k < res->spans[(size_t)r].size(); ++k) {
+            if (res->spans[(size_t)r][k].anchorCol > c) ++res->spans[(size_t)r][k].anchorCol;
+          }
         } else {
           res->spans[(size_t)r].insert(res->spans[(size_t)r].begin() + c + 1, CellSpan{});
           for (size_t k = (size_t)c + 2; k < res->spans[(size_t)r].size(); ++k) {
@@ -2476,14 +2591,136 @@ inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
       res->colPx[(size_t)c] = origW * fracL;
       res->colPx.insert(res->colPx.begin() + c + 1, origW * (1.0 - fracL));
     }
-    for (size_t i = 0; i < matchedRows.size(); ++i) {
-      const int r = matchedRows[i];
+    for (size_t i = 0; i < probeRows.size(); ++i) {
+      const int r = probeRows[i];
       if (!recs[i * 2].empty() || !recs[i * 2 + 1].empty()) {
         res->grid[(size_t)r][(size_t)c] = recs[i * 2];
         res->grid[(size_t)r][(size_t)c + 1] = recs[i * 2 + 1];
       }
     }
     ++c;  // skip newly inserted column
+  }
+}
+
+// TAB-02: Remove phantom 100%-empty spacer columns and fold detached currency-symbol
+// gutter columns ("$" / "€" / "£" / "¥" / OCR "S" immediately left of a number) on
+// borderless financial tables (`wireless_table` ONLY — never modifies wired tables!).
+inline void pruneWirelessEmptyAndCurrencySpacerCols(TableResult* res) {
+  if (!res || res->tableCls != "wireless_table") return;
+  const int R = (int)res->grid.size();
+  if (R < 3 || res->grid[0].empty()) return;
+  int C = (int)res->grid[0].size();
+  if (C <= 2) return;
+
+  auto trimS = [](const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+  };
+  auto isCurrencyMarker = [&](const std::string& raw) -> std::string {
+    const std::string t = trimS(raw);
+    if (t == "$" || t == "S") return "$";
+    if (t == "\xC2\xA5" || t == "\xEF\xBF\xA5" || t == "\xE2\x82\xAC" || t == "\xC2\xA3") return t;
+    return {};
+  };
+  auto looksLikeBareNumber = [&](const std::string& raw) -> bool {
+    const std::string t = trimS(raw);
+    if (t.empty()) return false;
+    int digs = 0;
+    for (char ch : t) {
+      if (ch >= '0' && ch <= '9') ++digs;
+      else if (ch == ',' || ch == '.' || ch == '-' || ch == '+' || ch == '(' || ch == ')' || ch == ' ') continue;
+      else return false;
+    }
+    return digs >= 1;
+  };
+
+  auto eraseCol = [&](int colIdx) {
+    const bool hasSpans = ((int)res->spans.size() == R);
+    for (int r = 0; r < R; ++r) {
+      if (hasSpans && colIdx < (int)res->spans[(size_t)r].size()) {
+        const CellSpan& sp = res->spans[(size_t)r][(size_t)colIdx];
+        if (sp.anchorRow >= 0 && sp.anchorCol >= 0 && sp.anchorCol < colIdx &&
+            sp.anchorRow < R && sp.anchorCol < (int)res->spans[(size_t)sp.anchorRow].size()) {
+          // Decrement enclosing anchor's colspan cleanly.
+          if (sp.anchorRow == r) {
+            auto& anc = res->spans[(size_t)r][(size_t)sp.anchorCol];
+            if (anc.colspan > 1) --anc.colspan;
+          }
+        } else if (sp.anchorRow < 0 && sp.colspan > 1 && colIdx + 1 < C) {
+          // Promote right neighbor to hold remaining span & text if anchor column was dropped.
+          res->grid[(size_t)r][(size_t)colIdx + 1] = res->grid[(size_t)r][(size_t)colIdx];
+          res->spans[(size_t)r][(size_t)colIdx + 1].rowspan = sp.rowspan;
+          res->spans[(size_t)r][(size_t)colIdx + 1].colspan = sp.colspan - 1;
+          res->spans[(size_t)r][(size_t)colIdx + 1].anchorRow = -1;
+          res->spans[(size_t)r][(size_t)colIdx + 1].anchorCol = -1;
+          for (int k = colIdx + 2; k < std::min(C, colIdx + sp.colspan); ++k) {
+            res->spans[(size_t)r][(size_t)k].anchorCol = colIdx + 1;
+          }
+        }
+        res->spans[(size_t)r].erase(res->spans[(size_t)r].begin() + colIdx);
+        for (size_t k = (size_t)colIdx; k < res->spans[(size_t)r].size(); ++k) {
+          if (res->spans[(size_t)r][k].anchorCol > colIdx) --res->spans[(size_t)r][k].anchorCol;
+        }
+      }
+      if (colIdx < (int)res->grid[(size_t)r].size()) {
+        res->grid[(size_t)r].erase(res->grid[(size_t)r].begin() + colIdx);
+      }
+    }
+    if (colIdx < (int)res->colPx.size()) {
+      res->colPx.erase(res->colPx.begin() + colIdx);
+    }
+    --C;
+  };
+
+  // Pass 1: Fold detached standalone currency-symbol spacer columns into col c+1.
+  for (int c = 1; c + 1 < C && C > 2; ) {
+    int nonEmpty = 0, currNextToNum = 0;
+    bool okToFold = true;
+    for (int r = 0; r < R; ++r) {
+      const std::string t = trimS(res->grid[(size_t)r][(size_t)c]);
+      if (t.empty()) continue;
+      ++nonEmpty;
+      if (r == 0) { okToFold = false; break; }  // never fold a header column
+      const std::string sym = isCurrencyMarker(t);
+      if (sym.empty() || !looksLikeBareNumber(res->grid[(size_t)r][(size_t)c + 1])) {
+        okToFold = false;
+        break;
+      }
+      ++currNextToNum;
+    }
+    if (okToFold && nonEmpty >= 1 && nonEmpty == currNextToNum && nonEmpty * 4 <= R) {
+      for (int r = 0; r < R; ++r) {
+        const std::string sym = isCurrencyMarker(res->grid[(size_t)r][(size_t)c]);
+        if (!sym.empty()) {
+          res->grid[(size_t)r][(size_t)c + 1] = sym + trimS(res->grid[(size_t)r][(size_t)c + 1]);
+          res->grid[(size_t)r][(size_t)c].clear();
+        }
+      }
+      eraseCol(c);
+    } else {
+      ++c;
+    }
+  }
+
+  // Pass 2: Drop 100%-empty phantom spacer columns in wireless tables.
+  for (int c = C - 1; c >= 0 && C > 2; --c) {
+    bool anyText = false;
+    bool ownsMultiSpan = false;
+    for (int r = 0; r < R; ++r) {
+      if (!trimS(res->grid[(size_t)r][(size_t)c]).empty()) {
+        anyText = true;
+        break;
+      }
+      if ((int)res->spans.size() == R && c < (int)res->spans[(size_t)r].size()) {
+        const auto& sp = res->spans[(size_t)r][(size_t)c];
+        if (sp.anchorRow < 0 && sp.rowspan > 1) ownsMultiSpan = true;
+      }
+    }
+    if (!anyText && !ownsMultiSpan) {
+      eraseCol(c);
+    }
   }
 }
 
@@ -3183,6 +3420,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
             t.engineUsed = (impl_->dirs.tableAlgorithm == TableAlgorithm::Auto)
                                ? "自动 → PDF 文本层"
                                : "PDF 文本层";
+            t.routeReason = "pdf_text_layer";
           }
           TR_LOG_INFO("pdf", "text-layer extracted tables=%zu path=%s", out.size(), imagePath.c_str());
         checkCancel(cancel);
@@ -3804,9 +4042,33 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
       std::nth_element(grays.begin(), grays.begin() + static_cast<std::ptrdiff_t>(i85),
                        grays.end());
       const int p85 = grays[i85];
-      if (p50 < 65 && p85 < 95) {
+      // Measure crisp highlight percentile on a strided sample of the UNBLURRED original image
+      // (INTER_AREA downscaling blurs 1px bright text into dark background and hides crisp UI text!).
+      std::vector<int> rawGrays;
+      const int rStepY = std::max(1, bgrIn.rows / 128);
+      const int rStepX = std::max(1, bgrIn.cols / 128);
+      rawGrays.reserve(128 * 128);
+      for (int y = 0; y < bgrIn.rows; y += rStepY) {
+        const cv::Vec3b* row = bgrIn.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < bgrIn.cols; x += rStepX) {
+          rawGrays.push_back((row[x][0] * 29 + row[x][1] * 150 + row[x][2] * 77) >> 8);
+        }
+      }
+      int rawP99 = 0;
+      if (!rawGrays.empty()) {
+        const size_t ri99 = (rawGrays.size() * 99) / 100;
+        std::nth_element(rawGrays.begin(), rawGrays.begin() + static_cast<std::ptrdiff_t>(ri99),
+                         rawGrays.end());
+        rawP99 = rawGrays[ri99];
+      }
+      // TAB-01: Crisp high-contrast dark UI screenshots (rawP99 >= 180) are already recognized
+      // natively at ~98-100% by PP-OCRv6 + SLANet; inverting them washes out slate row bands
+      // and collapses rows (caused -39.55% regression on ext12 25_暗黑模式_01). Only auto-invert
+      // genuinely dim/low-contrast dark images (rawP99 < 175).
+      if (p50 < 65 && p85 < 95 && rawP99 < 175) {
         ppOpt.invertDarkMode = true;
-        TR_LOG_INFO("preprocess", "auto_sense: dark_mode inverted (p50=%d p85=%d)", p50, p85);
+        TR_LOG_INFO("preprocess", "auto_sense: dark_mode inverted (p50=%d p85=%d rawP99=%d)", p50,
+                    p85, rawP99);
       }
       const double satFrac =
           static_cast<double>(satPixels) / static_cast<double>(grays.size());
@@ -5455,6 +5717,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     }
     if (dirs.enhance.mode != PreprocessMode::RawModel) {
       splitGluedAdjacentColumns(bgr, ocrBoxes, &result, lazyRecBatch);
+      pruneWirelessEmptyAndCurrencySpacerCols(&result);
     }
 
   }
@@ -5529,7 +5792,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           const bool textPreserved =
               mineruEv.totalChars >= (int)std::round((double)finalEv.totalChars * 0.90);
           const bool energyMuchBetter = (mineruEv.energy() + 10.0 < finalEv.energy()) &&
-                                        (mineruEv.crammedMultiLineRows <= finalEv.crammedMultiLineRows);
+                                        (mineruEv.crammedMultiLineRows <= finalEv.crammedMultiLineRows) &&
+                                        (mineruEv.rows >= finalEv.rows || finalEv.blankRowRatio() >= 0.30);
           const bool uncrammed =
               (finalEv.crammedMultiLineRows >= 1 && mineruEv.crammedMultiLineRows == 0 &&
                mineruEv.energy() <= finalEv.energy() + 6.0);
@@ -5543,7 +5807,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           if (acceptMineru) {
             result = std::move(mineruTables[0]);
             result.engineUsed = "自动 → MinerU 基础版";
+            result.routeReason = uncrammed ? "mineru_fallback_uncrammed" : "mineru_fallback_lower_energy";
+            result.fallbackUsed = true;
             finalEv = mineruEv;
+          } else {
+            result.routeReason = "self_kept_mineru_rejected";
           }
         }
       } catch (const Cancelled&) {
@@ -5694,6 +5962,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                 result = std::move(vlmTables[0]);
                 result.engineUsed = route.banded ? "自动 → MinerU2.5-Pro VLM (分段)"
                                                  : "自动 → MinerU2.5-Pro VLM";
+                result.routeReason = std::string("vlm_escalated_") + route.tier;
+                result.fallbackUsed = true;
+              } else if (result.routeReason.empty()) {
+                result.routeReason = std::string("self_kept_vlm_rejected_") + route.tier;
               }
             }
           } catch (const Cancelled&) {
@@ -6200,10 +6472,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     if (result.engineUsed.empty()) {
       if (dirs.useCloudOcr) {
         result.engineUsed = "百度云端";
+        if (result.routeReason.empty()) result.routeReason = "baidu_cloud_ocr";
       } else if (dirs.tableAlgorithm == TableAlgorithm::Auto) {
         result.engineUsed = "自动 → 内置引擎";
+        if (result.routeReason.empty()) result.routeReason = "auto_self_clean";
       } else {
         result.engineUsed = "内置引擎";
+        if (result.routeReason.empty()) result.routeReason = "self_direct";
       }
     }
     return result;

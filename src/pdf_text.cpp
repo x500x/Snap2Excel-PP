@@ -235,6 +235,51 @@ std::vector<Glyph> loadPageGlyphs(FPDF_PAGE page, FPDF_TEXTPAGE tp, const Affine
   return out;
 }
 
+// TAB-03: Detect broken ToUnicode / CID-to-Unicode font maps that emit U+FFFD or
+// Private Use Area (U+E000..U+F8FF) mojibake so those pages cleanly fall back to OCR.
+bool isGlyphStreamUsable(const std::vector<Glyph>& glyphs) {
+  if (glyphs.empty()) return false;
+  size_t nonSpace = 0;
+  size_t garbled = 0;
+  for (const auto& g : glyphs) {
+    if (g.s.empty() || g.s == " ") continue;
+    ++nonSpace;
+    const unsigned char b0 = static_cast<unsigned char>(g.s[0]);
+    uint32_t cp = b0;
+    if ((b0 & 0xE0) == 0xC0 && g.s.size() >= 2) {
+      cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(g.s[1]) & 0x3Fu);
+    } else if ((b0 & 0xF0) == 0xE0 && g.s.size() >= 3) {
+      cp = ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(g.s[1]) & 0x3Fu) << 6) |
+           (static_cast<unsigned char>(g.s[2]) & 0x3Fu);
+    }
+    if (cp == 0xFFFDu || (cp >= 0xE000u && cp <= 0xF8FFu) || cp < 0x20u) {
+      ++garbled;
+    }
+  }
+  if (nonSpace == 0) return false;
+  return (garbled * 100 <= nonSpace * 8);
+}
+
+// TAB-03: Detect hybrid pages where a large scanned raster image sits underneath a
+// tiny header/footer text layer so inspectPdfPagesLayout routes them to OCR instead
+// of skipping them as prose-only electronic pages.
+bool pageHasLargeEmbeddedScanImage(FPDF_PAGE page, double W, double H) {
+  if (!page || W <= 1.0 || H <= 1.0) return false;
+  const int nObj = FPDFPage_CountObjects(page);
+  const double pageArea = W * H;
+  for (int i = 0; i < nObj; ++i) {
+    FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+    if (!obj || FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_IMAGE) continue;
+    float l = 0, b = 0, r = 0, t = 0;
+    if (FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) {
+      const double area = std::max(0.0, static_cast<double>(r - l)) *
+                          std::max(0.0, static_cast<double>(t - b));
+      if (area >= pageArea * 0.35) return true;
+    }
+  }
+  return false;
+}
+
 std::vector<Line> clusterLines(std::vector<Glyph> glyphs, double tol) {
   std::sort(glyphs.begin(), glyphs.end(), [](const Glyph& a, const Glyph& b) {
     if (a.y0 != b.y0) return a.y0 < b.y0;
@@ -1689,7 +1734,7 @@ void extractPdfSinglePageTablesLocked(void* fpdfPageHandle, int pageNum1Based,
   const Affine2D ptd = buildPageToDisplay(page, W, H);
   std::vector<Glyph> glyphs = loadPageGlyphs(page, tp, ptd);
   FPDFText_ClosePage(tp);
-  if (glyphs.empty()) return;
+  if (!isGlyphStreamUsable(glyphs)) return;
 
   std::vector<Line> lines = clusterLines(glyphs, 3.0);
   int hi = -1;
@@ -1847,8 +1892,25 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
   std::vector<double> colPx;
   bool headerAdded = false;
   int firstPage = 0, lastPage = 0;
+  std::vector<PdfTextTable> mergedBankSegments;
   std::vector<PdfTextTable> unmergedBankPages;
   std::vector<PdfTextTable> generalTables;
+
+  auto flushMergedBankSegment = [&]() {
+    if (rows.empty()) return;
+    PdfTextTable t;
+    t.grid = std::move(rows);
+    t.colPx = std::move(colPx);
+    t.pageStart = firstPage;
+    t.pageEnd = lastPage;
+    t.isBankStatement = true;
+    mergedBankSegments.push_back(std::move(t));
+    rows.clear();
+    colPx.clear();
+    headerAdded = false;
+    firstPage = 0;
+    lastPage = 0;
+  };
 
   for (int p : pages) {
     FPDF_PAGE page = FPDF_LoadPage(doc, p);
@@ -1865,7 +1927,7 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
     const Affine2D ptd = buildPageToDisplay(page, W, H);
     std::vector<Glyph> glyphs = loadPageGlyphs(page, tp, ptd);
     FPDFText_ClosePage(tp);
-    if (glyphs.empty()) continue;
+    if (!isGlyphStreamUsable(glyphs)) continue;
 
     std::vector<Line> lines = clusterLines(glyphs, 3.0);
     int hi = -1;
@@ -1910,6 +1972,14 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
     for (int c = 0; c < ncols; ++c) {
       const double w = bounds[static_cast<size_t>(c + 1)] - bounds[static_cast<size_t>(c)];
       if (w > 1.0 && w < 2000.0) pageColPx[static_cast<size_t>(c)] = w;
+    }
+
+    // TAB-03: Never merge across non-contiguous page gaps (e.g. --pdf-pages "1-3,5") or
+    // column-count changes between consecutive bank-statement segments.
+    if (mergePages && headerAdded &&
+        ((lastPage > 0 && p + 1 != lastPage + 1) ||
+         (!rows.empty() && static_cast<int>(rows[0].size()) != ncols))) {
+      flushMergedBankSegment();
     }
 
     if (!mergePages) {
@@ -1991,15 +2061,12 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
     }
   }
 
-  if (mergePages && !rows.empty()) {
-    PdfTextTable t;
-    t.grid = std::move(rows);
-    t.colPx = std::move(colPx);
-    t.pageStart = firstPage;
-    t.pageEnd = lastPage;
-    t.isBankStatement = true;
-    out->push_back(std::move(t));
-    return true;
+  if (mergePages) {
+    flushMergedBankSegment();
+    if (!mergedBankSegments.empty()) {
+      *out = std::move(mergedBankSegments);
+      return true;
+    }
   }
   if (!mergePages && !unmergedBankPages.empty()) {
     *out = std::move(unmergedBankPages);
@@ -2049,7 +2116,9 @@ std::vector<PdfPageLayoutInfo> inspectPdfPagesLayout(const std::string& utf8Path
     const Affine2D ptd = buildPageToDisplay(page, W, H);
     std::vector<Glyph> glyphs = loadPageGlyphs(page, tp, ptd);
     FPDFText_ClosePage(tp);
-    if (glyphs.size() < 20) continue;
+    if (!isGlyphStreamUsable(glyphs) || glyphs.size() < 20) continue;
+    // Hybrid page: sparse electronic header/footer + full-page scanned table image -> route to OCR.
+    if (glyphs.size() < 60 && pageHasLargeEmbeddedScanImage(page, W, H)) continue;
 
     PdfPageLayoutInfo& info = results[pi];
     info.hasTextLayer = true;

@@ -165,7 +165,9 @@ class FormulaRecModel {
   explicit FormulaRecModel(const std::string& modelDir, EngineOptions opt = EngineOptions{});
 
   // Recognizes a cropped formula image (display or inline) and returns clean LaTeX.
-  std::string recognize(const cv::Mat& bgrCrop);
+  // Supports per-call timeout & cancellation so runaway autoregressive loops never stall export.
+  std::string recognize(const cv::Mat& bgrCrop, const std::atomic<bool>* cancel = nullptr,
+                        int timeoutMs = 15000, bool* timedOut = nullptr);
 
  private:
   std::string decodeTokens(const std::vector<int64_t>& ids) const;

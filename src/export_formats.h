@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "atomic_export.h"
 #include "doc_docx.h"
 #include "win_path.h"
 #include "xlsx.h"
@@ -39,7 +40,7 @@ namespace export_detail {
 
 inline void writeUtf8File(const std::string& path, const std::string& content) {
   std::wstring why;
-  if (!writeFileBytes(path, content.data(), content.size(), &why)) {
+  if (!atomic_io::writeFileBytesAtomic(path, content.data(), content.size(), {}, &why)) {
     throw std::runtime_error("无法写入文件：" + path +
                              (why.empty() ? "" : ("（" + narrowUtf8(why) + "）")));
   }
@@ -175,7 +176,8 @@ inline void writeTablesByExtension(const std::string& path,
     default:
       if (sheets.size() == 1 && sheets[0].rows) {
         writeXlsx(path, *sheets[0].rows, sheets[0].name, sheets[0].spans, sheets[0].layout, opt,
-                  sheets[0].aligns, sheets[0].cellStyles, sheets[0].cellConf);
+                  sheets[0].aligns, sheets[0].cellStyles, sheets[0].cellConf,
+                  sheets[0].forceTextMask);
       } else {
         writeXlsxMultiSheet(path, sheets, opt);
       }

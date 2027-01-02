@@ -493,6 +493,8 @@ struct TableResult {
   std::string preprocessMode;                  // resolved preprocess mode label (UTF-8)
   std::string preprocessDetail;                // detection reason or applied steps (UTF-8)
   std::string engineUsed;                      // actual engine/route label for UI display (UTF-8)
+  std::string routeReason;                     // TAB-01 machine-readable routing/arbitration reason
+  bool fallbackUsed = false;                   // TAB-01 true when MinerU/VLM fallback replaced primary
 };
 // Progress is reported as 0..100 plus a short human-readable stage name.
 using ProgressFn = std::function<void(int percent, const std::wstring& stage)>;

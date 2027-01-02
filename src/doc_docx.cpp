@@ -6,6 +6,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "atomic_export.h"
 #include "minidocx.hpp"
 #include "xlsx.h"
 
@@ -1943,7 +1944,13 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   entries.push_back({"word/settings.xml", md.GetSettingsXml()});
   for (auto& e : extraEntries) entries.push_back(std::move(e));
 
-  ooxml::writeZipFile(outPath, entries);
+  const std::string docxBytes = ooxml::buildZipBytes(entries);
+  std::wstring why;
+  const std::vector<std::string> req = {"[Content_Types].xml", "_rels/.rels", "word/document.xml"};
+  if (!atomic_io::writeFileBytesAtomic(outPath, docxBytes.data(), docxBytes.size(), req, &why)) {
+    throw std::runtime_error("无法写入 Word 文档：" + outPath + "（" +
+                             narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
+  }
   return stats;
 }
 

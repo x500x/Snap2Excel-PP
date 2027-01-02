@@ -1753,9 +1753,25 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
   std::sort(items.begin(), items.end(), cmpYX);
   if (pageW <= 1.0) return;
 
+  // Detect 3+ column layouts (e.g. U.S. Federal Register newspapers) so narrow middle-column
+  // paragraphs crossing 0.50*pageW are NEVER misclassified as full-page horizontal barriers!
+  bool isThreeColPage = false;
+  {
+    int leftN = 0, midN = 0, rightN = 0;
+    for (const auto& it : items) {
+      const double w = it.box.w();
+      if (w <= 0.0 || w > pageW * 0.42) continue;
+      if (it.box.x1 < pageW * 0.44) ++leftN;
+      else if (it.box.x0 > pageW * 0.56) ++rightN;
+      else if (it.box.x0 < pageW * 0.48 && it.box.x1 > pageW * 0.52) ++midN;
+    }
+    isThreeColPage = (leftN >= 2 && midN >= 2 && rightN >= 2);
+  }
+
   // An item is a horizontal band barrier if it spans >52% across the center OR if it is a
   // standalone centered line (e.g. IEEE author line / short title) crossing the center with
-  // zero side-by-side horizontal peers on its vertical row.
+  // zero side-by-side horizontal peers on its vertical row (except middle-column items on
+  // 3+ column pages).
   std::vector<char> isBarrier(items.size(), 0);
   for (size_t i = 0; i < items.size(); ++i) {
     const auto& it = items[i];
@@ -1764,7 +1780,7 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
       isBarrier[i] = 1;
       continue;
     }
-    if (it.box.x0 < pageW * 0.45 && it.box.x1 > pageW * 0.55) {
+    if (!isThreeColPage && it.box.x0 < pageW * 0.45 && it.box.x1 > pageW * 0.55) {
       bool hasPeer = false;
       for (size_t j = 0; j < items.size(); ++j) {
         if (j == i) continue;
@@ -1897,6 +1913,18 @@ void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, d
     return;
   }
 
+  bool isThreeColPage = false;
+  {
+    int leftN = 0, midN = 0, rightN = 0;
+    for (const auto& it : items) {
+      const double w = it.box.w();
+      if (w <= 0.0 || w > pageW * 0.42) continue;
+      if (it.box.x1 < pageW * 0.44) ++leftN;
+      else if (it.box.x0 > pageW * 0.56) ++rightN;
+      else if (it.box.x0 < pageW * 0.48 && it.box.x1 > pageW * 0.52) ++midN;
+    }
+    isThreeColPage = (leftN >= 2 && midN >= 2 && rightN >= 2);
+  }
   std::vector<char> isBarrier(items.size(), 0);
   for (size_t i = 0; i < items.size(); ++i) {
     const auto& it = items[i];
@@ -1905,7 +1933,7 @@ void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, d
       isBarrier[i] = 1;
       continue;
     }
-    if (it.box.x0 < pageW * 0.45 && it.box.x1 > pageW * 0.55) {
+    if (!isThreeColPage && it.box.x0 < pageW * 0.45 && it.box.x1 > pageW * 0.55) {
       bool hasPeer = false;
       for (size_t j = 0; j < items.size(); ++j) {
         if (j == i) continue;
@@ -5311,6 +5339,7 @@ RasterPageResult processRasterPage(
   // Stage 3: Table Recognition (PDF-mode runMat + Sanity Validator + Border/Fill Style)
   // -------------------------------------------------------------------------
   std::vector<RectD> confirmedTableRects;
+  std::vector<RectD> confirmedTableMaskRects;  // tight unpadded rects for OCR whitening
   if (!tableRegions.empty() && getLazyTableRec) {
     Recognizer* tableRec = getLazyTableRec();
     if (tableRec) for (const OrderedRect& oreg : tableRegions) {
@@ -5318,10 +5347,22 @@ RasterPageResult processRasterPage(
       if (cancel && cancel->load()) throw Cancelled();
       const int padX = 12;
       const int padY = 12;
-      const int x0 = std::max(0, static_cast<int>(std::floor(trc.x0)) - padX);
-      const int y0 = std::max(0, static_cast<int>(std::floor(trc.y0)) - padY);
-      const int x1 = std::min(W, static_cast<int>(std::ceil(trc.x1)) + padX);
-      const int y1 = std::min(H, static_cast<int>(std::ceil(trc.y1)) + padY);
+      int x0 = std::max(0, static_cast<int>(std::floor(trc.x0)) - padX);
+      int y0 = std::max(0, static_cast<int>(std::floor(trc.y0)) - padY);
+      int x1 = std::min(W, static_cast<int>(std::ceil(trc.x1)) + padX);
+      int y1 = std::min(H, static_cast<int>(std::ceil(trc.y1)) + padY);
+      // Clamp vertical padding away from nearby captions/headings outside `trc` so table
+      // crops and OCR whitening never slice table captions (e.g. "表4：...") in half!
+      for (const auto& treg : semanticTextRegions) {
+        if (treg.rect.x1 <= trc.x0 || treg.rect.x0 >= trc.x1) continue;
+        if (treg.rect.cy() < trc.y0 && treg.rect.y1 > static_cast<double>(y0)) {
+          y0 = std::min(static_cast<int>(std::floor(trc.y0)),
+                        static_cast<int>(std::ceil(treg.rect.y1)) + 1);
+        } else if (treg.rect.cy() > trc.y1 && treg.rect.y0 < static_cast<double>(y1)) {
+          y1 = std::max(static_cast<int>(std::ceil(trc.y1)),
+                        static_cast<int>(std::floor(treg.rect.y0)) - 1);
+        }
+      }
       if (x1 - x0 < 32 || y1 - y0 < 24) continue;
       const RectD paddedRect = {static_cast<double>(x0), static_cast<double>(y0),
                                 static_cast<double>(x1), static_cast<double>(y1)};
@@ -5350,7 +5391,20 @@ RasterPageResult processRasterPage(
                                    oreg.readingOrder});
           anyAdded = true;
         }
-        if (anyAdded) confirmedTableRects.push_back(paddedRect);
+        if (anyAdded) {
+          confirmedTableRects.push_back(trc);
+          // Tight mask rect inset slightly from `trc` and clamped away from adjacent text blocks.
+          RectD maskR = trc;
+          for (const auto& treg : semanticTextRegions) {
+            if (treg.rect.x1 <= maskR.x0 || treg.rect.x0 >= maskR.x1) continue;
+            if (treg.rect.cy() < maskR.y0 && treg.rect.y1 > maskR.y0) {
+              maskR.y0 = std::min(maskR.y1 - 4.0, treg.rect.y1 + 2.0);
+            } else if (treg.rect.cy() > maskR.y1 && treg.rect.y0 < maskR.y1) {
+              maskR.y1 = std::max(maskR.y0 + 4.0, treg.rect.y0 - 2.0);
+            }
+          }
+          confirmedTableMaskRects.push_back(maskR);
+        }
       } catch (const Cancelled&) {
         throw;
       } catch (...) {
@@ -5411,11 +5465,12 @@ RasterPageResult processRasterPage(
   //          Low-Conf Super-Res Refinement, TextlineOri & HighAccRec Escalation)
   // -------------------------------------------------------------------------
   std::vector<TextLine> ocrLines;
+  std::vector<int> detectedPageGutterMids;
   if (ocrPipe) {
-    // Mask confirmed table interiors to paper-white before whole-page body OCR so DBNet
-    // doesn't waste time detecting & recognizing hundreds of already-extracted table cells.
+    // Mask confirmed table interiors (using tight caption-safe rects) to paper-white before
+    // whole-page body OCR so DBNet skips already-extracted table cells without clipping captions.
     cv::Mat ocrMasked = ocrBgr.clone();
-    for (const auto& trc : confirmedTableRects) {
+    for (const auto& trc : confirmedTableMaskRects) {
       const int tx0 = std::clamp(static_cast<int>(std::floor(trc.x0)) + 2, 0, W);
       const int ty0 = std::clamp(static_cast<int>(std::floor(trc.y0)) + 2, 0, H);
       const int tx1 = std::clamp(static_cast<int>(std::ceil(trc.x1)) - 2, tx0, W);
@@ -5437,14 +5492,12 @@ RasterPageResult processRasterPage(
     ropt.force2dTiling = (opt.pdf.detTiling == DetTilingMode::Always);
     auto boxes = ocrPipe->run(ocrMasked, nullptr, cancel, nullptr, ropt);
 
-    // Pixel-level vertical blank-gutter de-bridging for tight-gutter 3-/4-column newspapers
-    // (e.g. U.S. Federal Register / The Guardian): when ocrMasked has clean page-spanning
-    // vertical white strips (>=14px wide, <0.8% ink) with dense text on both sides, split any
-    // DBNet box that bridged across a gutter (verified by a blank interior pixel gap) and
-    // batch re-recognize its column segments in a single fast recognizeCrops() pass.
+    // Pixel-level vertical blank-gutter de-bridging for tight-gutter 2-/3-/4-column newspapers
+    // (e.g. U.S. Federal Register / The Guardian): scan interior body height [15%..85%]
+    // (excluding top masthead rules) allowing <=1.8% scan speckle and thin vertical divider rules.
     if (boxes.size() >= 16 && W >= 900 && H >= 900) {
-      const int gy0 = H / 10;
-      const int gy1 = H - H / 10;
+      const int gy0 = (H * 15) / 100;
+      const int gy1 = (H * 85) / 100;
       const int gSpanY = std::max(1, gy1 - gy0);
       std::vector<double> gColInk(static_cast<size_t>(W), 0.0);
       for (int x = 0; x < W; ++x) {
@@ -5456,12 +5509,24 @@ RasterPageResult processRasterPage(
         }
         gColInk[static_cast<size_t>(x)] = static_cast<double>(ink) / static_cast<double>((gSpanY + 1) / 2);
       }
+      // Treat a 1..3px vertical hairline rule flanked by white space as part of the gutter.
+      std::vector<char> isGutterCol(static_cast<size_t>(W), 0);
+      for (int x = W / 8; x <= W - W / 8; ++x) {
+        if (gColInk[static_cast<size_t>(x)] <= 0.018) isGutterCol[static_cast<size_t>(x)] = 1;
+      }
+      for (int x = W / 8 + 4; x <= W - W / 8 - 4; ++x) {
+        if (!isGutterCol[static_cast<size_t>(x)]) {
+          bool leftW = isGutterCol[static_cast<size_t>(x - 2)] && isGutterCol[static_cast<size_t>(x - 3)];
+          bool rightW = isGutterCol[static_cast<size_t>(x + 2)] && isGutterCol[static_cast<size_t>(x + 3)];
+          if (leftW && rightW) isGutterCol[static_cast<size_t>(x)] = 1;
+        }
+      }
       struct ColGutter { int x0 = 0, x1 = 0, mid = 0; };
       std::vector<ColGutter> pageGutters;
-      const int minGW = std::max(14, W / 110);
+      const int minGW = std::max(10, W / 150);
       int curS = -1;
       for (int x = W / 8; x <= W - W / 8; ++x) {
-        if (gColInk[static_cast<size_t>(x)] <= 0.008) {
+        if (isGutterCol[static_cast<size_t>(x)]) {
           if (curS < 0) curS = x;
         } else if (curS >= 0) {
           if (x - curS >= minGW) {
@@ -5469,6 +5534,9 @@ RasterPageResult processRasterPage(
           }
           curS = -1;
         }
+      }
+      if (curS >= 0 && (W - W / 8) - curS >= minGW) {
+        pageGutters.push_back({curS, W - W / 8, (curS + (W - W / 8)) / 2});
       }
       // Keep only gutters with substantive active ink on both sides and outside tables/graphics.
       std::vector<ColGutter> validGutters;
@@ -5485,7 +5553,10 @@ RasterPageResult processRasterPage(
         for (const auto& trc : confirmedTableRects) {
           if (cg.mid > trc.x0 && cg.mid < trc.x1 && trc.h() > H * 0.45) { inNonText = true; break; }
         }
-        if (!inNonText) validGutters.push_back(cg);
+        if (!inNonText) {
+          validGutters.push_back(cg);
+          detectedPageGutterMids.push_back(cg.mid);
+        }
       }
       if (!validGutters.empty() && validGutters.size() <= 4) {
         struct SplitJob {
@@ -5829,14 +5900,21 @@ RasterPageResult processRasterPage(
   int autoVlmFormulaBudget = (opt.vlmMode == DocVlmMode::Always) ? 32 : 2;
   int inlineFormulaCount = 0;
   int displayFormulaCount = 0;
+  int formulaTimeouts = 0;
+  constexpr double kFormulaPageBudgetSec = 36.0;
   const auto formulaStageStart = std::chrono::steady_clock::now();
   for (const OrderedRect& freg : formulaRegions) {
     if (cancel && cancel->load()) throw Cancelled();
-    if (displayFormulaCount + inlineFormulaCount >= 3) {
-      const double fElapsed = std::chrono::duration<double>(
-                                  std::chrono::steady_clock::now() - formulaStageStart)
-                                  .count();
-      if (fElapsed > 38.0) break;
+    const double fElapsed = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - formulaStageStart)
+                                .count();
+    if (fElapsed >= kFormulaPageBudgetSec) {
+      TR_LOG_WARN("docx",
+                  "formula_stage budget reached (%.1fs >= %.1fs, disp=%d, inl=%d, timeouts=%d); "
+                  "preserving remaining formulas via OCR/fallback",
+                  fElapsed, kFormulaPageBudgetSec, displayFormulaCount, inlineFormulaCount,
+                  formulaTimeouts);
+      break;
     }
     const RectD& fr = freg.rect;
     bool inTable = false;
@@ -5852,9 +5930,9 @@ RasterPageResult processRasterPage(
     // titles or plain code/parameter strings (e.g. "/Rotate = 270)" inside a page heading),
     // which otherwise trigger a 60s FormulaNet decoder loop and emit a spurious image.
     const bool isInline = (freg.label == "inline_formula");
-    if (isInline && inlineFormulaCount >= 5) continue;
-    if (!isInline && displayFormulaCount >= 10) continue;
-    if (inlineFormulaCount + displayFormulaCount >= 12) continue;
+    if (isInline && inlineFormulaCount >= 8) continue;
+    if (!isInline && displayFormulaCount >= 24) continue;
+    if (inlineFormulaCount + displayFormulaCount >= 28) continue;
     // Skip oversized non-formula diagrams (e.g. wide multi-line chemical schematics) that push
     // FormulaNet into a 512-token CPU decoder loop without producing valid OMML.
     if (!isInline && fr.h() > H * 0.22 && fr.w() > W * 0.55) continue;
@@ -5941,12 +6019,31 @@ RasterPageResult processRasterPage(
     }
     if (latex.empty() && getLazyFormulaModel) {
       if (FormulaRecModel* formulaModel = getLazyFormulaModel()) {
-        try {
-          StageTimer ft("run_formula");
-          std::string rawLatex = formulaModel->recognize(crop);
-          latex = sanitizeFormulaLatex(rawLatex, &formulaSuspicious);
-        } catch (...) {
-          latex.clear();
+        const double curElapsed = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() - formulaStageStart)
+                                      .count();
+        const int remMs = static_cast<int>(std::floor((kFormulaPageBudgetSec - curElapsed) * 1000.0));
+        if (remMs >= 2000) {
+          const int perFormulaTimeoutMs = std::clamp(remMs, 2500, 12000);
+          bool didTimeout = false;
+          try {
+            StageTimer ft("run_formula");
+            std::string rawLatex =
+                formulaModel->recognize(crop, cancel, perFormulaTimeoutMs, &didTimeout);
+            if (didTimeout) {
+              ++formulaTimeouts;
+              TR_LOG_WARN("docx",
+                          "formula_timeout (%dms) on crop %dx%d (disp=%d, inl=%d); falling back",
+                          perFormulaTimeoutMs, crop.cols, crop.rows, displayFormulaCount,
+                          inlineFormulaCount);
+            } else {
+              latex = sanitizeFormulaLatex(rawLatex, &formulaSuspicious);
+            }
+          } catch (const Cancelled&) {
+            throw;
+          } catch (...) {
+            latex.clear();
+          }
         }
       }
     }
@@ -6393,24 +6490,6 @@ RasterPageResult processRasterPage(
       }
       return digits >= 1 || s.size() <= 4;
     };
-    auto isFullSpanLine = [&](const TextLine& l, size_t idx) -> bool {
-      const double w = l.box.w();
-      if (w >= W * 0.50 && l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55) return true;
-      // Standalone centered title / author line crossing page center with zero horizontal peers.
-      if (l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55) {
-        const double lh = std::max(10.0, l.box.h());
-        for (size_t k = 0; k < ySorted.size(); ++k) {
-          if (k == idx) continue;
-          const auto& b = ySorted[k];
-          if (std::fabs(b.box.cy() - l.box.cy()) <= std::max(lh, b.box.h()) * 0.9 &&
-              (b.box.x1 <= l.box.x0 + 4.0 || b.box.x0 >= l.box.x1 - 4.0)) {
-            return false;
-          }
-        }
-        return true;
-      }
-      return false;
-    };
     // Helper to detect a real vertical blank whitespace column gutter inside a DBNet-bridged
     // line box on tight-gutter 3-/4-column newspapers (e.g. Federal Register / The Guardian).
     auto findLinePixelGap = [&](const RectD& box, double targetX, double* outGapX) -> bool {
@@ -6449,6 +6528,46 @@ RasterPageResult processRasterPage(
       }
       return false;
     };
+    auto isFullSpanLine = [&](const TextLine& l, size_t idx) -> bool {
+      // Never treat a multi-column body line bridging a confirmed pixel column gutter
+      // (with verified blank whitespace inside the gutter) as a full-span heading barrier!
+      bool crossesGutterWithSolidInk = false;
+      for (int gMid : detectedPageGutterMids) {
+        if (l.box.x0 < static_cast<double>(gMid) - 10.0 &&
+            l.box.x1 > static_cast<double>(gMid) + 10.0) {
+          if (l.box.cy() > H * 0.10 && l.box.cy() < H * 0.94 &&
+              findLinePixelGap(l.box, static_cast<double>(gMid), nullptr)) {
+            return false;
+          }
+          crossesGutterWithSolidInk = true;
+        }
+      }
+      // Top masthead / bottom footer line with solid continuous text crossing a confirmed
+      // multi-column gutter (e.g. "Federal Register/Vol. 89..." with right peer "2024/Notices"):
+      // MUST be treated as a full-span barrier so it never contaminates the multi-column body!
+      if (crossesGutterWithSolidInk && (l.box.cy() <= H * 0.14 || l.box.cy() >= H * 0.88)) {
+        return true;
+      }
+      const double w = l.box.w();
+      if (w >= W * 0.50 && l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55) return true;
+      // On 3+ column pages (detected via >=2 vertical pixel gutters), middle-column body lines
+      // naturally cross [0.45W..0.55W] with narrow width (<0.48W); never treat them as full-span!
+      if (detectedPageGutterMids.size() >= 2 && w < W * 0.48) return false;
+      // Standalone centered title / author line crossing page center with zero horizontal peers.
+      if (l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55) {
+        const double lh = std::max(10.0, l.box.h());
+        for (size_t k = 0; k < ySorted.size(); ++k) {
+          if (k == idx) continue;
+          const auto& b = ySorted[k];
+          if (std::fabs(b.box.cy() - l.box.cy()) <= std::max(lh, b.box.h()) * 0.9 &&
+              (b.box.x1 <= l.box.x0 + 4.0 || b.box.x0 >= l.box.x1 - 4.0)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return false;
+    };
 
     std::function<void(std::vector<TextLine>&, double, double, int)> flushColSlice =
         [&](std::vector<TextLine>& slice, double sX0, double sX1, int depth) {
@@ -6459,10 +6578,14 @@ RasterPageResult processRasterPage(
           bool bestHasCrossings = false;
           if (depth < 4 && slice.size() >= 4 && sW >= W * 0.32) {
             std::vector<double> edges;
-            edges.reserve(slice.size() * 2);
+            edges.reserve(slice.size() * 2 + detectedPageGutterMids.size() * 2);
             for (const auto& l : slice) {
               edges.push_back(l.box.x0);
               edges.push_back(l.box.x1);
+            }
+            for (int gMid : detectedPageGutterMids) {
+              edges.push_back(static_cast<double>(gMid) - 1.0);
+              edges.push_back(static_cast<double>(gMid) + 1.0);
             }
             std::sort(edges.begin(), edges.end());
             const double minMid = sX0 + sW * 0.16;
@@ -6508,6 +6631,53 @@ RasterPageResult processRasterPage(
             }
           }
           if (bestSplit > 0.0 && bestHasCrossings) {
+            // Check if all crossing lines sit strictly ABOVE or strictly BELOW the multi-column
+            // body (e.g. a newspaper masthead or section header spanning across columns).
+            // If so, peel those top/bottom spanning lines off instead of aborting the split!
+            double bodyMinY = 1e18, bodyMaxY = -1e18;
+            std::vector<size_t> crossIdxs;
+            for (size_t i = 0; i < slice.size(); ++i) {
+              const auto& l = slice[i];
+              if (l.box.x0 < bestSplit - 2.0 && l.box.x1 > bestSplit + 2.0) {
+                crossIdxs.push_back(i);
+              } else {
+                bodyMinY = std::min(bodyMinY, l.box.y0);
+                bodyMaxY = std::max(bodyMaxY, l.box.y1);
+              }
+            }
+            bool allOutsideBody = !crossIdxs.empty() && crossIdxs.size() <= 4;
+            for (size_t ci : crossIdxs) {
+              const auto& l = slice[ci];
+              if (!(l.box.y1 <= bodyMinY + 6.0 || l.box.y0 >= bodyMaxY - 6.0)) {
+                allOutsideBody = false;
+                break;
+              }
+            }
+            if (allOutsideBody) {
+              std::vector<TextLine> topSpan, midBody, botSpan;
+              for (auto& l : slice) {
+                if (l.box.y1 <= bodyMinY + 6.0) topSpan.push_back(std::move(l));
+                else if (l.box.y0 >= bodyMaxY - 6.0) botSpan.push_back(std::move(l));
+                else midBody.push_back(std::move(l));
+              }
+              slice.clear();
+              if (!topSpan.empty()) {
+                buildScannedParagraphBlocks(std::move(topSpan), sX0, sX1, static_cast<double>(W),
+                                            static_cast<double>(H), pageBodyFs, pageMedGap, effDpi,
+                                            visualBgr, opt.nativeLists, pageLineMult, pageFontCjk,
+                                            pageFontLatin, isRedHeaderDoc, dividerRules,
+                                            pageRes.items);
+              }
+              if (!midBody.empty()) flushColSlice(midBody, sX0, sX1, depth);
+              if (!botSpan.empty()) {
+                buildScannedParagraphBlocks(std::move(botSpan), sX0, sX1, static_cast<double>(W),
+                                            static_cast<double>(H), pageBodyFs, pageMedGap, effDpi,
+                                            visualBgr, opt.nativeLists, pageLineMult, pageFontCjk,
+                                            pageFontLatin, isRedHeaderDoc, dividerRules,
+                                            pageRes.items);
+              }
+              return;
+            }
             int crossTotal = 0, gapVerified = 0;
             for (const auto& l : slice) {
               if (l.box.x0 < bestSplit - 2.0 && l.box.x1 > bestSplit + 2.0) {

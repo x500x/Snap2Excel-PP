@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "proofread_engine.h"
 #include "xlsx.h"
 
 namespace tr {
@@ -17,6 +18,7 @@ struct TableSnapshot {
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<CellSpan>> spans;
   std::vector<std::vector<CellAlign>> aligns;
+  std::vector<std::vector<proofread::CellProofreadMeta>> meta;  // REV-02: full proofread & provenance state
   std::vector<float> rawColPx;
   std::vector<float> rawRowPx;
   int selRow = -1;

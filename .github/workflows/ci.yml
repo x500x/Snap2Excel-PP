@@ -25,3 +25,11 @@ jobs:
       - name: Run Fast Verification Gate (consistency + /W4 /WX unit tests)
         shell: cmd
         run: verify.bat --tier fast
+
+      - name: Run License & Notice Compliance Audit (LEGAL-01)
+        shell: cmd
+        run: python tools\audit_licenses.py
+
+      - name: Run Golden Waiver Anti-Tampering Gate (CI-01)
+        shell: cmd
+        run: python tools\verify_gates.py

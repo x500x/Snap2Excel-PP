@@ -1163,6 +1163,32 @@ inline std::vector<PdfPageTable> mergePdfPageTables(std::vector<PdfPageTable> pa
       continue;
     }
 
+    // TAB-03 Guard: If both tables start with an explicit account/period metadata banner
+    // (e.g. "账号：6222...1111" vs "账号：6222...9999", or different statement months/periods)
+    // whose digit signatures disagree, treat as distinct statements rather than silently merging.
+    {
+      auto extractMetaSignature = [](const std::vector<std::vector<std::string>>& g) -> std::string {
+        const size_t probe = std::min<size_t>(g.size(), 3);
+        for (size_t r = 0; r < probe; ++r) {
+          const std::string j = joinRowNormalized(g[r]);
+          if (containsAny(j, {"账号", "卡号", "户号", "账户", "账期", "对账期间", "accountno", "statementperiod"})) {
+            std::string digs;
+            for (unsigned char ch : j) {
+              if (ch >= '0' && ch <= '9') digs.push_back((char)ch);
+            }
+            if (digs.size() >= 4) return digs;
+          }
+        }
+        return {};
+      };
+      const std::string accSig = extractMetaSignature(acc.grid);
+      const std::string candSig = extractMetaSignature(pt.grid);
+      if (!accSig.empty() && !candSig.empty() && accSig != candSig) {
+        out.push_back(std::move(pt));
+        continue;
+      }
+    }
+
     const int startRow = findRepeatedHeaderEnd(acc.grid, pt.grid, stripPageNoise);
     if (startRow == 0 && !acc.grid.empty() && !pt.grid.empty()) {
       // If the next page starts with a brand-new text header unrelated to the previous

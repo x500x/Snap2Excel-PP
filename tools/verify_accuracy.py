@@ -34,6 +34,7 @@ Usage:
                                     [--json-out REPORT.json]
 """
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -54,6 +55,10 @@ warnings.filterwarnings(
 )
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import qa_metrics  # noqa: E402
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".pdf"}
 
 # Ground-truth workbooks whose name is the table title rather than the image stem.
@@ -361,6 +366,14 @@ def main():
                         help="skip running CLI and score existing .xlsx outputs in --out-dir")
     parser.add_argument("--json-out", default="",
                         help="optional path to save structured JSON evaluation report")
+    parser.add_argument("--run-id", default="",
+                        help="optional run identifier; isolates outputs and refuses stale pre-existing outputs")
+    parser.add_argument("--extra-cli-args", default="",
+                        help="optional space-separated extra CLI flags (e.g. '--no-dl --no-slanext')")
+    parser.add_argument("--hash-models", action="store_true",
+                        help="compute SHA-256 of every model file in provenance metadata")
+    parser.add_argument("--timeout", type=int, default=300,
+                        help="per-batch CLI timeout in seconds")
     parser.add_argument("--quiet-items", action="store_true",
                         help="suppress per-image detail lines and print category/overall summary")
     args = parser.parse_args()
@@ -391,90 +404,197 @@ def main():
     if missing:
         return 1
 
+    # Detect duplicate stems across subdirectories so inputs never overwrite each other.
+    stem_counts = Counter(img.stem.lower() for img in images)
+    has_dup_stems = any(cnt > 1 for cnt in stem_counts.values())
+
+    def output_path_for(algo_out_dir: pathlib.Path, image: pathlib.Path) -> pathlib.Path:
+        if not has_dup_stems:
+            return algo_out_dir / f"{image.stem}.xlsx"
+        rel = image.parent.relative_to(gt_dir)
+        sub = algo_out_dir / rel
+        sub.mkdir(parents=True, exist_ok=True)
+        return sub / f"{image.stem}.xlsx"
+
     def category_of(image):
         rel = image.parent.relative_to(gt_dir).as_posix()
         return rel if rel and rel != "." else "(root)"
 
+    def anon_id_of(image: pathlib.Path) -> str:
+        rel = image.relative_to(gt_dir).as_posix()
+        return hashlib.sha256(rel.encode("utf-8")).hexdigest()[:12]
+
+    extra_cli_flags = [tok for tok in args.extra_cli_args.split() if tok]
+    provenance = qa_metrics.collect_provenance(
+        cli_path=pathlib.Path(args.cli),
+        models_dir=pathlib.Path(args.models),
+        gt_dir=gt_dir,
+        run_id=args.run_id,
+        profile_name=args.algorithms,
+        cli_flags=extra_cli_flags,
+        hash_models=args.hash_models,
+    )
+
     report = {
+        "provenance": provenance,
         "gt_dir": str(gt_dir),
         "metric": args.metric,
+        "expected_images": len(images),
         "total_images": len(images),
+        "duplicate_stems_detected": has_dup_stems,
         "algorithms": {},
+        "paired_comparisons": [],
     }
 
     failed = False
-    for algorithm in [a.strip() for a in args.algorithms.split(",") if a.strip()]:
+    algo_list = [a.strip() for a in args.algorithms.split(",") if a.strip()]
+    for algorithm in algo_list:
         out_dir = pathlib.Path(args.out_dir) / algorithm
+        if args.run_id and not args.skip_infer and out_dir.exists() and any(out_dir.rglob("*.xlsx")):
+            print(f"[X] QA-01 isolation error: run-id '{args.run_id}' target dir already has .xlsx outputs: {out_dir}", flush=True)
+            return 2
         out_dir.mkdir(parents=True, exist_ok=True)
 
         infer_sec = 0.0
+        first_attempt_failures: dict[pathlib.Path, str] = {}
+        retry_recovered: set[pathlib.Path] = set()
+        per_image_status: dict[pathlib.Path, str] = {}
+        executed_count = 0
+
         if not args.skip_infer:
-            for stale in out_dir.glob("*.xlsx"):
+            for stale in out_dir.rglob("*.xlsx"):
                 stale.unlink()
 
-            def run_batch(subset):
-                return subprocess.run([args.cli, *map(str, subset), "--models", args.models,
-                                       "--algorithm", algorithm, "--out-dir", str(out_dir)]).returncode
+            def run_subset(subset, target_dir):
+                cmd = [args.cli, *map(str, subset), "--models", args.models,
+                       "--algorithm", algorithm, "--out-dir", str(target_dir),
+                       *extra_cli_flags]
+                try:
+                    proc = subprocess.run(cmd, timeout=args.timeout)
+                    return proc.returncode, ""
+                except subprocess.TimeoutExpired:
+                    return -999, "timeout"
 
             t0 = time.perf_counter()
+            if has_dup_stems:
+                # Group by relative parent directory so every output stays collision-free
+                by_parent: dict[pathlib.Path, list[pathlib.Path]] = {}
+                for img in images:
+                    by_parent.setdefault(img.parent.relative_to(gt_dir), []).append(img)
+                groups = [(out_dir / rel, imgs) for rel, imgs in sorted(by_parent.items())]
+            else:
+                groups = [(out_dir, images)]
+
             batch_size = max(1, args.batch_size)
-            for start in range(0, len(images), batch_size):
-                chunk = images[start:start + batch_size]
-                rc = run_batch(chunk)
-                if rc != 0:
-                    print(f"[{algorithm}] batch {start // batch_size + 1} exited {rc}; "
-                          f"retrying its {len(chunk)} image(s) individually", flush=True)
-                    for image in chunk:
-                        if not (out_dir / f"{image.stem}.xlsx").exists():
-                            rc2 = run_batch([image])
-                            if rc2 != 0:
-                                print(f"[{algorithm}] {image.name} failed alone (exit {rc2})",
-                                      flush=True)
+            for target_dir, group_imgs in groups:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for start in range(0, len(group_imgs), batch_size):
+                    chunk = group_imgs[start:start + batch_size]
+                    executed_count += len(chunk)
+                    rc, err_tag = run_subset(chunk, target_dir)
+                    if rc != 0:
+                        reason = err_tag or f"batch_exit_{rc}"
+                        print(f"[{algorithm}] batch {start // batch_size + 1} failed ({reason}); "
+                              f"retrying its {len(chunk)} image(s) individually", flush=True)
+                        for image in chunk:
+                            out_f = output_path_for(out_dir, image)
+                            if not out_f.exists() or out_f.stat().st_size == 0:
+                                first_attempt_failures[image] = reason
+                                rc2, err2 = run_subset([image], target_dir)
+                                if rc2 == 0 and out_f.exists() and out_f.stat().st_size > 0:
+                                    retry_recovered.add(image)
+                                else:
+                                    per_image_status[image] = err2 or f"exit_{rc2}"
+                                    print(f"[{algorithm}] {image.name} failed alone ({per_image_status[image]})",
+                                          flush=True)
             infer_sec = time.perf_counter() - t0
+        else:
+            executed_count = len(images)
 
         if args.metric in ("teds", "all"):
             items = []
             by_cat = {}
             missing_outputs = 0
+            empty_outputs = 0
+            failed_outputs = 0
             for image in images:
-                actual = out_dir / f"{image.stem}.xlsx"
+                actual = output_path_for(out_dir, image)
                 cat = category_of(image)
+                rel_p = image.relative_to(gt_dir).as_posix()
+                aid = anon_id_of(image)
                 if not actual.exists():
                     missing_outputs += 1
+                    failed_outputs += 1
                     failed = True
-                    rec = {"image": image.name, "category": cat, "missing": True,
-                           "loose": 0.0, "grid": 0.0, "s_teds": 0.0, "teds": 0.0}
+                    st = per_image_status.get(image, "missing")
+                    biz = qa_metrics.evaluate_business_loss(references[image], None, 0.0, 0.0) if args.metric == "all" else {}
+                    rec = {
+                        "anon_id": aid, "rel_path": rel_p, "image": image.name, "category": cat,
+                        "status": st, "first_attempt_error": first_attempt_failures.get(image, ""),
+                        "missing": True, "loose": 0.0, "grid": 0.0, "s_teds": 0.0, "teds": 0.0,
+                        "business": biz,
+                    }
                     items.append(rec)
                     by_cat.setdefault(cat, []).append(rec)
                     if not args.quiet_items:
-                        print(f"== [{algorithm}] {image.name}  MISSING OUTPUT", flush=True)
+                        print(f"== [{algorithm}] {image.name}  MISSING OUTPUT ({st})", flush=True)
+                    continue
+                if actual.stat().st_size == 0:
+                    empty_outputs += 1
+                    failed_outputs += 1
+                    failed = True
+                    biz = qa_metrics.evaluate_business_loss(references[image], None, 0.0, 0.0) if args.metric == "all" else {}
+                    rec = {
+                        "anon_id": aid, "rel_path": rel_p, "image": image.name, "category": cat,
+                        "status": "empty", "first_attempt_error": first_attempt_failures.get(image, "empty_file"),
+                        "missing": True, "loose": 0.0, "grid": 0.0, "s_teds": 0.0, "teds": 0.0,
+                        "business": biz,
+                    }
+                    items.append(rec)
+                    by_cat.setdefault(cat, []).append(rec)
+                    if not args.quiet_items:
+                        print(f"== [{algorithm}] {image.name}  EMPTY OUTPUT", flush=True)
                     continue
 
                 t_res = compare_teds(references[image], actual)
+                st = "retry_ok" if image in retry_recovered else "ok"
                 if args.metric == "all":
                     l_res = compare_loose(references[image], actual)
                     g_res = compare_grid(references[image], actual)
+                    biz = qa_metrics.evaluate_business_loss(
+                        references[image], actual, t_res["teds"], t_res["s_teds"]
+                    )
                     rec = {
+                        "anon_id": aid,
+                        "rel_path": rel_p,
                         "image": image.name,
                         "category": cat,
+                        "status": st,
+                        "first_attempt_error": first_attempt_failures.get(image, ""),
                         "loose": round(l_res["score"], 2),
                         "grid": round(g_res["score"], 2),
                         "s_teds": round(t_res["s_teds"], 2),
                         "teds": round(t_res["teds"], 2),
-                        "gt_shape": g_res["gt_shape"],
-                        "actual_shape": g_res["actual_shape"],
+                        "gt_shape": list(g_res["gt_shape"]),
+                        "actual_shape": list(g_res["actual_shape"]),
+                        "business": biz,
                     }
                     primary = t_res["teds"]
                     if not args.quiet_items:
                         print(f"== [{algorithm}] {image.name}  "
                               f"TEDS={rec['teds']:5.1f}%  S-TEDS={rec['s_teds']:5.1f}%  "
                               f"Loose={rec['loose']:5.1f}%  Grid={rec['grid']:5.1f}%  "
-                              f"shape={rec['gt_shape'][0]}x{rec['gt_shape'][1]}->{rec['actual_shape'][0]}x{rec['actual_shape'][1]}",
+                              f"shape={rec['gt_shape'][0]}x{rec['gt_shape'][1]}->{rec['actual_shape'][0]}x{rec['actual_shape'][1]}  "
+                              f"clean={'Y' if biz['table_clean'] else 'N'} numErr={biz['key_numeric_errors']}/{biz['key_numeric_total']}",
                               flush=True)
                 else:
                     rec = {
+                        "anon_id": aid,
+                        "rel_path": rel_p,
                         "image": image.name,
                         "category": cat,
+                        "status": st,
+                        "first_attempt_error": first_attempt_failures.get(image, ""),
                         "s_teds": round(t_res["s_teds"], 2),
                         "teds": round(t_res["teds"], 2),
                     }
@@ -508,10 +628,16 @@ def main():
                 if args.metric == "all":
                     m_loose = statistics.mean(r["loose"] for r in recs)
                     m_grid = statistics.mean(r["grid"] for r in recs)
+                    cat_biz = qa_metrics.summarize_business_metrics(recs)
                     entry["loose"] = round(m_loose, 2)
                     entry["grid"] = round(m_grid, 2)
+                    entry["table_clean_rate"] = cat_biz["table_clean_rate"]
+                    entry["structure_exact_rate"] = cat_biz["structure_exact_rate"]
+                    entry["dim_diff_count"] = cat_biz["dim_diff_count"]
+                    entry["key_numeric_errors"] = cat_biz["key_numeric_errors"]
+                    entry["key_numeric_total"] = cat_biz["key_numeric_total"]
                     print(f"   {cat:34s} n={n:2d}  TEDS={m_teds:5.1f}%  S-TEDS={m_steds:5.1f}%  "
-                          f"Loose={m_loose:5.1f}%  Grid={m_grid:5.1f}%  >=90%:{p90}/{n}", flush=True)
+                          f"Loose={m_loose:5.1f}%  Grid={m_grid:5.1f}%  Clean={cat_biz['table_clean_rate']:5.1f}%  >=90%:{p90}/{n}", flush=True)
                 else:
                     print(f"   {cat:34s} n={n:2d}  TEDS={m_teds:5.1f}%  S-TEDS={m_steds:5.1f}%  "
                           f">=90%:{p90}/{n}", flush=True)
@@ -519,32 +645,48 @@ def main():
 
             all_teds = [r["teds"] for r in items]
             all_steds = [r["s_teds"] for r in items]
+            succeeded_outputs = len(items) - failed_outputs
             overall = {
+                "expected": len(images),
+                "executed": executed_count,
+                "succeeded": succeeded_outputs,
                 "count": len(items),
                 "missing": missing_outputs,
+                "empty": empty_outputs,
+                "failed": failed_outputs,
+                "retry_recovered": len(retry_recovered),
+                "e2e_sec": round(infer_sec, 1),
                 "infer_sec": round(infer_sec, 1),
                 "sec_per_image": round(infer_sec / max(1, len(items)), 2) if infer_sec else 0.0,
                 "teds_mean": round(statistics.mean(all_teds), 2),
                 "teds_median": round(statistics.median(all_teds), 2),
+                "teds_p10": round(qa_metrics.percentile(all_teds, 10.0), 2),
                 "s_teds_mean": round(statistics.mean(all_steds), 2),
                 "pass_95": round(100.0 * sum(1 for v in all_teds if v >= 95.0) / len(items), 1),
                 "pass_90": round(100.0 * sum(1 for v in all_teds if v >= 90.0) / len(items), 1),
             }
+            biz_summary = {}
             if args.metric == "all":
                 overall["loose_mean"] = round(statistics.mean(r["loose"] for r in items), 2)
                 overall["grid_mean"] = round(statistics.mean(r["grid"] for r in items), 2)
+                biz_summary = qa_metrics.summarize_business_metrics(items)
+                overall["business"] = biz_summary
 
             worst5 = sorted(cat_summary.items(), key=lambda kv: kv[1]["teds"])[:5]
             print(f"\n[{algorithm}] WORST-5 CATEGORIES (by TEDS):", flush=True)
-            for cat, st in worst5:
-                print(f"   {cat:34s} TEDS={st['teds']:5.1f}%  S-TEDS={st['s_teds']:5.1f}%", flush=True)
+            for cat, st_d in worst5:
+                print(f"   {cat:34s} TEDS={st_d['teds']:5.1f}%  S-TEDS={st_d['s_teds']:5.1f}%", flush=True)
 
             if args.metric == "all":
-                print(f"\n[{algorithm}] OVERALL over {len(items)} image(s) "
-                      f"(missing={missing_outputs}, {overall['sec_per_image']}s/img):\n"
-                      f"   TEDS={overall['teds_mean']:.2f}% (median {overall['teds_median']:.2f}%)  "
-                      f"S-TEDS={overall['s_teds_mean']:.2f}%  "
-                      f"Loose={overall['loose_mean']:.2f}%  Grid={overall['grid_mean']:.2f}%  "
+                nerr10k = biz_summary.get("key_numeric_errors_per_10k")
+                nerr_str = f"{nerr10k:.1f}/10k" if nerr10k is not None else "N/A"
+                print(f"\n[{algorithm}] OVERALL over {len(items)}/{len(images)} image(s) "
+                      f"(ok={succeeded_outputs}, missing={missing_outputs}, empty={empty_outputs}, retry_ok={len(retry_recovered)}, {overall['sec_per_image']}s/img):\n"
+                      f"   TEDS={overall['teds_mean']:.2f}% (weighted {biz_summary['teds_cell_weighted_mean']:.2f}%, P10 {overall['teds_p10']:.2f}%, median {overall['teds_median']:.2f}%)  "
+                      f"S-TEDS={overall['s_teds_mean']:.2f}%  Loose={overall['loose_mean']:.2f}%  Grid={overall['grid_mean']:.2f}%\n"
+                      f"   CleanTable={biz_summary['table_clean_rate']:.1f}% ({biz_summary['table_clean_count']}/{len(items)})  "
+                      f"StructExact={biz_summary['structure_exact_rate']:.1f}%  DimDiff={biz_summary['dim_diff_count']}  TEDS<60={biz_summary['teds_below_60']}\n"
+                      f"   KeyNumericErr={biz_summary['key_numeric_errors']}/{biz_summary['key_numeric_total']} ({nerr_str}, critical={biz_summary['critical_numeric_errors']})  "
                       f"Pass>=90%={overall['pass_90']:.1f}%  Pass>=95%={overall['pass_95']:.1f}%\n",
                       flush=True)
             else:
@@ -566,7 +708,7 @@ def main():
         compare_fn = compare_loose if args.metric == "loose" else compare
         by_cat = {}
         for image in images:
-            actual = out_dir / f"{image.stem}.xlsx"
+            actual = output_path_for(out_dir, image)
             if not args.quiet_items:
                 print(f"== [{algorithm}] {image.name}", flush=True)
             if not actual.exists():
@@ -606,6 +748,25 @@ def main():
         gtotal = sum(v[1] for v in by_cat.values())
         print(f"[{algorithm}] OVERALL {gm}/{gtotal} ({100.0 * gm / max(1, gtotal):.2f}%) "
               f"over {len(images)} image(s), metric={args.metric}\n", flush=True)
+
+    # Paired algorithm comparison when >= 2 algorithms were evaluated with --metric all/teds
+    if len(algo_list) >= 2 and args.metric in ("teds", "all"):
+        base_alg = algo_list[0]
+        if base_alg in report["algorithms"]:
+            for other_alg in algo_list[1:]:
+                if other_alg in report["algorithms"]:
+                    pc = qa_metrics.compare_paired_items(
+                        report["algorithms"][base_alg]["items"],
+                        report["algorithms"][other_alg]["items"],
+                        label_a=base_alg,
+                        label_b=other_alg,
+                    )
+                    report["paired_comparisons"].append(pc)
+                    print(
+                        f"[paired {base_alg} -> {other_alg}] improved={pc['improved_count']} "
+                        f"regressed={pc['regressed_count']} unchanged={pc['unchanged_count']}",
+                        flush=True,
+                    )
 
     if args.json_out:
         jp = pathlib.Path(args.json_out)

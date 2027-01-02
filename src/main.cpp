@@ -28,7 +28,10 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "../resources/app_version.h"
+#include "atomic_export.h"
 #include "doc_converter.h"
 #include "crash_dump.h"
 #include "logger.h"
@@ -50,8 +53,11 @@ struct Args {
   std::string cloud;    // PP-OCRv6 / PP-OCRv5; empty = local det+rec
   std::string tencent;  // v1 / v2 / v3; empty = not Tencent
   bool styled = false;            // smart numeric/date/currency types + source styles + freeze/print
-  bool verifySums = false;        // detect subtotal/total rows, emit =SUM(...) & flag mismatches
+  bool verifySums = false;        // detect subtotal/total rows & flag mismatches
+  bool writeSumFormulas = true;   // when --verify-sums is set, emit =SUM(...) on exact matches (--no-sum-formulas disables)
   bool highlightLowConf = false;  // highlight low-confidence (< 0.85) cells in exported .xlsx
+  bool strictOffline = false;     // PRIV-01: forbid auto-download and all cloud OCR endpoints
+  std::string traceJsonPath;      // QA-01 / TAB-01: optional per-image structured telemetry JSON output
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string watermarkFilter;  // post-OCR watermark text filter rules
   std::string preprocessMode;   // auto | clean | dark | scan | photo | watermark | color | manual
@@ -103,7 +109,13 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--tencent" && i + 1 < argc) a.tencent = argv[++i];
     else if (s == "--styled") a.styled = true;
     else if (s == "--verify-sums") a.verifySums = true;
+    else if (s == "--no-sum-formulas") a.writeSumFormulas = false;
     else if (s == "--highlight-low-conf") a.highlightLowConf = true;
+    else if (s == "--strict-offline" || s == "--offline") {
+      a.strictOffline = true;
+      a.autoDownload = false;
+    }
+    else if (s == "--trace-json" && i + 1 < argc) a.traceJsonPath = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--enhance") a.enhance = tr::EnhanceOptions::allEnabled();
     else if (s == "--enhance-crop") a.enhance.cropMargins = true;
     else if (s == "--enhance-chrome") a.enhance.stripWindowChrome = true;
@@ -342,6 +354,10 @@ int main(int argc, char** argv) {
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {
     std::fprintf(stderr, "--cloud 与 --tencent 不能同时使用\n");
+    return 2;
+  }
+  if (args.strictOffline && (!args.cloud.empty() || !args.tencent.empty())) {
+    std::fprintf(stderr, "严格离线模式 (--strict-offline) 下禁止使用 --cloud 或 --tencent 云端识别\n");
     return 2;
   }
   const bool multi = args.images.size() > 1;
@@ -745,6 +761,7 @@ int main(int argc, char** argv) {
   int rc = 0;
   size_t ok = 0, failed = 0;
   std::set<std::string> usedOut;
+  nlohmann::json traceItems = nlohmann::json::array();
   const auto batchStart = std::chrono::steady_clock::now();
 
   for (size_t i = 0; i < args.images.size(); ++i) {
@@ -790,9 +807,10 @@ int main(int argc, char** argv) {
       if (results.empty()) throw std::runtime_error("未识别出表格内容");
 
       tr::XlsxOptions xlsxOpt;
-      xlsxOpt.smartTypes = args.styled || args.verifySums;
+      xlsxOpt.smartTypes = args.styled || (args.verifySums && args.writeSumFormulas);
       xlsxOpt.visualStyle = args.styled;
       xlsxOpt.verifySums = args.verifySums;
+      xlsxOpt.writeSumFormulas = args.writeSumFormulas;
       xlsxOpt.highlightLowConf = args.highlightLowConf;
       xlsxOpt.freezeHeader = args.styled;
       xlsxOpt.printFitWidth = args.styled;
@@ -826,11 +844,18 @@ int main(int argc, char** argv) {
 
       const auto ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - t0).count();
+      const auto e2eMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t0)
+              .count();
       std::printf("total %lld ms\n", (long long)ms);
       const tr::TableResult& first = results.front();
-      std::printf("table_cls=%s rows=%zu cols=%zu tables=%zu\n", first.tableCls.c_str(),
+      std::printf("table_cls=%s rows=%zu cols=%zu tables=%zu", first.tableCls.c_str(),
                   first.grid.size(), first.grid.empty() ? 0 : first.grid[0].size(),
                   results.size());
+      if (!first.engineUsed.empty()) std::printf(" engine=%s", first.engineUsed.c_str());
+      if (!first.routeReason.empty()) std::printf(" route=%s", first.routeReason.c_str());
+      std::printf("\n");
       if (!first.preprocessMode.empty()) {
         std::printf("preprocess_mode=%s%s%s\n", first.preprocessMode.c_str(),
                     first.preprocessDetail.empty() ? "" : " | ",
@@ -842,19 +867,58 @@ int main(int argc, char** argv) {
                       results[ti].grid.empty() ? 0 : results[ti].grid[0].size());
       }
       if (first.grid.empty()) std::fprintf(stderr, "未识别出表格内容\n");
-      TR_LOG_INFO("cli", "[%zu/%zu] done ms=%lld table_cls=%s tables=%zu rows=%zu cols=%zu",
+      TR_LOG_INFO("cli", "[%zu/%zu] done ms=%lld table_cls=%s engine=%s tables=%zu rows=%zu cols=%zu",
                   i + 1, args.images.size(), (long long)ms, first.tableCls.c_str(),
-                  results.size(), first.grid.size(),
+                  first.engineUsed.c_str(), results.size(), first.grid.size(),
                   first.grid.empty() ? 0 : first.grid[0].size());
+      if (!args.traceJsonPath.empty()) {
+        traceItems.push_back({
+            {"input", image},
+            {"output", outPath},
+            {"status", "ok"},
+            {"infer_ms", ms},
+            {"e2e_ms", e2eMs},
+            {"tables", results.size()},
+            {"rows", first.grid.size()},
+            {"cols", first.grid.empty() ? 0 : first.grid[0].size()},
+            {"table_cls", first.tableCls},
+            {"engine_used", first.engineUsed},
+            {"route_reason", first.routeReason},
+            {"fallback_used", first.fallbackUsed},
+            {"preprocess_mode", first.preprocessMode},
+            {"preprocess_detail", first.preprocessDetail},
+        });
+      }
       ++ok;
     } catch (const std::exception& e) {
       TR_LOG_ERROR("cli", "[%zu/%zu] failed input=%s error=%s", i + 1, args.images.size(),
                    image.c_str(), e.what());
+      if (!args.traceJsonPath.empty()) {
+        traceItems.push_back({
+            {"input", image},
+            {"output", outPath},
+            {"status", "error"},
+            {"error", e.what()},
+        });
+      }
       if (multi) std::fprintf(stderr, "  失败：%s\n", e.what());
       else std::fprintf(stderr, "%s\n", e.what());
       rc = 1;
       ++failed;
     }
+  }
+
+  if (!args.traceJsonPath.empty()) {
+    nlohmann::json traceDoc = {
+        {"version", APP_VERSION_STRING},
+        {"algorithm_arg", args.algorithm.empty() ? "auto" : args.algorithm},
+        {"strict_offline", args.strictOffline},
+        {"ok", ok},
+        {"failed", failed},
+        {"items", std::move(traceItems)},
+    };
+    const std::string txt = traceDoc.dump(2) + "\n";
+    tr::atomic_io::writeFileBytesAtomic(args.traceJsonPath, txt.data(), txt.size());
   }
 
   if (multi) {

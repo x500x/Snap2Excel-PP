@@ -114,7 +114,11 @@ def main() -> int:
     ap.add_argument("--cli", default=str(resolve_default_cli()))
     ap.add_argument("--models", default=str(ROOT / "models"))
     ap.add_argument("--build-dir", default="build", help="Target folder for --tier release bundle audit")
-    ap.add_argument("--limit", type=int, default=0, help="Optional sample limit for watermark benchmark")
+    ap.add_argument("--limit", type=int, default=0, help="Optional sample limit for watermark/docx benchmark")
+    ap.add_argument("--algorithms", default="self", help="Comma-separated algorithms for --tier bench (default: self)")
+    ap.add_argument("--run-id", default="", help="Optional isolated run ID for QA-01 provenance & non-stale outputs")
+    ap.add_argument("--json-out", default="", help="Optional explicit JSON report output path")
+    ap.add_argument("--extra-args", default="", help="Optional extra CLI arguments passed to underlying benchmark")
     ap.add_argument("--incremental", action="store_true", help="Reuse up-to-date golden outputs newer than CLI binary")
     ap.add_argument("--clean-out", action="store_true", help="Clean temporary out/ artifacts (preserves junctions & caches)")
     args = ap.parse_args()
@@ -194,23 +198,42 @@ def main() -> int:
             ]
             if args.limit > 0:
                 db_cmd += ["--limit", str(args.limit)]
+            if args.json_out:
+                db_cmd += ["--json-out", args.json_out]
+            if args.extra_args:
+                db_cmd += ["--extra-args", args.extra_args]
             steps.append((f"Scanned Word (.docx) Quantitative Benchmark ({args.suite})", db_cmd))
         else:
             gt_dir = suite_dirs[args.suite]
-            report_json = ROOT / "out" / "verify" / "reports" / f"bench_{args.suite}.json"
+            if args.json_out:
+                report_json = pathlib.Path(args.json_out)
+            elif args.run_id:
+                report_json = ROOT / "out" / "verify" / "runs" / args.run_id / f"bench_{args.suite}.json"
+            else:
+                report_json = ROOT / "out" / "verify" / "reports" / f"bench_{args.suite}.json"
             report_json.parent.mkdir(parents=True, exist_ok=True)
+            out_dir = (
+                ROOT / "out" / "verify" / "runs" / args.run_id / f"bench_{args.suite}"
+                if args.run_id
+                else ROOT / "out" / "verify" / f"bench_{args.suite}"
+            )
+            acc_cmd = [
+                py, str(ROOT / "tools" / "verify_accuracy.py"),
+                "--cli", args.cli,
+                "--models", args.models,
+                "--gt-dir", str(gt_dir),
+                "--algorithms", args.algorithms,
+                "--metric", "all",
+                "--out-dir", str(out_dir),
+                "--json-out", str(report_json),
+            ]
+            if args.run_id:
+                acc_cmd += ["--run-id", args.run_id]
+            if args.extra_args:
+                acc_cmd += ["--extra-cli-args", args.extra_args]
             steps.append((
-                f"Accuracy Benchmark ({args.suite})",
-                [
-                    py, str(ROOT / "tools" / "verify_accuracy.py"),
-                    "--cli", args.cli,
-                    "--models", args.models,
-                    "--gt-dir", str(gt_dir),
-                    "--algorithms", "self",
-                    "--metric", "all",
-                    "--out-dir", str(ROOT / "out" / "verify" / f"bench_{args.suite}"),
-                    "--json-out", str(report_json),
-                ],
+                f"Accuracy Benchmark ({args.suite}, algo={args.algorithms})",
+                acc_cmd,
             ))
 
     if args.tier == "release":

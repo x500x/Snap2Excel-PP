@@ -173,19 +173,50 @@ jobs:
           done
           ls -lh build/prev-release || true
 
-      - name: Package release assets
-        shell: cmd
+      - name: Package release assets (with optional Authenticode signing gate)
+        shell: pwsh
         env:
           SNAP2EXCEL_VERSION: ${{ env.VERSION }}
+          SIGN_CERT_PFX_B64: ${{ secrets.SIGN_CERT_PFX_B64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
         run: |
-          set "DIFF_ARGS="
-          if exist build\prev-release\Snap2Excel-PP-win64.zip set "DIFF_ARGS=--prev-release-dir build\prev-release"
-          python scripts\package_release.py ^
-            --ort-gpu-lib out\cuda_ort\ort-gpu-lib ^
-            --cuda-runtime out\cuda_ort\runtime ^
-            --llama-cuda-dir build\llama-cuda %DIFF_ARGS%
+          $pkgArgs = @(
+            "scripts/package_release.py",
+            "--ort-gpu-lib", "out/cuda_ort/ort-gpu-lib",
+            "--cuda-runtime", "out/cuda_ort/runtime",
+            "--llama-cuda-dir", "build/llama-cuda"
+          )
+          if (Test-Path "build/prev-release/Snap2Excel-PP-win64.zip") {
+            $pkgArgs += @("--prev-release-dir", "build/prev-release")
+          }
+          $tempPfx = $null
+          try {
+            if ($env:SIGN_CERT_PFX_B64) {
+              $tempPfx = Join-Path $env:RUNNER_TEMP "s2e_codesign.pfx"
+              [IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($env:SIGN_CERT_PFX_B64))
+              $pkgArgs += @("--sign-cert-pfx", $tempPfx, "--require-signed")
+            } else {
+              if ($env:DRAFT -eq "true") {
+                $pkgArgs += @("--allow-unsigned-dev")
+              } else {
+                Write-Warning "SIGN_CERT_PFX_B64 secret not configured; pass --allow-unsigned-dev only for community unsigned tags."
+                $pkgArgs += @("--allow-unsigned-dev")
+              }
+            }
+            python @pkgArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if ($tempPfx -and (Test-Path $tempPfx)) { Remove-Item -Force $tempPfx }
+            if (Test-Path "build/prev-release") { Remove-Item -Recurse -Force "build/prev-release" }
+          }
+
+      - name: Run License Compliance & Waiver Gate
+        shell: cmd
+        run: |
+          python tools\audit_licenses.py
           if errorlevel 1 exit /b 1
-          if exist build\prev-release rmdir /s /q build\prev-release
+          python tools\verify_gates.py
+          if errorlevel 1 exit /b 1
 
       - name: Verify main bundle
         shell: cmd

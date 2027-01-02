@@ -198,6 +198,42 @@ def write_archive_files(out_path: Path, entries, text_entries=None, fmt: str = "
             z.writestr(arc.replace("\\", "/"), text)
 
 
+def find_signtool() -> str | None:
+    found = shutil.which("signtool") or shutil.which("signtool.exe")
+    if found:
+        return found
+    kits = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")
+    if kits.is_dir():
+        cands = sorted(kits.glob("*/x64/signtool.exe"), reverse=True)
+        if cands:
+            return str(cands[0])
+    return None
+
+
+def sign_and_verify_pe(path: Path, pfx: Path | None, pfx_pwd: str, thumbprint: str,
+                       timestamp_url: str) -> None:
+    signtool = find_signtool()
+    if not signtool:
+        raise RuntimeError("signtool.exe not found in PATH or Windows Kits 10")
+    cmd = [signtool, "sign", "/fd", "SHA256", "/tr", timestamp_url, "/td", "SHA256"]
+    if pfx is not None:
+        cmd += ["/f", str(pfx)]
+        if pfx_pwd:
+            cmd += ["/p", pfx_pwd]
+    elif thumbprint:
+        cmd += ["/sha1", thumbprint]
+    else:
+        raise RuntimeError("No Authenticode certificate (--sign-cert-pfx or --sign-thumbprint) configured")
+    cmd.append(str(path))
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"signtool sign failed for {path.name}: {res.stderr or res.stdout}")
+    vres = subprocess.run([signtool, "verify", "/pa", "/v", str(path)], capture_output=True, text=True, check=False)
+    if vres.returncode != 0:
+        raise RuntimeError(f"signtool verify failed for {path.name}: {vres.stderr or vres.stdout}")
+    print(f"[signed+verified] {path.name}")
+
+
 def build_main(stage: Path) -> None:
     copy_into(stage, BUILD / "Snap2Excel-PP.exe", "Snap2Excel-PP.exe")
     for name in REQUIRED + VLM:
@@ -242,17 +278,53 @@ def main() -> int:
                     help="Override previous version string when --prev-release-dir is used.")
     ap.add_argument("--full-format", choices=("auto", "zip", "7z"), default="auto",
                     help="Archive format for the full CUDA bundle (auto picks 7z when >1.9 GB raw and 7z is available).")
+    ap.add_argument("--sign-cert-pfx", type=Path, default=None,
+                    help="Path to Authenticode .pfx/.p12 code-signing certificate (REL-01).")
+    ap.add_argument("--sign-cert-password-env", default="SIGN_CERT_PASSWORD",
+                    help="Environment variable holding PFX password (never logged).")
+    ap.add_argument("--sign-thumbprint", default="",
+                    help="Certificate SHA-1 thumbprint in Windows Cert Store (alternative to --sign-cert-pfx).")
+    ap.add_argument("--timestamp-url", default="http://timestamp.digicert.com",
+                    help="RFC 3161 trusted timestamp server URL.")
+    ap.add_argument("--require-signed", action="store_true",
+                    help="Fail packaging if Authenticode signing + verification cannot run (official release gate).")
+    ap.add_argument("--allow-unsigned-dev", action="store_true",
+                    help="Explicitly allow unsigned local/dev/draft builds.")
     args = ap.parse_args()
 
     if not (BUILD / "Snap2Excel-PP.exe").is_file():
         print("[X] build/Snap2Excel-PP.exe not found; build first", file=sys.stderr)
         return 1
 
+    has_sign_creds = bool((args.sign_cert_pfx and args.sign_cert_pfx.is_file()) or args.sign_thumbprint)
+    official_tag = os.environ.get("GITHUB_REF_TYPE", "") == "tag" and not args.allow_unsigned_dev
+    if (args.require_signed or official_tag) and not has_sign_creds:
+        print(
+            "[X] REL-01 release gate blocked: official/required-signed build cannot proceed "
+            "without Authenticode signing credentials (--sign-cert-pfx / --sign-thumbprint). "
+            "Pass --allow-unsigned-dev only for internal unsigned dev/draft builds.",
+            file=sys.stderr,
+        )
+        return 2
+
     RELEASE.mkdir(parents=True, exist_ok=True)
     if STAGE.exists():
         shutil.rmtree(STAGE)
     STAGE.mkdir(parents=True)
     build_main(STAGE)
+
+    signed_ok = False
+    if has_sign_creds:
+        pfx_pwd = os.environ.get(args.sign_cert_password_env, "")
+        for pe_name in ("Snap2Excel-PP.exe",):
+            pe_path = STAGE / pe_name
+            if pe_path.is_file():
+                sign_and_verify_pe(pe_path, args.sign_cert_pfx, pfx_pwd, args.sign_thumbprint, args.timestamp_url)
+        signed_ok = True
+    else:
+        print("[WARN] Building UNSIGNED package (dev/draft mode). Official commercial channels require Authenticode signing.")
+
+    # Archive & S2ED deltas are always computed AFTER signing so SHA-256 and diffs match signed bytes!
     write_zip(STAGE, MAIN_ZIP, STAGE_NAME)
 
     # Track current release file trees per variant (lazy FileSource, zero extra disk copy).
@@ -438,6 +510,8 @@ def main() -> int:
         "zip": MAIN_ZIP.name,
         "sha256": packages["win64"]["sha256"],
         "size": packages["win64"]["size"],
+        "signed": signed_ok,
+        "signing_verified": signed_ok,
         "packages": packages,
         "variants": variants,
     }

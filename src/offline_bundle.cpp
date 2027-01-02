@@ -223,8 +223,11 @@ std::string pickSelectedChoice(const std::vector<Choice>& list, const std::strin
 
 std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const OfflinePlan& plan,
                                      const AppConfig& cfg) {
+  // UX-02 / PRIV-01: Fresh sanitized settings.json — NEVER copies host user secrets,
+  // DPAPI tokens, window geometry, logs, crash dumps, drafts, or recent paths.
   nlohmann::json settings = {
       {"autoCheckUpdate", false},
+      {"strictOfflineMode", true},
       {"ocrSource", "local"},
   };
   if (req.preset == OfflineModelPreset::CurrentSelection) {
@@ -269,7 +272,7 @@ std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const Offli
     if (!defRec.empty()) settings["recModel"] = defRec;
   }
   nlohmann::json root = {
-      {"version", 1},
+      {"version", 2},
       {"settings", std::move(settings)},
   };
   return root.dump(2) + "\n";

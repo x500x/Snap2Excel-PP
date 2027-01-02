@@ -934,18 +934,79 @@ std::string FormulaRecModel::decodeTokens(const std::vector<int64_t>& ids) const
   return s.substr(a, b - a);
 }
 
-std::string FormulaRecModel::recognize(const cv::Mat& bgrCrop) {
+std::string FormulaRecModel::recognize(const cv::Mat& bgrCrop, const std::atomic<bool>* cancel,
+                                       int timeoutMs, bool* timedOut) {
+  if (timedOut) *timedOut = false;
   if (bgrCrop.empty() || idToToken_.size() < 16) return {};
 
   // UniMERNetImgDecode + UniMERNetTestTransform:
-  // 1) Convert to grayscale, crop tight non-white ink bounding box with small white margin.
+  // 1) Convert to grayscale and normalize tinted/colored textbook backgrounds to clean white
+  //    paper so PP-FormulaNet_plus-M (trained on white-background crops) never enters a
+  //    runaway 512-token decoder loop on shaded callout boxes.
   cv::Mat gray;
   if (bgrCrop.channels() == 3) {
     cv::cvtColor(bgrCrop, gray, cv::COLOR_BGR2GRAY);
   } else {
     gray = bgrCrop.clone();
   }
-  cv::Mat inkMask = gray < 225;
+  {
+    std::vector<uchar> border;
+    const int bh = gray.rows;
+    const int bw = gray.cols;
+    border.reserve(static_cast<size_t>(2 * (bw + bh)));
+    const int strip = std::min(2, std::min(bw, bh));
+    for (int y = 0; y < strip; ++y) {
+      const uchar* top = gray.ptr<uchar>(y);
+      const uchar* bot = gray.ptr<uchar>(bh - 1 - y);
+      for (int x = 0; x < bw; ++x) {
+        border.push_back(top[x]);
+        border.push_back(bot[x]);
+      }
+    }
+    for (int y = strip; y < bh - strip; ++y) {
+      const uchar* row = gray.ptr<uchar>(y);
+      for (int x = 0; x < strip; ++x) {
+        border.push_back(row[x]);
+        border.push_back(row[bw - 1 - x]);
+      }
+    }
+    if (!border.empty()) {
+      const size_t mid = border.size() / 2;
+      std::nth_element(border.begin(), border.begin() + static_cast<ptrdiff_t>(mid), border.end());
+      int bgLum = static_cast<int>(border[mid]);
+      if (bgLum < 95) {
+        // Dark-background inverted math banner: invert to light background first.
+        gray = 255 - gray;
+        bgLum = 255 - bgLum;
+      }
+      if (bgLum < 242 && bgLum >= 95) {
+        std::vector<uchar> sample;
+        const int stepY = std::max(1, bh / 48);
+        const int stepX = std::max(1, bw / 48);
+        for (int y = 0; y < bh; y += stepY) {
+          const uchar* row = gray.ptr<uchar>(y);
+          for (int x = 0; x < bw; x += stepX) sample.push_back(row[x]);
+        }
+        if (sample.size() >= 16) {
+          const size_t i05 = (sample.size() * 5) / 100;
+          std::nth_element(sample.begin(), sample.begin() + static_cast<ptrdiff_t>(i05), sample.end());
+          const int inkLo = static_cast<int>(sample[i05]);
+          const int hi = std::max(inkLo + 20, bgLum - 10);
+          if (bgLum - inkLo >= 24 && hi > inkLo) {
+            const double scaleN = 255.0 / static_cast<double>(hi - inkLo);
+            for (int y = 0; y < bh; ++y) {
+              uchar* row = gray.ptr<uchar>(y);
+              for (int x = 0; x < bw; ++x) {
+                const int v = static_cast<int>(std::lround((static_cast<int>(row[x]) - inkLo) * scaleN));
+                row[x] = static_cast<uchar>(std::clamp(v, 0, 255));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  cv::Mat inkMask = gray < 220;
   cv::Rect bb = cv::boundingRect(inkMask);
   if (bb.width >= 4 && bb.height >= 4) {
     const int pad = 4;
@@ -987,7 +1048,12 @@ std::string FormulaRecModel::recognize(const cv::Mat& bgrCrop) {
   }
 
   Tensor out;
-  eng_.runSingleInto(in, out, /*shrinkCpuArena=*/true);
+  bool didTimeout = false;
+  eng_.runSingleInto(in, out, /*shrinkCpuArena=*/true, timeoutMs, cancel, &didTimeout);
+  if (didTimeout) {
+    if (timedOut) *timedOut = true;
+    return {};
+  }
 
   std::vector<int64_t> tokenIds;
   if (out.dtype == 1 && !out.raw.empty()) {

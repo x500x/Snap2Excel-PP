@@ -56,6 +56,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "atomic_export.h"
+#include "batch_state.h"
 #include "crash_dump.h"
 #include "dl_models.h"
 #include "logger.h"
@@ -63,6 +65,9 @@
 #include "mineru_vlm.h"
 #include "model_fetch.h"
 #include "offline_bundle.h"
+#include "proofread_engine.h"
+#include "workspace_io.h"
+#include "workspace_state.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "recognizer.h"
@@ -148,6 +153,11 @@ constexpr int kCellMenuResetTable = 9120;
 constexpr int kCellMenuAlignCenter = 9121;
 constexpr int kCellMenuAlignLeft = 9122;
 constexpr int kCellMenuAlignRight = 9123;
+constexpr int kCellMenuVerifyCell = 9124;
+constexpr int kCellMenuForceText = 9125;
+constexpr int kCellMenuFlagReview = 9126;
+constexpr int kCellMenuRevertCell = 9127;
+constexpr int kCellMenuExportExceptionCsv = 9128;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -372,7 +382,9 @@ enum ExportActionId {
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kCaretTimerId = 2;
 constexpr UINT_PTR kModelIdleTimerId = 3;
+constexpr UINT_PTR kDraftAutoSaveTimerId = 4;
 constexpr UINT kModelIdleReleaseMs = 5 * 60 * 1000;  // free cached models after 5 min idle
+constexpr UINT kDraftAutoSaveMs = 5000;              // debounced draft save tick (<= 30s max unsaved window)
 constexpr wchar_t kClassName[] = L"TableRecFluentWindow";
 // Result popup: its own top-level Fluent window so it never drags the main window along.
 constexpr wchar_t kPopupClassName[] = L"TableRecResultPopup";
@@ -568,14 +580,23 @@ nlohmann::json readSettingsJsonLocked() {
 bool writeSettingsJsonLocked(const nlohmann::json& j) {
   const std::string text = j.dump(2) + "\n";
   const std::wstring target = settingsFilePath();
-  const std::wstring tmp = target + L".tmp";
-  if (!tr::writeFileBytes(tmp, text.data(), text.size())) return false;
-  if (!MoveFileExW(tmp.c_str(), target.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    DeleteFileW(tmp.c_str());
-    return false;
+  // REL-02: never overwrite a settings.json written by a newer schema version (> 2).
+  {
+    const auto existing = readSettingsJsonLocked();
+    if (existing.contains("version") && existing["version"].is_number_integer() &&
+        existing["version"].get<int>() > 2) {
+      return false;
+    }
+    // Back up v1 settings once before upgrading to v2.
+    if (existing.contains("version") && existing["version"].is_number_integer() &&
+        existing["version"].get<int>() == 1) {
+      const std::wstring bak = target + L".v1.bak";
+      if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        CopyFileW(target.c_str(), bak.c_str(), TRUE);
+      }
+    }
   }
-  return true;
+  return tr::atomic_io::writeFileBytesAtomic(tr::narrowUtf8(target), text.data(), text.size());
 }
 
 std::string loadSecret(const char* valueName) {
@@ -1364,7 +1385,13 @@ struct AppState {
   tr::OcrDevice ocrDevice = tr::OcrDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   bool xlsxSmartTypes = false;            // write numbers/currencies/dates as native Excel values
   bool xlsxVisualStyle = false;           // restore source fills/colors/borders/diagonal/freeze/print
-  bool xlsxVerifySums = false;            // verify subtotal/total rows with =SUM() & flag mismatches
+  bool xlsxVerifySums = false;            // verify subtotal/total rows & flag mismatches
+  bool xlsxWriteSumFormulas = true;       // REV-03: separate toggle for emitting =SUM(...) on exact matches
+  bool strictOfflineMode = false;         // PRIV-01: forbid update checks, auto model downloads, and cloud OCR
+  bool autoSaveDrafts = true;             // SAVE-02: local crash-recovery drafts (honors sensitive policy)
+  bool allowSensitiveDrafts = false;      // SAVE-02: default false for encrypted PDFs & cloud OCR
+  bool settingsReadOnlyNewerSchema = false;  // REL-02: refuse overwriting unknown newer settings schema
+  std::string cloudConsentAckKey;         // PRIV-01: session-approved provider + scope key
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
   int themeMode = kThemeFollowSystem;     // 0=system, 1=light, 2=dark
   int modelCachePolicy = kModelCacheIdle5Min;  // 0=release immediately, 1=5 min, 2=resident
@@ -1506,10 +1533,32 @@ struct AppState {
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<tr::CellSpan>> spans;  // merged ranges; empty when none
   std::vector<std::vector<tr::CellAlign>> aligns;  // per-cell horizontal alignment overrides
-  std::vector<std::vector<float>> cellConf;        // per-cell min OCR confidence (-1 = empty)
+  std::vector<std::vector<float>> cellConf;        // per-cell raw OCR confidence (-1 = unknown; read-only)
   std::vector<std::vector<tr::CellNormRect>> cellBoxes;  // per-cell normalized [0..1] source rects
+  std::vector<std::vector<tr::proofread::CellProofreadMeta>> cellMeta;  // REV-02: unified per-cell metadata
+  std::vector<std::vector<std::vector<tr::proofread::CellProofreadMeta>>> tableMetas;  // per-table isolated metadata
   std::vector<std::vector<bool>> cellSumMismatch;  // per-cell financial subtotal mismatch flags
-  int suspiciousCellCount = 0;                     // count of low-conf (<0.85) or sum-mismatch cells
+  tr::proofread::SheetProofreadReport activeProofreadReport;  // REV-01 single source of truth
+  int suspiciousCellCount = 0;                     // active sheet deduplicated flagged count
+  int workbookSuspiciousCount = 0;                 //全工作簿待复核数
+
+  // SAVE-01 / SAVE-02: document revision, task generation, re-recognition backup & draft recovery
+  uint64_t docSessionId = 0;
+  uint64_t activeTaskGen = 0;
+  uint64_t currentWorkspaceRev = 0;
+  uint64_t savedWorkspaceRev = 0;
+  bool activeDocSensitive = false;
+  bool activeDocClipboard = false;
+  std::string activeSourceFingerprint;
+  std::wstring draftSessionPath;
+  ULONGLONG lastDraftSaveTick = 0;
+  ULONGLONG firstDirtyTick = 0;
+  bool draftDirty = false;
+  bool draftSaveFailed = false;
+  bool hasPendingRetryBackup = false;
+  std::vector<tr::TableResult> retryBackupTables;
+  std::vector<std::vector<std::vector<tr::proofread::CellProofreadMeta>>> retryBackupMetas;
+  int retryBackupActiveTable = 0;
   tr::SheetLayout sheetLayout;                   // column/row sizes matching the image
   std::vector<float> rawColPx;                   // exact column widths from structure model
   std::vector<float> rawRowPx;                   // exact row heights from structure model
@@ -5259,7 +5308,17 @@ void recomputeColumnWidths() {
 }
 
 bool copyTextToClipboard(const std::wstring& text, const std::string& html = {}) {
-  if (text.empty() || !OpenClipboard(g->hwnd)) return false;
+  if (text.empty()) return false;
+  // OUT-01: retry transiently locked Windows clipboard (other clipboard managers/apps).
+  bool opened = false;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (OpenClipboard(g->hwnd)) {
+      opened = true;
+      break;
+    }
+    Sleep(15);
+  }
+  if (!opened) return false;
   if (!EmptyClipboard()) {
     CloseClipboard();
     return false;
@@ -5291,7 +5350,10 @@ bool copyTextToClipboard(const std::wstring& text, const std::string& html = {})
   return ok;
 }
 
+void commitCellEdit(bool pushUndo = true);
+
 bool copyTableAsTsv() {
+  if (g->cellEditing) commitCellEdit();
   if (g->grid.empty()) return false;
   size_t maxCols = 0;
   for (const auto& r : g->grid) maxCols = std::max(maxCols, r.size());
@@ -5725,10 +5787,24 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
 // Snapshot the active table and write it to WPS on a worker thread so the COM
 // automation calls cannot block the message pump.
 void beginSendTableToWps(bool returnToTray) {
+  if (g->cellEditing) commitCellEdit();
   if (g->wpsWriting) return;
   if (g->grid.empty()) {
     setInfoBar(InfoSeverity::Warning, L"没有可写入的表格内容。");
     return;
+  }
+  // OUT-01: interactive WPS write confirms target range before overwriting active sheet cells.
+  if (!returnToTray && g->hwnd && IsWindowVisible(g->hwnd)) {
+    const int nRows = (int)g->grid.size();
+    const int nCols = tr::table_edit::gridCols(g->grid);
+    const std::wstring prompt =
+        L"即将把当前表格（" + std::to_wstring(nRows) + L" 行 × " + std::to_wstring(nCols) +
+        L" 列）写入 WPS 表格当前活动工作表的当前选中单元格区域，可能覆盖原有单元格内容。\n\n"
+        L"若不确定活动工作簿或选区，请先点「取消」或改用「导出 Excel (.xlsx)」。是否继续写入？";
+    if (MessageBoxW(g->hwnd, prompt.c_str(), L"确认写入 WPS 表格",
+                    MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+      return;
+    }
   }
   g->wpsWriting = true;
   g->wpsReturnToTray = returnToTray;
@@ -6728,14 +6804,18 @@ void reloadPreviewAfterDeviceReset() {
 
 void clearTableResult() {
   g->tables.clear();
+  g->tableMetas.clear();
   g->activeTable = 0;
   g->grid.clear();
   g->spans.clear();
   g->aligns.clear();
   g->cellConf.clear();
   g->cellBoxes.clear();
+  g->cellMeta.clear();
   g->cellSumMismatch.clear();
+  g->activeProofreadReport = tr::proofread::SheetProofreadReport{};
   g->suspiciousCellCount = 0;
+  g->workbookSuspiciousCount = 0;
   g->sheetLayout = tr::SheetLayout{};
   g->rawColPx.clear();
   g->rawRowPx.clear();
@@ -6770,10 +6850,179 @@ void clearTableResult() {
   g->tableUndoStack.clear();
   g->tableRedoStack.clear();
   g->tableHistories.clear();
+  g->currentWorkspaceRev = 0;
+  g->savedWorkspaceRev = 0;
+  g->draftDirty = false;
+}
+
+bool exportXlsxDialog();
+bool tableContentMatchesSnapshot(const tr::table_edit::TableSnapshot& snap);
+void commitCellEdit(bool pushUndo);
+
+bool hasUnsavedTableEdits() {
+  if (!g || g->tables.empty()) return false;
+  if (g->cellEditing) commitCellEdit();
+  if (g->currentWorkspaceRev == 0 || g->currentWorkspaceRev == g->savedWorkspaceRev) {
+    // Also check if any table differs from its original snapshot
+    bool anyDiff = false;
+    for (size_t i = 0; i < g->tables.size() && i < g->tableHistories.size(); ++i) {
+      if (!g->tableHistories[i].hasOriginal) continue;
+      if (g->tables[i].grid != g->tableHistories[i].original.grid ||
+          g->tables[i].aligns != g->tableHistories[i].original.aligns) {
+        anyDiff = true;
+        break;
+      }
+      if (i < g->tableMetas.size() && !g->tableHistories[i].original.meta.empty() &&
+          g->tableMetas[i] != g->tableHistories[i].original.meta) {
+        anyDiff = true;
+        break;
+      }
+    }
+    if (!anyDiff) return false;
+  }
+  return g->currentWorkspaceRev != g->savedWorkspaceRev;
+}
+
+// SAVE-01: Unified unsaved-work guard for close, exit, update-restart, clear, open-next,
+// paste, global hotkey, and batch replacement. Returns true if caller may proceed.
+bool confirmDiscardOrSaveUnsaved(const wchar_t* actionLabel) {
+  if (!g || !g->hwnd || !g->autoExportPath.empty() || g->autoCopyAndExit) return true;
+  if (!hasUnsavedTableEdits()) return true;
+  const std::wstring msg =
+      std::wstring(L"当前工作区存在尚未导出保存的表格修改或校对记录。\n\n执行「") +
+      (actionLabel ? actionLabel : L"此操作") +
+      L"」前，是否先导出为 Excel (.xlsx) 保存？\n\n"
+      L"· 点击「是」：导出保存（取消保存或导出失败将留在当前窗口）\n"
+      L"· 点击「否」：放弃未保存的修改并继续\n"
+      L"· 点击「取消」：返回当前窗口";
+  const int ans = MessageBoxW(g->hwnd, msg.c_str(), L"未保存的表格修改",
+                              MB_YESNOCANCEL | MB_ICONWARNING);
+  if (ans == IDCANCEL) return false;
+  if (ans == IDYES) {
+    return exportXlsxDialog();
+  }
+  return true;
+}
+
+void ensureWorkingMetaAligned() {
+  if (!g) return;
+  const int R = (int)g->grid.size();
+  const int C = tr::table_edit::gridCols(g->grid);
+  g->cellMeta.resize((size_t)R);
+  for (int r = 0; r < R; ++r) {
+    if ((int)g->cellMeta[(size_t)r].size() < C) g->cellMeta[(size_t)r].resize((size_t)C);
+    if ((int)g->cellMeta[(size_t)r].size() > C) g->cellMeta[(size_t)r].resize((size_t)C);
+  }
+}
+
+void syncConfAndBoxesFromMeta() {
+  if (!g) return;
+  ensureWorkingMetaAligned();
+  const int R = (int)g->grid.size();
+  const int C = tr::table_edit::gridCols(g->grid);
+  g->cellConf.assign((size_t)R, std::vector<float>((size_t)C, -1.0f));
+  g->cellBoxes.assign((size_t)R, std::vector<tr::CellNormRect>((size_t)C));
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) {
+      const auto& m = g->cellMeta[(size_t)r][(size_t)c];
+      g->cellConf[(size_t)r][(size_t)c] = m.modelConf;
+      if (m.origin.hasExactBox) g->cellBoxes[(size_t)r][(size_t)c] = m.origin.normBox;
+    }
+  }
+}
+
+void markWorkspaceDirty() {
+  if (!g) return;
+  ++g->currentWorkspaceRev;
+  g->draftDirty = true;
+  if (g->firstDirtyTick == 0) g->firstDirtyTick = GetTickCount64();
+  if (g->hwnd && g->autoSaveDrafts) {
+    SetTimer(g->hwnd, kDraftAutoSaveTimerId, kDraftAutoSaveMs, nullptr);
+  }
+}
+
+tr::workspace::DocumentSession buildCurrentDocumentSession() {
+  tr::workspace::DocumentSession doc;
+  doc.documentId = g->docSessionId;
+  doc.activeTaskGen = g->activeTaskGen;
+  doc.savedCompositeRev = g->savedWorkspaceRev;
+  doc.sourcePath = wideToUtf8(g->imagePath);
+  doc.sourceFingerprint = g->activeSourceFingerprint;
+  doc.pageRange = g->pdfOpts.pageRange;
+  doc.isSensitive = g->activeDocSensitive;
+  doc.isClipboardSource = g->activeDocClipboard;
+  doc.activeSheet = g->activeTable;
+  doc.sheets.resize(g->tables.size());
+  for (size_t i = 0; i < g->tables.size(); ++i) {
+    auto& sc = doc.sheets[i];
+    sc.current.sheetName = g->tables[i].sheetName;
+    sc.current.grid = g->tables[i].grid;
+    sc.current.spans = g->tables[i].spans;
+    sc.current.aligns = g->tables[i].aligns;
+    if (i < g->tableMetas.size()) sc.current.meta = g->tableMetas[i];
+    sc.current.rawColPx.clear();
+    sc.current.rawColPx.reserve(g->tables[i].colPx.size());
+    for (double v : g->tables[i].colPx) sc.current.rawColPx.push_back(static_cast<float>(v));
+    sc.current.rawRowPx.clear();
+    sc.current.rawRowPx.reserve(g->tables[i].rowPx.size());
+    for (double v : g->tables[i].rowPx) sc.current.rawRowPx.push_back(static_cast<float>(v));
+    sc.current.revision = g->currentWorkspaceRev;
+    if (i < g->tableHistories.size() && g->tableHistories[i].hasOriginal) {
+      sc.hasOriginal = true;
+      sc.original.sheetName = g->tables[i].sheetName;
+      sc.original.grid = g->tableHistories[i].original.grid;
+      sc.original.spans = g->tableHistories[i].original.spans;
+      sc.original.aligns = g->tableHistories[i].original.aligns;
+      sc.original.meta = g->tableHistories[i].original.meta;
+      sc.original.rawColPx = g->tableHistories[i].original.rawColPx;
+      sc.original.rawRowPx = g->tableHistories[i].original.rawRowPx;
+      sc.original.revision = 1;
+    }
+  }
+  return doc;
+}
+
+void saveDraftSnapshotIfAllowed() {
+  if (!g || !g->draftDirty || g->tables.empty() || g->busy) return;
+  tr::workspace_io::DraftPolicy pol;
+  pol.autoSaveEnabled = g->autoSaveDrafts;
+  pol.strictNoDiskMode = !g->persistSettings;
+  pol.allowSensitivePersist = g->allowSensitiveDrafts;
+  const auto doc = buildCurrentDocumentSession();
+  if (!pol.canPersist(doc)) {
+    g->draftDirty = false;
+    return;
+  }
+  if (g->draftSessionPath.empty()) {
+    const std::wstring dir = tr::exeDir() + L"\\drafts";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    g->draftSessionPath =
+        dir + L"\\session_" + std::to_wstring(GetCurrentProcessId()) + L".s2ew";
+  }
+  std::wstring err;
+  const bool ok = tr::workspace_io::saveWorkspaceFile(
+      wideToUtf8(g->draftSessionPath), doc, pol, APP_VERSION_STRING,
+      "pid-" + std::to_string(GetCurrentProcessId()), &err, /*isExplicitUserSave=*/false);
+  g->lastDraftSaveTick = GetTickCount64();
+  if (ok) {
+    g->draftDirty = false;
+    g->firstDirtyTick = 0;
+    g->draftSaveFailed = false;
+  } else {
+    g->draftSaveFailed = true;
+    TR_LOG_WARN("gui", "draft autosave failed: %s", wideToUtf8(err).c_str());
+  }
+}
+
+void cleanupCurrentSessionDraft() {
+  if (!g || g->draftSessionPath.empty()) return;
+  DeleteFileW(g->draftSessionPath.c_str());
+  DeleteFileW((g->draftSessionPath + L".bak").c_str());
 }
 
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
   if (g->busy || g->docxConverting) return;
+  if (!confirmDiscardOrSaveUnsaved(L"打开新文件")) return;
   std::wstring err;
   if (!loadPreviewBitmap(path, &err)) {
     setInfoBar(InfoSeverity::Error, L"无法加载文件：" + fileNameFromPath(path) + L"（" +
@@ -6788,7 +7037,12 @@ void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
     rangeEdit->text = utf8ToWide(g->pdfOpts.pageRange);
     rangeEdit->caret = (int)rangeEdit->text.size();
   }
+  ++g->docSessionId;
+  ++g->activeTaskGen;
   g->imagePath = path;
+  g->activeDocClipboard = (!g->tempClipboardFile.empty() && g->tempClipboardFile == path);
+  g->activeDocSensitive = !g->pdfPassword.empty();
+  g->activeSourceFingerprint = tr::workspace_io::computeSourceFingerprint(wideToUtf8(path));
   resetImageEdit(/*keepBarOpen=*/false);
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
@@ -6814,6 +7068,9 @@ void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
 
 void clearImage() {
   if (g->busy || g->docxConverting) return;
+  if (!confirmDiscardOrSaveUnsaved(L"清空当前文档")) return;
+  ++g->docSessionId;
+  ++g->activeTaskGen;
   stopPdfPreviewRender();
   clearPdfPreviewCache();
   g->pdfDoc.reset();
@@ -6831,6 +7088,9 @@ void clearImage() {
   g->pdfCurrentPage = 0;
   g->pdfPassword.clear();
   g->pdfOpts.pageRange.clear();
+  g->activeDocSensitive = false;
+  g->activeDocClipboard = false;
+  g->activeSourceFingerprint.clear();
   if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
     rangeEdit->text.clear();
     rangeEdit->caret = 0;
@@ -6839,6 +7099,7 @@ void clearImage() {
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
   clearTableResult();
+  cleanupCurrentSessionDraft();
   g->progressPhase = ProgressPhase::None;
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
@@ -6851,43 +7112,47 @@ void clearImage() {
 
 // Copies one of the detected tables into the existing working fields so all the drawing,
 // selection and clipboard/WPS code keeps operating on a single active grid.
-void commitCellEdit(bool pushUndo = true);
-
 void recomputeProofreadSignals() {
   if (!g) return;
+  ensureWorkingMetaAligned();
+  syncConfAndBoxesFromMeta();
   const int R = (int)g->grid.size();
-  int C = 0;
-  for (const auto& row : g->grid) C = std::max(C, (int)row.size());
+  const int C = tr::table_edit::gridCols(g->grid);
+
+  tr::proofread::SheetProofreadInput activeIn;
+  activeIn.sheetIdx = std::max(0, g->activeTable);
+  activeIn.sheetName = (g->activeTable >= 0 && g->activeTable < (int)g->tables.size())
+                           ? g->tables[(size_t)g->activeTable].sheetName
+                           : "Sheet1";
+  activeIn.grid = &g->grid;
+  activeIn.spans = &g->spans;
+  activeIn.meta = &g->cellMeta;
+  activeIn.enableFinancialRules = true;
+  g->activeProofreadReport = tr::proofread::analyzeSheet(activeIn);
+
   g->cellSumMismatch.assign((size_t)R, std::vector<bool>((size_t)C, false));
-  if (R >= 3 && C >= 2) {
-    const auto audited = tr::xlsx_detail::auditSheetSums(g->grid, &g->spans);
-    for (const auto& a : audited) {
-      if (a.mismatch && a.row >= 0 && a.row < R && a.col >= 0 && a.col < C) {
-        g->cellSumMismatch[(size_t)a.row][(size_t)a.col] = true;
-      }
+  for (const auto& f : g->activeProofreadReport.flagged) {
+    if (f.hasSumMismatch && f.row >= 0 && f.row < R && f.col >= 0 && f.col < C) {
+      g->cellSumMismatch[(size_t)f.row][(size_t)f.col] = true;
     }
   }
-  int cnt = 0;
-  for (int r = 0; r < R; ++r) {
-    for (int c = 0; c < C; ++c) {
-      if (r < (int)g->spans.size() && c < (int)g->spans[(size_t)r].size() &&
-          g->spans[(size_t)r][(size_t)c].anchorRow >= 0) {
-        continue;
-      }
-      const bool empty = (c >= (int)g->grid[(size_t)r].size() || g->grid[(size_t)r][(size_t)c].empty());
-      if (empty) continue;
-      const float cf =
-          (r < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)r].size())
-              ? g->cellConf[(size_t)r][(size_t)c]
-              : -1.0f;
-      const bool sumErr =
-          (r < (int)g->cellSumMismatch.size() && c < (int)g->cellSumMismatch[(size_t)r].size())
-              ? g->cellSumMismatch[(size_t)r][(size_t)c]
-              : false;
-      if ((cf >= 0.0f && cf < 0.85f) || sumErr) ++cnt;
-    }
+  g->suspiciousCellCount = static_cast<int>(g->activeProofreadReport.flagged.size());
+
+  // Aggregate total flagged cells across the entire workbook (REV-01: explicit sheet vs workbook scope)
+  int wbTotal = g->suspiciousCellCount;
+  for (size_t i = 0; i < g->tables.size(); ++i) {
+    if ((int)i == g->activeTable) continue;
+    tr::proofread::SheetProofreadInput si;
+    si.sheetIdx = static_cast<int>(i);
+    si.sheetName = g->tables[i].sheetName;
+    si.grid = &g->tables[i].grid;
+    si.spans = &g->tables[i].spans;
+    if (i < g->tableMetas.size() && !g->tableMetas[i].empty()) si.meta = &g->tableMetas[i];
+    else si.legacyConf = &g->tables[i].cellConf;
+    si.enableFinancialRules = true;
+    wbTotal += static_cast<int>(tr::proofread::analyzeSheet(si).flagged.size());
   }
-  g->suspiciousCellCount = cnt;
+  g->workbookSuspiciousCount = wbTotal;
 }
 
 void activateTable(int idx) {
@@ -6899,14 +7164,26 @@ void activateTable(int idx) {
       g->activeTable != idx) {
     g->tableHistories[(size_t)g->activeTable].undoStack = std::move(g->tableUndoStack);
     g->tableHistories[(size_t)g->activeTable].redoStack = std::move(g->tableRedoStack);
+    if (g->activeTable < (int)g->tableMetas.size()) {
+      g->tableMetas[(size_t)g->activeTable] = g->cellMeta;
+    }
   }
   g->activeTable = idx;
   const tr::TableResult& t = g->tables[(size_t)idx];
   g->grid = t.grid;
   g->spans = t.spans;
   g->aligns = t.aligns;
-  g->cellConf = t.cellConf;
-  g->cellBoxes = t.cellBoxes;
+  if (idx < (int)g->tableMetas.size() && !g->tableMetas[(size_t)idx].empty()) {
+    g->cellMeta = g->tableMetas[(size_t)idx];
+  } else {
+    tr::workspace::TableState initTs;
+    initTs.grid = t.grid;
+    initTs.spans = t.spans;
+    initTs.initMetaFromRecognition(t.cellConf, t.cellBoxes, 0, idx);
+    g->cellMeta = std::move(initTs.meta);
+    if (g->tableMetas.size() <= (size_t)idx) g->tableMetas.resize((size_t)idx + 1);
+    g->tableMetas[(size_t)idx] = g->cellMeta;
+  }
   recomputeProofreadSignals();
   g->rawColPx.clear();
   g->rawColPx.reserve(t.colPx.size());
@@ -7131,17 +7408,21 @@ void openImageDialog() {
 // Writes every detected table: one worksheet per table, or the single-sheet writer when
 // there is only one (keeps the Golden-equivalent output path).
 bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false) {
+  if (g->cellEditing) commitCellEdit();
   if (g->tables.empty()) return false;
+  const uint64_t frozenRev = g->currentWorkspaceRev;
   tr::XlsxOptions opt;
   if (!useDefaultOptions) {
-    opt.smartTypes = g->xlsxSmartTypes || g->xlsxVerifySums;
+    opt.smartTypes = g->xlsxSmartTypes;
     opt.visualStyle = g->xlsxVisualStyle;
     opt.verifySums = g->xlsxVerifySums;
+    opt.writeSumFormulas = g->xlsxWriteSumFormulas;
     opt.freezeHeader = g->xlsxVisualStyle;
     opt.printFitWidth = g->xlsxVisualStyle;
   }
   std::vector<tr::SheetLayout> layouts;
   layouts.reserve(g->tables.size());
+  std::vector<std::vector<std::vector<bool>>> forceTextMasks(g->tables.size());
   std::vector<tr::SheetSpec> sheets;
   sheets.reserve(g->tables.size());
   for (size_t i = 0; i < g->tables.size(); ++i) {
@@ -7164,9 +7445,29 @@ bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false
     if (opt.highlightLowConf && !g->tables[i].cellConf.empty()) {
       spec.cellConf = &g->tables[i].cellConf;
     }
+    // REV-03: honor user-explicit preserve-as-text cells across every export path.
+    if (i < g->tableMetas.size() && !g->tableMetas[i].empty()) {
+      bool anyForced = false;
+      forceTextMasks[i].resize(g->tableMetas[i].size());
+      for (size_t r = 0; r < g->tableMetas[i].size(); ++r) {
+        forceTextMasks[i][r].resize(g->tableMetas[i][r].size(), false);
+        for (size_t c = 0; c < g->tableMetas[i][r].size(); ++c) {
+          if (g->tableMetas[i][r][c].userForceText) {
+            forceTextMasks[i][r][c] = true;
+            anyForced = true;
+          }
+        }
+      }
+      if (anyForced) spec.forceTextMask = &forceTextMasks[i];
+    }
     sheets.push_back(spec);
   }
   tr::writeTablesByExtension(wideToUtf8(path), sheets, opt);
+  // OUT-01: mark saved ONLY if this was a full workbook export and no concurrent edit occurred
+  if (tr::detectExportFormat(wideToUtf8(path)) == tr::ExportFormat::Xlsx &&
+      g->currentWorkspaceRev == frozenRev) {
+    g->savedWorkspaceRev = frozenRev;
+  }
   return true;
 }
 
@@ -7601,6 +7902,15 @@ void startRecognition() {
     }
   }
 
+  if (tencent || (!useVlm && source != L"local")) {
+    // PRIV-01: strict offline mode forbids all cloud uploads!
+    if (g->strictOfflineMode) {
+      setInfoBar(InfoSeverity::Warning,
+                 L"当前处于「严格离线模式」，已阻止向云端 OCR 上传文档。如需云端识别请先在设置中关闭严格离线模式，或切换为本地模型。");
+      return;
+    }
+  }
+
   if (tencent) {
     std::string id, key;
     if (Ctrl* edit = findCtrl(kCtrlTencentIdEdit)) id = wideToUtf8(edit->text);
@@ -7641,6 +7951,40 @@ void startRecognition() {
     dirs.cloudModel = sourceUtf8;
   }
 
+  std::string image8 = wideToUtf8(g->imagePath);
+  std::vector<std::wstring> batchFiles = g->batchQueue;
+  if (batchFiles.empty()) batchFiles.push_back(g->imagePath);
+
+  // PRIV-01: Explicit user consent before uploading documents to any third-party cloud API
+  // (covers single runs, batch queues, AND global hotkey triggers).
+  if ((dirs.useTencentOcr || dirs.useCloudOcr) && g->autoExportPath.empty() && !g->autoCopyAndExit) {
+    const std::string providerKey =
+        (dirs.useTencentOcr ? ("tencent:" + dirs.tencentVersion) : ("baidu:" + dirs.cloudModel)) +
+        "|files=" + std::to_string(batchFiles.size()) + "|pages=" + dirs.pdf.pageRange;
+    if (g->cloudConsentAckKey != providerKey) {
+      const std::wstring provName =
+          dirs.useTencentOcr ? L"腾讯云表格识别 API" : L"百度飞桨 AI Studio 云端 OCR";
+      const std::wstring scopeDesc =
+          batchFiles.size() > 1
+              ? (L"共 " + std::to_wstring(batchFiles.size()) + L" 个批量文件")
+              : (fileNameFromPath(g->imagePath) +
+                 (dirs.pdf.pageRange.empty() ? L"" : (L"（页码：" + utf8ToWide(dirs.pdf.pageRange) + L"）")));
+      const std::wstring consentMsg =
+          L"即将把文档图像上传至第三方云端服务：\n"
+          L"· 服务提供方：" + provName + L"\n"
+          L"· 上传范围：" + scopeDesc + L"\n"
+          L"· 注意事项：可能消耗您的云端 API 额度，并受对应第三方隐私政策约束。涉及财务/个人敏感文档请优先使用本地离线模型。\n\n"
+          L"是否同意本次上传并继续识别？";
+      if (MessageBoxW(g->hwnd, consentMsg.c_str(), L"云端上传确认（隐私边界）",
+                      MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+        setInfoBar(InfoSeverity::Info, L"已取消云端上传；未发送任何文档数据。您可切换为「本地模型」离线识别。");
+        return;
+      }
+      g->cloudConsentAckKey = providerKey;
+    }
+    g->activeDocSensitive = true;
+  }
+
   // Model folders this run needs up front: the selected structure, table classification,
   // and (local OCR only) the selected det/rec. The cell-detection model depends on the
   // table type, which is only known after classification — so it is downloaded later,
@@ -7673,13 +8017,42 @@ void startRecognition() {
     }
   }
 
-  std::string image8 = wideToUtf8(g->imagePath);
-  std::vector<std::wstring> batchFiles = g->batchQueue;
-  if (batchFiles.empty()) batchFiles.push_back(g->imagePath);
+  // PRIV-01 / UX-02: Strict offline mode blocks automatic network model downloads and tells user exactly what is missing.
+  if (g->strictOfflineMode && (!missingModels.empty() || missingVlmUpfront)) {
+    std::wstring missList;
+    for (size_t mi = 0; mi < missingModels.size(); ++mi) {
+      if (mi > 0) missList += L"、";
+      missList += utf8ToWide(missingModels[mi]);
+    }
+    if (missingVlmUpfront) {
+      if (!missList.empty()) missList += L"、";
+      missList += L"MinerU2.5-Pro-1.2B";
+    }
+    setInfoBar(InfoSeverity::Error,
+               L"严格离线模式下缺少本地模型：" + missList +
+                   L"。请将离线模型目录复制到「" + g->modelsDir + L"」或在设置中关闭严格离线模式。");
+    return;
+  }
+
+  // SAVE-01: Never destroy existing edited results before re-recognition actually succeeds!
+  // Save a full backup so cancellation or failure restores the user's previous tables intact.
+  g->hasPendingRetryBackup = !g->tables.empty();
+  if (g->hasPendingRetryBackup) {
+    if (g->activeTable >= 0 && g->activeTable < (int)g->tableMetas.size()) {
+      g->tableMetas[(size_t)g->activeTable] = g->cellMeta;
+    }
+    g->retryBackupTables = g->tables;
+    g->retryBackupMetas = g->tableMetas;
+    g->retryBackupActiveTable = g->activeTable;
+  } else {
+    g->retryBackupTables.clear();
+    g->retryBackupMetas.clear();
+  }
+  const uint64_t launchDocId = g->docSessionId;
+  const uint64_t launchTaskGen = ++g->activeTaskGen;
 
   g->busy = true;
   g->cancel = false;
-  clearTableResult();
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
     g->focusEdit = -1;
@@ -7730,7 +8103,9 @@ void startRecognition() {
 
   if (g->worker.joinable()) g->worker.join();
   const std::wstring modelsDir = g->modelsDir;
-  g->worker = std::thread([dirs, image8, batchFiles, missingModels, modelsDir, expectDownload]() {
+  const bool strictOffline = g->strictOfflineMode;
+  g->worker = std::thread([dirs, image8, batchFiles, missingModels, modelsDir, expectDownload,
+                           strictOffline, launchDocId, launchTaskGen]() {
     try {
       auto postProgress = [](ProgressPhase phase, int pct, const std::wstring& stage) {
         auto* upd = new ProgressUpdate{pct, phase, stage};
@@ -7781,7 +8156,7 @@ void startRecognition() {
       //    wireless) this image actually uses.
       //  * MinerU2.5-Pro VLM: fetched lazily on first actual VLM inference (so electronic
       //    PDFs handled via the text layer in MinerU Standard skip the 1.2 GB download).
-      auto provision = [catalog, haveCatalog, modelsDir, dirs, downloadProgress](
+      auto provision = [catalog, haveCatalog, modelsDir, dirs, downloadProgress, strictOffline](
                            const std::string& modelDir, std::string& error) -> bool {
         const size_t slash = modelDir.find_last_of("/\\");
         const std::string id =
@@ -7790,6 +8165,10 @@ void startRecognition() {
           tr::VlmOptions vlmProbe = dirs.vlm;
           std::string probeErr;
           if (tr::mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmProbe, probeErr)) return true;
+          if (strictOffline) {
+            error = "严格离线模式下缺少 VLM 模型 (" + id + ")，已跳过联网下载";
+            return false;
+          }
           downloadProgress(-1, L"正在检查 VLM 运行时与模型…");
           if (!tr::mineru::checkVlmRuntime(dirs.modelsRoot, dirs.vlm, error)) return false;
           if (!haveCatalog || catalog.vlm.sources.empty()) {
@@ -7804,6 +8183,10 @@ void startRecognition() {
           return true;
         }
         if (tr::modelDirReady(modelsDir, id)) return true;
+        if (strictOffline) {
+          error = "严格离线模式下缺少模型 (" + id + ")，已跳过联网下载";
+          return false;
+        }
         if (!haveCatalog) {
           error = "内置模型清单读取失败";
           return false;
@@ -7894,9 +8277,12 @@ void startRecognition() {
           throw std::runtime_error(lastErr.empty() ? "批量识别未检测到有效表格" : lastErr);
         }
       }
-      TR_LOG_INFO("gui", "recognize done tables=%zu", results.size());
+      TR_LOG_INFO("gui", "recognize done tables=%zu doc=%llu gen=%llu", results.size(),
+                  (unsigned long long)launchDocId, (unsigned long long)launchTaskGen);
       auto* payload = new std::vector<tr::TableResult>(std::move(results));
-      if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
+      // Pack task generation into WPARAM so stale late completions are safely discarded (SAVE-01).
+      const WPARAM packedGen = static_cast<WPARAM>(launchTaskGen);
+      if (!PostMessageW(g->hwnd, WM_APP_DONE, packedGen, (LPARAM)payload)) delete payload;
     } catch (const tr::Cancelled&) {
       TR_LOG_INFO("gui", "recognize cancelled");
       PostMessageW(g->hwnd, WM_APP_CANCELLED, 0, 0);
@@ -8944,16 +9330,10 @@ void paintPreviewCard() {
           const float by0 = dst.top + nb.y0 * dh;
           const float bx1 = dst.left + nb.x1 * dw;
           const float by1 = dst.top + nb.y1 * dh;
-          const float cf =
-              (ar < (int)g->cellConf.size() && ac < (int)g->cellConf[(size_t)ar].size())
-                  ? g->cellConf[(size_t)ar][(size_t)ac]
-                  : -1.0f;
-          const bool sumErr =
-              (ar < (int)g->cellSumMismatch.size() &&
-               ac < (int)g->cellSumMismatch[(size_t)ar].size())
-                  ? g->cellSumMismatch[(size_t)ar][(size_t)ac]
-                  : false;
-          const bool isLow = (cf >= 0.0f && cf < 0.85f);
+          const auto* flg = g->activeProofreadReport.flagAt(ar, ac);
+          const bool sumErr = flg && flg->hasSumMismatch;
+          const bool isLow = flg && !sumErr;
+          const float cf = flg ? flg->modelConf : -1.0f;
           const D2D1_COLOR_F strokeCol =
               sumErr ? rgba(220, 38, 38, 0.96f)
                      : (isLow ? (cf < 0.72f ? rgba(220, 38, 38, 0.95f) : rgba(217, 119, 6, 0.95f))
@@ -9545,20 +9925,18 @@ void paintTableCard() {
       if (g->selRow >= 0 && g->selCol >= 0) {
         int ar = g->selRow, ac = g->selCol;
         tr::table_edit::resolveAnchor(g->spans, ar, ac);
-        const bool sumErr =
-            (ar >= 0 && ar < (int)g->cellSumMismatch.size() && ac >= 0 &&
-             ac < (int)g->cellSumMismatch[(size_t)ar].size())
-                ? g->cellSumMismatch[(size_t)ar][(size_t)ac]
-                : false;
-        const float cf =
-            (ar >= 0 && ar < (int)g->cellConf.size() && ac >= 0 &&
-             ac < (int)g->cellConf[(size_t)ar].size())
-                ? g->cellConf[(size_t)ar][(size_t)ac]
-                : -1.0f;
-        if (sumErr) {
+        const auto* flg = g->activeProofreadReport.flagAt(ar, ac);
+        if (flg && flg->hasSumMismatch) {
           coord += L" · 合计异常";
-        } else if (cf >= 0.0f && cf < 0.85f) {
-          coord += L" · 置信度 " + std::to_wstring((int)std::lround(cf * 100.0f)) + L"%";
+        } else if (flg && flg->modelConf >= 0.0f && flg->modelConf < 0.85f) {
+          coord += L" · 置信度 " + std::to_wstring((int)std::lround(flg->modelConf * 100.0f)) + L"%";
+        } else if (flg) {
+          coord += L" · 待复核";
+        } else if (ar >= 0 && ar < (int)g->cellMeta.size() && ac >= 0 &&
+                   ac < (int)g->cellMeta[(size_t)ar].size() &&
+                   g->cellMeta[(size_t)ar][(size_t)ac].isVerificationValidFor(
+                       (ac < (int)g->grid[(size_t)ar].size()) ? g->grid[(size_t)ar][(size_t)ac] : "")) {
+          coord += L" · 已核对";
         }
       }
       float cw = textWidth(coord, g->fmtMicro) + 14.0f;
@@ -9760,17 +10138,10 @@ void paintTableCard() {
       const bool inSelRange = hasSelection && (row <= selR2 && rEnd - 1 >= selR1 &&
                                                c <= selC2 && cEnd - 1 >= selC1);
       const bool isHovered = (row == g->hoverRow && c == g->hoverCol);
-      const bool hasCellText = (c < (int)g->grid[row].size() && !g->grid[row][c].empty());
-      const float cellConfVal =
-          (hasCellText && row < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)row].size())
-              ? g->cellConf[(size_t)row][(size_t)c]
-              : -1.0f;
-      const bool cellSumErr =
-          (hasCellText && row < (int)g->cellSumMismatch.size() &&
-           c < (int)g->cellSumMismatch[(size_t)row].size())
-              ? g->cellSumMismatch[(size_t)row][(size_t)c]
-              : false;
-      const bool cellLowConf = (cellConfVal >= 0.0f && cellConfVal < 0.85f);
+      const auto* cellFlag = g->activeProofreadReport.flagAt(row, c);
+      const float cellConfVal = cellFlag ? cellFlag->modelConf : -1.0f;
+      const bool cellSumErr = (cellFlag != nullptr && cellFlag->hasSumMismatch);
+      const bool cellLowConf = (cellFlag != nullptr && !cellSumErr);
       if (inSelRange && (!isActiveCell || !multiCellSel)) {
         setBrush(g->theme.accentSubtle);
         g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
@@ -12786,6 +13157,11 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   g->xlsxSmartTypes = false;
   g->xlsxVisualStyle = false;
   g->xlsxVerifySums = false;
+  g->xlsxWriteSumFormulas = true;
+  g->strictOfflineMode = false;
+  g->autoSaveDrafts = true;
+  g->allowSensitiveDrafts = false;
+  g->settingsReadOnlyNewerSchema = false;
   g->closeAction = kCloseAsk;
   g->themeMode = kThemeFollowSystem;
   g->modelCachePolicy = kModelCacheIdle5Min;
@@ -12826,6 +13202,10 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
         g->shortcuts[i] = {mods, vk};
       }
     }
+  }
+  if (j.contains("version") && j["version"].is_number_integer() &&
+      j["version"].get<int>() > 2) {
+    g->settingsReadOnlyNewerSchema = true;
   }
   const nlohmann::json* cfgObj = nullptr;
   if (const auto itCfg = j.find("settings"); itCfg != j.end() && itCfg->is_object()) {
@@ -12910,6 +13290,10 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   readBool("xlsxSmartTypes", g->xlsxSmartTypes);
   readBool("xlsxVisualStyle", g->xlsxVisualStyle);
   readBool("xlsxVerifySums", g->xlsxVerifySums);
+  readBool("xlsxWriteSumFormulas", g->xlsxWriteSumFormulas);
+  readBool("strictOfflineMode", g->strictOfflineMode);
+  readBool("autoSaveDrafts", g->autoSaveDrafts);
+  readBool("allowSensitiveDrafts", g->allowSensitiveDrafts);
   if (readInt("closeAction", v) && v >= 0 && v <= kCloseExitDirect) g->closeAction = v;
   if (readInt("themeMode", v) && v >= 0 && v <= kThemeDark) {
     g->themeMode = v;
@@ -12919,6 +13303,7 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
     g->previewWheelMode = v;
   }
   if (readInt("modelCachePolicy", v) && v >= 0 && v <= kModelCacheKeepResident) {
+    g->modelCachePolicy = v;
   }
   readBool("autoCheckUpdate", g->autoCheckUpdate);
   readBool("notifyWhenBackground", g->notifyWhenBackground);
@@ -13027,10 +13412,10 @@ bool captureWindowPlacement() {
 }
 
 void saveHotkeySettings() {
-  if (!g || !g->persistSettings) return;
+  if (!g || !g->persistSettings || g->settingsReadOnlyNewerSchema) return;
   std::lock_guard<std::mutex> lock(settingsFileMutex());
   nlohmann::json j = readSettingsJsonLocked();
-  j["version"] = 1;
+  j["version"] = 2;
   nlohmann::json sc = nlohmann::json::object();
   for (int i = 0; i < kShortcutCount; ++i) {
     sc[kShortcutMeta[i].settingKey] = {{"mods", g->shortcuts[i].mods}, {"vk", g->shortcuts[i].vk}};
@@ -13060,6 +13445,11 @@ void saveHotkeySettings() {
       {"xlsxSmartTypes", g->xlsxSmartTypes},
       {"xlsxVisualStyle", g->xlsxVisualStyle},
       {"xlsxVerifySums", g->xlsxVerifySums},
+      {"xlsxWriteSumFormulas", g->xlsxWriteSumFormulas},
+      {"strictOfflineMode", g->strictOfflineMode},
+      {"autoSaveDrafts", g->autoSaveDrafts},
+      {"allowSensitiveDrafts", g->allowSensitiveDrafts},
+      {"autoCheckUpdate", g->autoCheckUpdate},
       {"closeAction", g->closeAction},
       {"themeMode", g->themeMode},
       {"previewWheelMode", g->previewWheelMode},
@@ -13550,6 +13940,12 @@ void triggerRestartToUpdate() {
 }
 
 void startUpdateCheck(bool manual) {
+  if (g->strictOfflineMode) {
+    if (manual) {
+      setInfoBar(InfoSeverity::Info, L"当前处于「严格离线模式」，已禁用联网检查更新。");
+    }
+    return;
+  }
   if (g->updateChecking || g->updateDownloading) {
     if (manual) {
       g->updatePhase = g->updateDownloading ? UpdateDialogPhase::Downloading
@@ -14160,6 +14556,7 @@ void revealOfflineOutput() {
 }
 
 void requestExit() {
+  if (!confirmDiscardOrSaveUnsaved(L"退出程序")) return;
   g->closeDialogOpen = false;
   g->updateDialogOpen = false;
   g->offlineDialogOpen = false;
@@ -14722,6 +15119,11 @@ void triggerClipboardToTable() {
     showTrayBalloon(L"正在识别", L"请等待当前任务完成后再试。");
     return;
   }
+  // SAVE-01: background clipboard hotkey must NEVER silently overwrite unsaved user edits!
+  if (hasUnsavedTableEdits()) {
+    showMainWindow();
+    if (!confirmDiscardOrSaveUnsaved(L"识别剪贴板新图片")) return;
+  }
   std::wstring path, err;
   bool isTemp = false;
   if (!readClipboardImageToPath(path, isTemp, err)) {
@@ -14759,14 +15161,21 @@ void triggerClipboardToTable() {
 void syncActiveTableFromWorkingGrid() {
   if (!g) return;
   tr::table_edit::ensureRectangular(g->grid, g->spans);
+  ensureWorkingMetaAligned();
+  syncConfAndBoxesFromMeta();
   if (g->activeTable >= 0 && g->activeTable < (int)g->tables.size()) {
     tr::TableResult& tbl = g->tables[(size_t)g->activeTable];
     tbl.grid = g->grid;
     tbl.spans = g->spans;
     tbl.aligns = g->aligns;
     tbl.cellConf = g->cellConf;
+    tbl.cellBoxes = g->cellBoxes;
     tbl.colPx.assign(g->rawColPx.begin(), g->rawColPx.end());
     tbl.rowPx.assign(g->rawRowPx.begin(), g->rawRowPx.end());
+    if (g->tableMetas.size() <= (size_t)g->activeTable) {
+      g->tableMetas.resize((size_t)g->activeTable + 1);
+    }
+    g->tableMetas[(size_t)g->activeTable] = g->cellMeta;
     g->sheetLayout =
         tr::SheetLayout::autoFit(tbl.grid, &tbl.spans, g->xlsxVisualStyle, &tbl.colPx, &tbl.rowPx);
   }
@@ -14781,9 +15190,11 @@ void updateImeWindowPosition();
 tr::table_edit::TableSnapshot captureTableSnapshot() {
   tr::table_edit::TableSnapshot snap;
   if (!g) return snap;
+  ensureWorkingMetaAligned();
   snap.grid = g->grid;
   snap.spans = g->spans;
   snap.aligns = g->aligns;
+  snap.meta = g->cellMeta;
   snap.rawColPx = g->rawColPx;
   snap.rawRowPx = g->rawRowPx;
   snap.selRow = g->selRow;
@@ -14797,6 +15208,7 @@ bool tableContentMatchesSnapshot(const tr::table_edit::TableSnapshot& snap) {
   if (!g) return true;
   if (g->grid != snap.grid) return false;
   if (g->aligns != snap.aligns) return false;
+  if (!snap.meta.empty() && g->cellMeta != snap.meta) return false;
   if (g->spans.size() != snap.spans.size()) return false;
   for (size_t r = 0; r < g->spans.size(); ++r) {
     if (g->spans[r].size() != snap.spans[r].size()) return false;
@@ -14842,6 +15254,7 @@ void applyTableSnapshot(const tr::table_edit::TableSnapshot& snap) {
   g->grid = snap.grid;
   g->spans = snap.spans;
   g->aligns = snap.aligns;
+  g->cellMeta = snap.meta;
   g->rawColPx = snap.rawColPx;
   g->rawRowPx = snap.rawRowPx;
   g->selRow = snap.selRow;
@@ -14849,6 +15262,7 @@ void applyTableSnapshot(const tr::table_edit::TableSnapshot& snap) {
   g->selEndRow = snap.selEndRow;
   g->selEndCol = snap.selEndCol;
   syncActiveTableFromWorkingGrid();
+  markWorkspaceDirty();
   if (!g->grid.empty() && !g->colWidths.empty()) {
     if (g->selRow >= 0 && g->selCol >= 0) {
       g->selRow = std::clamp(g->selRow, 0, (int)g->grid.size() - 1);
@@ -15125,11 +15539,16 @@ void commitCellEdit(bool pushUndo) {
   if (changed && r >= 0 && r < (int)g->grid.size() && c >= 0 &&
       c < (int)g->grid[(size_t)r].size()) {
     if (pushUndo) pushTableUndo();
-    g->grid[(size_t)r][(size_t)c] = wideToUtf8(finalText);
-    if (r < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)r].size()) {
-      g->cellConf[(size_t)r][(size_t)c] = 1.0f;  // human-verified
+    const std::string newVal = wideToUtf8(finalText);
+    g->grid[(size_t)r][(size_t)c] = newVal;
+    ensureWorkingMetaAligned();
+    // REV-02: NEVER overwrite raw modelConf with 1.0! Keep modelConf read-only, record user edit,
+    // invalidate any prior verification on old text, and preserve independent SUM/rule warnings.
+    if (r < (int)g->cellMeta.size() && c < (int)g->cellMeta[(size_t)r].size()) {
+      g->cellMeta[(size_t)r][(size_t)c].onTextModified(newVal);
     }
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     syncControlStates();
     layoutUI();
   }
@@ -15197,94 +15616,189 @@ void cellEditMoveCaret(int newPos, bool extendSel) {
 
 void jumpToNextSuspiciousCell(bool reverse = false) {
   if (!g || g->grid.empty()) return;
-  const int R = (int)g->grid.size();
-  int C = 0;
-  for (const auto& row : g->grid) C = std::max(C, (int)row.size());
-  if (R <= 0 || C <= 0) return;
-
-  std::vector<std::pair<int, int>> susp;
-  for (int r = 0; r < R; ++r) {
-    for (int c = 0; c < C; ++c) {
-      if (r < (int)g->spans.size() && c < (int)g->spans[(size_t)r].size() &&
-          g->spans[(size_t)r][(size_t)c].anchorRow >= 0) {
-        continue;
-      }
-      if (c >= (int)g->grid[(size_t)r].size() || g->grid[(size_t)r][(size_t)c].empty()) continue;
-      const float cf =
-          (r < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)r].size())
-              ? g->cellConf[(size_t)r][(size_t)c]
-              : -1.0f;
-      const bool sumErr =
-          (r < (int)g->cellSumMismatch.size() && c < (int)g->cellSumMismatch[(size_t)r].size())
-              ? g->cellSumMismatch[(size_t)r][(size_t)c]
-              : false;
-      if ((cf >= 0.0f && cf < 0.85f) || sumErr) susp.push_back({r, c});
-    }
-  }
-  if (susp.empty()) {
-    setInfoBar(InfoSeverity::Success, L"当前表格所有单元格置信度良好且合计校验无异常。");
+  if (g->cellEditing) commitCellEdit();
+  recomputeProofreadSignals();
+  const auto& rep = g->activeProofreadReport;
+  if (rep.flagged.empty()) {
+    // REV-01: Conservative, truthful coverage summary — NEVER falsely claims "all good" when
+    // cells are unscored (-1) or 0 SUM checks applied.
+    const std::string sumUtf8 = tr::proofread::formatSheetSummaryUtf8(
+        rep, g->workbookSuspiciousCount, static_cast<int>(g->tables.size()));
+    setInfoBar(rep.unscoredCells > 0 ? InfoSeverity::Info : InfoSeverity::Success,
+               utf8ToWide(sumUtf8));
     return;
   }
 
-  int curIdx = -1;
   int ar = g->selRow, ac = g->selCol;
   if (ar >= 0 && ac >= 0) tr::table_edit::resolveAnchor(g->spans, ar, ac);
-  for (int i = 0; i < (int)susp.size(); ++i) {
-    if (susp[(size_t)i].first == ar && susp[(size_t)i].second == ac) {
-      curIdx = i;
-      break;
-    }
-  }
-  int targetIdx = 0;
-  if (curIdx >= 0) {
-    targetIdx = reverse ? ((curIdx - 1 + (int)susp.size()) % (int)susp.size())
-                        : ((curIdx + 1) % (int)susp.size());
-  } else if (ar >= 0 && ac >= 0) {
-    const int curKey = ar * C + ac;
-    if (!reverse) {
-      targetIdx = 0;
-      for (int i = 0; i < (int)susp.size(); ++i) {
-        if (susp[(size_t)i].first * C + susp[(size_t)i].second > curKey) {
-          targetIdx = i;
-          break;
-        }
-      }
-    } else {
-      targetIdx = (int)susp.size() - 1;
-      for (int i = (int)susp.size() - 1; i >= 0; --i) {
-        if (susp[(size_t)i].first * C + susp[(size_t)i].second < curKey) {
-          targetIdx = i;
-          break;
-        }
-      }
-    }
-  }
+  const int targetIdx = tr::proofread::findNextFlaggedIndex(rep, ar, ac, reverse);
+  if (targetIdx < 0 || targetIdx >= (int)rep.flagged.size()) return;
 
-  const int trRow = susp[(size_t)targetIdx].first;
-  const int trCol = susp[(size_t)targetIdx].second;
-  g->selRow = g->selEndRow = trRow;
-  g->selCol = g->selEndCol = trCol;
-  ensureCellVisible(trRow, trCol);
+  const auto& item = rep.flagged[(size_t)targetIdx];
+  g->selRow = g->selEndRow = item.row;
+  g->selCol = g->selEndCol = item.col;
+  ensureCellVisible(item.row, item.col);
 
-  const std::wstring ref = utf8ToWide(tr::ooxml::colName(trCol)) + std::to_wstring(trRow + 1);
-  const bool sumErr =
-      (trRow < (int)g->cellSumMismatch.size() && trCol < (int)g->cellSumMismatch[(size_t)trRow].size())
-          ? g->cellSumMismatch[(size_t)trRow][(size_t)trCol]
-          : false;
-  const float cf =
-      (trRow < (int)g->cellConf.size() && trCol < (int)g->cellConf[(size_t)trRow].size())
-          ? g->cellConf[(size_t)trRow][(size_t)trCol]
-          : -1.0f;
-  std::wstring msg = L"待核对 (" + std::to_wstring(targetIdx + 1) + L"/" +
-                     std::to_wstring(susp.size()) + L") " + ref + L"：";
-  if (sumErr) {
-    msg += L"合计数值与上方明细之和不一致，请对照左侧原图核对（F8 跳转下一处）。";
-  } else {
-    msg += L"OCR 置信度 " + std::to_wstring((int)std::lround(cf * 100.0f)) +
-           L"%，已联动框选左侧原图（直接输入修改即可消除，F8 下一处）。";
+  const std::wstring ref = utf8ToWide(tr::ooxml::colName(item.col)) + std::to_wstring(item.row + 1);
+  std::wstring joinedReasons;
+  for (size_t i = 0; i < item.reasons.size(); ++i) {
+    if (i > 0) joinedReasons += L"；";
+    joinedReasons += utf8ToWide(item.reasons[i]);
   }
+  std::wstring msg = L"待复核 (" + std::to_wstring(targetIdx + 1) + L"/" +
+                     std::to_wstring(rep.flagged.size()) + L") " + ref + L"：" + joinedReasons +
+                     L"（F8 下一处 · Shift+F8 上一处 · Ctrl+Shift+Space 标记已核对）。";
   setInfoBar(InfoSeverity::Warning, msg);
   InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void verifySelectedCells() {
+  if (!g || g->busy || g->grid.empty()) return;
+  if (g->cellEditing) commitCellEdit();
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  pushTableUndo();
+  ensureWorkingMetaAligned();
+  bool any = false;
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      if (gridSpanAt(r, c).anchorRow >= 0) continue;
+      const std::string& val = (c < (int)g->grid[(size_t)r].size()) ? g->grid[(size_t)r][(size_t)c] : "";
+      if (!g->cellMeta[(size_t)r][(size_t)c].isVerificationValidFor(val)) {
+        g->cellMeta[(size_t)r][(size_t)c].markVerified(val, g->currentWorkspaceRev + 1);
+        any = true;
+      }
+    }
+  }
+  if (!any) {
+    if (!g->tableUndoStack.empty()) g->tableUndoStack.pop_back();
+    return;
+  }
+  syncActiveTableFromWorkingGrid();
+  markWorkspaceDirty();
+  syncControlStates();
+  setInfoBar(InfoSeverity::Success, L"已将 " + formatSelectionCoord() + L" 标记为「人工已核对」（原始置信度保留）。");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void toggleForceTextSelectedCells() {
+  if (!g || g->busy || g->grid.empty()) return;
+  if (g->cellEditing) commitCellEdit();
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  ensureWorkingMetaAligned();
+  const bool nextVal = !g->cellMeta[(size_t)r1][(size_t)c1].userForceText;
+  pushTableUndo();
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      if (gridSpanAt(r, c).anchorRow >= 0) continue;
+      g->cellMeta[(size_t)r][(size_t)c].userForceText = nextVal;
+    }
+  }
+  syncActiveTableFromWorkingGrid();
+  markWorkspaceDirty();
+  setInfoBar(InfoSeverity::Info,
+             formatSelectionCoord() + (nextVal ? L" 已设为「始终按文本导出」。" : L" 已取消强制文本锁定。"));
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void toggleManualFlagSelectedCells() {
+  if (!g || g->busy || g->grid.empty()) return;
+  if (g->cellEditing) commitCellEdit();
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  ensureWorkingMetaAligned();
+  const bool nextVal = !g->cellMeta[(size_t)r1][(size_t)c1].flaggedManual;
+  pushTableUndo();
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      if (gridSpanAt(r, c).anchorRow >= 0) continue;
+      g->cellMeta[(size_t)r][(size_t)c].flaggedManual = nextVal;
+    }
+  }
+  syncActiveTableFromWorkingGrid();
+  markWorkspaceDirty();
+  syncControlStates();
+  setInfoBar(InfoSeverity::Info,
+             formatSelectionCoord() + (nextVal ? L" 已标记为「待确认」。" : L" 已取消待确认标记。"));
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void revertSelectedCellToOriginal() {
+  if (!g || g->busy || g->grid.empty()) return;
+  if (g->cellEditing) cancelCellEdit();
+  if (g->activeTable < 0 || g->activeTable >= (int)g->tableHistories.size() ||
+      !g->tableHistories[(size_t)g->activeTable].hasOriginal) {
+    return;
+  }
+  int r = g->selRow, c = g->selCol;
+  if (r < 0 || c < 0) return;
+  tr::table_edit::resolveAnchor(g->spans, r, c);
+  const auto& orig = g->tableHistories[(size_t)g->activeTable].original;
+  if (r >= (int)orig.grid.size() || c >= (int)orig.grid[(size_t)r].size()) {
+    setInfoBar(InfoSeverity::Warning, L"表格行列结构已变更，当前单元格坐标无法直接对应初始原文。");
+    return;
+  }
+  pushTableUndo();
+  g->grid[(size_t)r][(size_t)c] = orig.grid[(size_t)r][(size_t)c];
+  ensureWorkingMetaAligned();
+  if (r < (int)orig.meta.size() && c < (int)orig.meta[(size_t)r].size()) {
+    g->cellMeta[(size_t)r][(size_t)c] = orig.meta[(size_t)r][(size_t)c];
+  }
+  syncActiveTableFromWorkingGrid();
+  markWorkspaceDirty();
+  setInfoBar(InfoSeverity::Info, L"已将 " + formatSelectionCoord() + L" 还原为初始识别内容。");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void exportAnonymizedExceptionCsvDialog() {
+  if (!g || g->tables.empty()) return;
+  if (g->cellEditing) commitCellEdit();
+  std::vector<tr::proofread::SheetProofreadInput> ins;
+  ins.reserve(g->tables.size());
+  for (size_t i = 0; i < g->tables.size(); ++i) {
+    tr::proofread::SheetProofreadInput si;
+    si.sheetIdx = static_cast<int>(i);
+    si.sheetName = g->tables[i].sheetName;
+    si.grid = &g->tables[i].grid;
+    si.spans = &g->tables[i].spans;
+    if (i < g->tableMetas.size() && !g->tableMetas[i].empty()) si.meta = &g->tableMetas[i];
+    else si.legacyConf = &g->tables[i].cellConf;
+    ins.push_back(si);
+  }
+  const auto wbRep = tr::proofread::analyzeWorkbook(ins);
+  const std::string anonId =
+      g->activeSourceFingerprint.empty() ? "clipboard_doc" : g->activeSourceFingerprint;
+  const std::string csv =
+      tr::proofread::exportAnonymizedExceptionCsv(wbRep, anonId, g->currentWorkspaceRev);
+
+  IFileSaveDialog* dlg = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dlg)))) {
+    return;
+  }
+  COMDLG_FILTERSPEC filters[] = {{L"匿名复核异常清单 (*.csv)", L"*.csv"}};
+  dlg->SetTitle(L"导出匿名复核异常清单（不含敏感原文）");
+  dlg->SetFileTypes(1, filters);
+  dlg->SetDefaultExtension(L"csv");
+  dlg->SetFileName(L"proofread_exceptions.csv");
+  if (SUCCEEDED(dlg->Show(g->hwnd))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        std::wstring err;
+        if (tr::atomic_io::writeFileBytesAtomic(wideToUtf8(path), csv.data(), csv.size(), {}, &err)) {
+          setInfoBar(InfoSeverity::Success, L"已导出匿名异常清单（不含原文）：" + fileNameFromPath(path));
+        } else {
+          setInfoBar(InfoSeverity::Error, L"导出异常清单失败：" + err);
+        }
+        CoTaskMemFree(path);
+      }
+      release(item);
+    }
+  }
+  release(dlg);
 }
 
 void moveSelectionBy(int dr, int dc, bool extendSel) {
@@ -15480,6 +15994,7 @@ bool pasteClipboardToGrid() {
 
   pushTableUndo();
   tr::table_edit::ensureRectangular(g->grid, g->spans);
+  ensureWorkingMetaAligned();
 
   const bool singleClipCell = (parsed.size() == 1 && parsed[0].size() == 1);
   if (singleClipCell && (r2 > r1 || c2 > c1)) {
@@ -15488,6 +16003,7 @@ bool pasteClipboardToGrid() {
       for (int c = c1; c <= c2; ++c) {
         if (gridSpanAt(r, c).anchorRow >= 0) continue;
         g->grid[(size_t)r][(size_t)c] = val;
+        g->cellMeta[(size_t)r][(size_t)c].onTextModified(val);
       }
     }
   } else {
@@ -15497,19 +16013,26 @@ bool pasteClipboardToGrid() {
     int needRows = r1 + pasteRows;
     int needCols = c1 + pasteCols;
     if (needRows > (int)g->grid.size()) {
-      tr::table_edit::insertRows(g->grid, g->spans, g->rawRowPx, (int)g->grid.size(),
-                                 needRows - (int)g->grid.size());
+      const int oldR = (int)g->grid.size();
+      const int oldC = tr::table_edit::gridCols(g->grid);
+      tr::table_edit::insertRows(g->grid, g->spans, g->rawRowPx, oldR, needRows - oldR);
+      tr::workspace::syncMetaInsertRows(g->cellMeta, oldR, oldC, oldR, needRows - oldR);
     }
     int curCols = tr::table_edit::gridCols(g->grid);
     if (needCols > curCols) {
+      const int oldR = (int)g->grid.size();
       tr::table_edit::insertCols(g->grid, g->spans, g->rawColPx, curCols, needCols - curCols);
+      tr::workspace::syncMetaInsertCols(g->cellMeta, oldR, curCols, curCols, needCols - curCols);
     }
+    ensureWorkingMetaAligned();
     for (int dr = 0; dr < pasteRows; ++dr) {
       for (int dc = 0; dc < (int)parsed[(size_t)dr].size(); ++dc) {
         int rr = r1 + dr;
         int cc = c1 + dc;
         if (gridSpanAt(rr, cc).anchorRow >= 0) continue;
-        g->grid[(size_t)rr][(size_t)cc] = wideToUtf8(parsed[(size_t)dr][(size_t)dc]);
+        const std::string val = wideToUtf8(parsed[(size_t)dr][(size_t)dc]);
+        g->grid[(size_t)rr][(size_t)cc] = val;
+        g->cellMeta[(size_t)rr][(size_t)cc].onTextModified(val);
       }
     }
     g->selRow = r1;
@@ -15518,6 +16041,7 @@ bool pasteClipboardToGrid() {
     g->selEndCol = std::min(tr::table_edit::gridCols(g->grid) - 1, c1 + std::max(1, pasteCols) - 1);
   }
   syncActiveTableFromWorkingGrid();
+  markWorkspaceDirty();
   setInfoBar(InfoSeverity::Success, L"已粘贴到 " + formatSelectionCoord() + L"。");
   InvalidateRect(g->hwnd, nullptr, FALSE);
   return true;
@@ -15529,12 +16053,37 @@ void mergeSelectedCells() {
   if (!getSelectionBounds(r1, c1, r2, c2)) return;
   if (!tr::table_edit::canMergeRange(g->grid, g->spans, r1, c1, r2, c2)) return;
   pushTableUndo();
+  ensureWorkingMetaAligned();
+  tr::table_edit::expandSelectionForMerges(g->grid, g->spans, r1, c1, r2, c2);
+  float minConf = 2.0f;
+  bool anyKnown = false;
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      const float cf = g->cellMeta[(size_t)r][(size_t)c].modelConf;
+      if (cf >= 0.0f) {
+        minConf = std::min(minConf, cf);
+        anyKnown = true;
+      }
+    }
+  }
   if (tr::table_edit::mergeRange(g->grid, g->spans, r1, c1, r2, c2)) {
+    auto mergedMeta = g->cellMeta[(size_t)r1][(size_t)c1];
+    mergedMeta.modelConf = anyKnown ? minConf : -1.0f;
+    mergedMeta.onTextModified(g->grid[(size_t)r1][(size_t)c1]);
+    mergedMeta.origin.hasExactBox = false;
+    mergedMeta.origin.transformNote = "merged_region";
+    for (int r = r1; r <= r2; ++r) {
+      for (int c = c1; c <= c2; ++c) {
+        g->cellMeta[(size_t)r][(size_t)c] =
+            (r == r1 && c == c1) ? mergedMeta : tr::proofread::CellProofreadMeta{};
+      }
+    }
     g->selRow = r1;
     g->selCol = c1;
     g->selEndRow = r2;
     g->selEndCol = c2;
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     setInfoBar(InfoSeverity::Success, L"已合并单元格 " + formatSelectionCoord() + L"。");
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
@@ -15548,6 +16097,7 @@ void unmergeSelectedCells() {
   pushTableUndo();
   if (tr::table_edit::unmergeRange(g->grid, g->spans, r1, c1, r2, c2)) {
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     setInfoBar(InfoSeverity::Success, L"已取消合并 " + formatSelectionCoord() + L"。");
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
@@ -15561,6 +16111,7 @@ void alignSelectedCells(tr::CellAlign align) {
   pushTableUndo();
   if (tr::table_edit::setAlignRange(g->grid, g->spans, g->aligns, r1, c1, r2, c2, align)) {
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     const wchar_t* label = (align == tr::CellAlign::Center)
                                ? L"居中对齐"
                                : (align == tr::CellAlign::Right ? L"右对齐" : L"左对齐");
@@ -15581,12 +16132,15 @@ void insertRowsAtSelection(bool below) {
   }
   const int atRow = below ? (r2 + 1) : r1;
   pushTableUndo();
+  ensureWorkingMetaAligned();
   const int prevRows = (int)g->grid.size();
   const int prevCols = tr::table_edit::gridCols(g->grid);
   if (tr::table_edit::insertRows(g->grid, g->spans, g->rawRowPx, atRow, 1)) {
     tr::table_edit::syncAlignsInsertRows(g->aligns, prevRows, prevCols, atRow, 1);
+    tr::workspace::syncMetaInsertRows(g->cellMeta, prevRows, prevCols, atRow, 1);
     g->selRow = g->selEndRow = atRow;
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     ensureCellVisible(g->selRow, std::max(0, g->selCol));
     setInfoBar(InfoSeverity::Success, L"已插入第 " + std::to_wstring(atRow + 1) + L" 行。");
     InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -15602,11 +16156,15 @@ void deleteSelectedRows() {
     return;
   }
   pushTableUndo();
+  ensureWorkingMetaAligned();
+  const auto spansBefore = g->spans;
   if (tr::table_edit::deleteRows(g->grid, g->spans, g->rawRowPx, r1, r2)) {
     tr::table_edit::syncAlignsDeleteRows(g->aligns, r1, r2);
+    tr::workspace::syncMetaDeleteRows(g->cellMeta, spansBefore, r1, r2);
     int nr = std::min(r1, (int)g->grid.size() - 1);
     g->selRow = g->selEndRow = nr;
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     setInfoBar(InfoSeverity::Success, L"已删除所选行。");
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
@@ -15620,12 +16178,15 @@ void insertColsAtSelection(bool right) {
   }
   const int atCol = right ? (c2 + 1) : c1;
   pushTableUndo();
+  ensureWorkingMetaAligned();
   const int prevRows = (int)g->grid.size();
   const int prevCols = tr::table_edit::gridCols(g->grid);
   if (tr::table_edit::insertCols(g->grid, g->spans, g->rawColPx, atCol, 1)) {
     tr::table_edit::syncAlignsInsertCols(g->aligns, prevRows, prevCols, atCol, 1);
+    tr::workspace::syncMetaInsertCols(g->cellMeta, prevRows, prevCols, atCol, 1);
     g->selCol = g->selEndCol = atCol;
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     ensureCellVisible(std::max(0, g->selRow), g->selCol);
     setInfoBar(InfoSeverity::Success, L"已插入第 " + excelColNameW(atCol) + L" 列。");
     InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -15641,11 +16202,15 @@ void deleteSelectedCols() {
     return;
   }
   pushTableUndo();
+  ensureWorkingMetaAligned();
+  const auto spansBefore = g->spans;
   if (tr::table_edit::deleteCols(g->grid, g->spans, g->rawColPx, c1, c2)) {
     tr::table_edit::syncAlignsDeleteCols(g->aligns, c1, c2);
+    tr::workspace::syncMetaDeleteCols(g->cellMeta, spansBefore, c1, c2);
     int nc = std::min(c1, std::max(0, tr::table_edit::gridCols(g->grid) - 1));
     g->selCol = g->selEndCol = nc;
     syncActiveTableFromWorkingGrid();
+    markWorkspaceDirty();
     setInfoBar(InfoSeverity::Success, L"已删除所选列。");
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }
@@ -15738,6 +16303,18 @@ void showTableCellContextMenu(int r, int c, POINT screenPt) {
   const bool canDelCols = (c2 - c1 + 1) < (int)g->colWidths.size();
 
   AppendMenuW(menu, MF_STRING, kCellMenuEdit, (L"编辑单元格 " + coord + L"\tF2 / 双击").c_str());
+  AppendMenuW(menu, MF_STRING, kCellMenuVerifyCell, L"标记为人工已核对\tCtrl+Shift+Space");
+  const bool isForceTxt = (r >= 0 && r < (int)g->cellMeta.size() && c >= 0 &&
+                           c < (int)g->cellMeta[(size_t)r].size() &&
+                           g->cellMeta[(size_t)r][(size_t)c].userForceText);
+  const bool isFlaggedMan = (r >= 0 && r < (int)g->cellMeta.size() && c >= 0 &&
+                             c < (int)g->cellMeta[(size_t)r].size() &&
+                             g->cellMeta[(size_t)r][(size_t)c].flaggedManual);
+  AppendMenuW(menu, MF_STRING | (isForceTxt ? MF_CHECKED : 0), kCellMenuForceText,
+              L"导出时强制保留为文本");
+  AppendMenuW(menu, MF_STRING | (isFlaggedMan ? MF_CHECKED : 0), kCellMenuFlagReview,
+              L"标记待确认");
+  AppendMenuW(menu, MF_STRING, kCellMenuRevertCell, L"还原此单元格原文");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCellMenuCopyCell, L"复制\tCtrl+C");
   AppendMenuW(menu, MF_STRING, kCellMenuCut, L"剪切\tCtrl+X");
@@ -15781,6 +16358,7 @@ void showTableCellContextMenu(int r, int c, POINT screenPt) {
   AppendMenuW(menu, MF_STRING, kCellMenuCopyTable, L"复制整张表格");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCellMenuExportXlsx, L"导出为 Excel (.xlsx)\tCtrl+S");
+  AppendMenuW(menu, MF_STRING, kCellMenuExportExceptionCsv, L"导出匿名复核异常清单 (.csv)");
   applyWin32DarkMenuTheme(g->dark);
   SetForegroundWindow(g->hwnd);
   TrackPopupMenu(menu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, g->hwnd, nullptr);
@@ -16754,6 +17332,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kCellMenuExportXlsx:
           exportXlsxDialog();
           return 0;
+        case kCellMenuVerifyCell:
+          verifySelectedCells();
+          return 0;
+        case kCellMenuForceText:
+          toggleForceTextSelectedCells();
+          return 0;
+        case kCellMenuFlagReview:
+          toggleManualFlagSelectedCells();
+          return 0;
+        case kCellMenuRevertCell:
+          revertSelectedCellToOriginal();
+          return 0;
+        case kCellMenuExportExceptionCsv:
+          exportAnonymizedExceptionCsvDialog();
+          return 0;
       }
       break;
 
@@ -16914,6 +17507,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (wParam == kCaretTimerId) {
         g->caretPhase = !g->caretPhase;
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (wParam == kDraftAutoSaveTimerId) {
+        KillTimer(hwnd, kDraftAutoSaveTimerId);
+        saveDraftSnapshotIfAllowed();
         return 0;
       }
       if (wParam == kModelIdleTimerId) {
@@ -18497,11 +19095,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g->tableUndoStack.erase(g->tableUndoStack.begin());
               }
               g->tableRedoStack.clear();
+              ensureWorkingMetaAligned();
+              for (int r = dr1; r <= dr2; ++r) {
+                for (int c = dc1; c <= dc2; ++c) {
+                  if (r >= sr1 && r <= sr2 && c >= sc1 && c <= sc2) continue;
+                  if (r < (int)g->grid.size() && c < (int)g->grid[(size_t)r].size()) {
+                    g->cellMeta[(size_t)r][(size_t)c].onTextModified(g->grid[(size_t)r][(size_t)c]);
+                  }
+                }
+              }
               g->selRow = dr1;
               g->selCol = dc1;
               g->selEndRow = dr2;
               g->selEndCol = dc2;
               syncActiveTableFromWorkingGrid();
+              markWorkspaceDirty();
               syncControlStates();
               setInfoBar(InfoSeverity::Success, L"已自动填充区域 " + formatSelectionCoord() + L"。");
             }
@@ -19575,6 +20183,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           jumpToNextSuspiciousCell(mods == MOD_SHIFT);
           return 0;
         }
+        if (mods == (MOD_CONTROL | MOD_SHIFT) && vk == VK_SPACE) {
+          verifySelectedCells();
+          return 0;
+        }
         if ((mods == 0 || mods == MOD_SHIFT) && vk == VK_RETURN && g->selRow >= 0 && g->selCol >= 0) {
           moveSelectionBy(mods == MOD_SHIFT ? -1 : 1, 0, false);
           return 0;
@@ -20029,15 +20641,59 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_APP_DONE: {
       auto* payload = reinterpret_cast<std::vector<tr::TableResult>*>(lParam);
+      const uint64_t doneGen = static_cast<uint64_t>(wParam);
+      // SAVE-01: Reject stale late worker completions from an older task/document generation!
+      if (doneGen != 0 && doneGen != g->activeTaskGen) {
+        delete payload;
+        return 0;
+      }
+      // SAVE-01: If user had unsaved edits before re-recognizing, confirm replacing them with new candidate.
+      if (g->hasPendingRetryBackup && hasUnsavedTableEdits() && g->autoExportPath.empty() &&
+          !g->autoCopyAndExit) {
+        const size_t newTables = payload ? payload->size() : 0;
+        const std::wstring replaceMsg =
+            L"重新识别已完成（新候选共 " + std::to_wstring(newTables) +
+            L" 张表），是否用新识别结果替换您此前已修改的表格？\n\n"
+            L"· 点击「是」：采用新识别结果\n"
+            L"· 点击「否」：保留您原有的修改结果";
+        if (MessageBoxW(hwnd, replaceMsg.c_str(), L"确认替换已有修改", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+          delete payload;
+          g->hasPendingRetryBackup = false;
+          g->retryBackupTables.clear();
+          g->retryBackupMetas.clear();
+          g->progressPhase = ProgressPhase::None;
+          g->busy = false;
+          if (g->worker.joinable()) g->worker.join();
+          updateTaskbarAndTitleProgress();
+          syncControlStates();
+          layoutUI();
+          setInfoBar(InfoSeverity::Info, L"已保留原有编辑结果，未采用本次重新识别输出。");
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
+      g->hasPendingRetryBackup = false;
+      g->retryBackupTables.clear();
+      g->retryBackupMetas.clear();
+
       g->tables = std::move(*payload);
       delete payload;
+      g->tableMetas.clear();
+      g->tableMetas.resize(g->tables.size());
       g->tableHistories.clear();
       g->tableHistories.resize(g->tables.size());
       for (size_t i = 0; i < g->tables.size(); ++i) {
         const tr::TableResult& tbl = g->tables[i];
+        tr::workspace::TableState initTs;
+        initTs.grid = tbl.grid;
+        initTs.spans = tbl.spans;
+        initTs.initMetaFromRecognition(tbl.cellConf, tbl.cellBoxes, 0, static_cast<int>(i));
+        g->tableMetas[i] = initTs.meta;
+
         AppState::TableEditHistory& hist = g->tableHistories[i];
         hist.original.grid = tbl.grid;
         hist.original.spans = tbl.spans;
+        hist.original.meta = initTs.meta;
         hist.original.rawColPx.reserve(tbl.colPx.size());
         for (double v : tbl.colPx) hist.original.rawColPx.push_back((float)v);
         hist.original.rawRowPx.reserve(tbl.rowPx.size());
@@ -20053,6 +20709,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       g->tableUndoStack.clear();
       g->tableRedoStack.clear();
+      g->currentWorkspaceRev = 1;
+      g->savedWorkspaceRev = 1;
       g->activeTable = -1;
       if (!g->tables.empty()) {
         activateTable(0);
@@ -20188,6 +20846,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_APP_CANCELLED: {
       if (g->worker.joinable()) g->worker.join();
+      if (g->hasPendingRetryBackup) {
+        g->tables = std::move(g->retryBackupTables);
+        g->tableMetas = std::move(g->retryBackupMetas);
+        g->hasPendingRetryBackup = false;
+        if (!g->tables.empty()) {
+          activateTable(std::clamp(g->retryBackupActiveTable, 0, (int)g->tables.size() - 1));
+        }
+      }
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
@@ -20200,7 +20866,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressStage = L"已取消";
       updateTaskbarAndTitleProgress();
       syncControlStates();
-      setInfoBar(InfoSeverity::Info, L"已取消本次识别任务。");
+      setInfoBar(InfoSeverity::Info, L"已取消本次识别任务（原有编辑结果已保留）。");
       return 0;
     }
 
@@ -20370,6 +21036,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
       delete msgText;
       if (g->worker.joinable()) g->worker.join();
+      if (g->hasPendingRetryBackup) {
+        g->tables = std::move(g->retryBackupTables);
+        g->tableMetas = std::move(g->retryBackupMetas);
+        g->hasPendingRetryBackup = false;
+        if (!g->tables.empty()) {
+          activateTable(std::clamp(g->retryBackupActiveTable, 0, (int)g->tables.size() - 1));
+        }
+      }
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
@@ -20418,6 +21092,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       KillTimer(hwnd, kAnimTimerId);
       KillTimer(hwnd, kModelIdleTimerId);
+      KillTimer(hwnd, kDraftAutoSaveTimerId);
+      cleanupCurrentSessionDraft();
       RevokeDragDrop(hwnd);
       if (g->dropTarget) {
         g->dropTarget->Release();
@@ -20495,6 +21171,32 @@ std::wstring findModelsDir(const wchar_t* cmdLine) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+  // REL-02: Silent post-upgrade / enterprise deployment health check.
+  // Verifies built-in config/catalog integrity and atomic OOXML write/cleanup without
+  // touching network, creating a GUI window, or colliding with an existing instance.
+  if (hasFlag(lpCmdLine, L"--health-check")) {
+    tr::AppConfig hcCfg;
+    tr::ModelCatalog hcCat;
+    const bool cfgOk = tr::loadAppConfig(hcCfg);
+    const bool catOk = tr::loadModelCatalog(hcCat);
+    bool ioOk = false;
+    wchar_t tmpDir[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
+      const std::wstring probe =
+          std::wstring(tmpDir) + L"s2e_hc_" + std::to_wstring(GetCurrentProcessId()) + L".xlsx";
+      std::vector<std::vector<std::string>> g0 = {{"项目", "金额"}, {"示例", "100.00"}};
+      try {
+        tr::writeXlsx(wideToUtf8(probe), g0);
+        ioOk = (GetFileAttributesW(probe.c_str()) != INVALID_FILE_ATTRIBUTES);
+      } catch (...) {
+        ioOk = false;
+      }
+      DeleteFileW(probe.c_str());
+    }
+    return (cfgOk && catOk && ioOk) ? 0 : 1;
+  }
+
   OleInitialize(nullptr);
 
   const std::wstring imageArg = argValue(lpCmdLine, L"--image");
@@ -20558,6 +21260,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     g->xlsxSmartTypes = false;
     g->xlsxVisualStyle = false;
     g->xlsxVerifySums = false;
+  }
+  if (hasFlag(lpCmdLine, L"--no-sum-formulas")) {
+    g->xlsxWriteSumFormulas = false;
+  }
+  if (hasFlag(lpCmdLine, L"--strict-offline") || hasFlag(lpCmdLine, L"--offline")) {
+    g->strictOfflineMode = true;
+    g->autoCheckUpdate = false;
   }
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
@@ -20716,9 +21425,109 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     if (argValue(lpCmdLine, L"--run") == L"1") startRecognition();
   }
 
+  // SAVE-02: Startup crash-draft recovery (scans drafts\session_*.s2ew for dead PIDs).
+  if (imageArg.empty() && exportArg.empty() && !copyExitArg) {
+    const std::wstring draftDir = tr::exeDir() + L"\\drafts";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((draftDir + L"\\session_*.s2ew").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+      std::wstring foundDraft;
+      do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        const std::wstring fname = fd.cFileName;
+        DWORD draftPid = 0;
+        if (fname.size() > 13 && fname.rfind(L"session_", 0) == 0) {
+          draftPid = (DWORD)_wtol(fname.c_str() + 8);
+        }
+        bool pidAlive = false;
+        if (draftPid != 0 && draftPid != GetCurrentProcessId()) {
+          HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, draftPid);
+          if (hp) {
+            DWORD exitCode = 0;
+            if (GetExitCodeProcess(hp, &exitCode) && exitCode == STILL_ACTIVE) pidAlive = true;
+            CloseHandle(hp);
+          }
+        }
+        if (!pidAlive) {
+          foundDraft = draftDir + L"\\" + fname;
+          break;
+        }
+      } while (FindNextFileW(hFind, &fd));
+      FindClose(hFind);
+
+      if (!foundDraft.empty()) {
+        auto rec = tr::workspace_io::loadWorkspaceWithBackupFallback(wideToUtf8(foundDraft));
+        if ((rec.status == tr::workspace_io::LoadStatus::Ok ||
+             rec.status == tr::workspace_io::LoadStatus::OkFromBackup) &&
+            !rec.session.sheets.empty()) {
+          std::wstring prompt =
+              L"检测到上次异常退出前自动保存的工作区草稿（共 " +
+              std::to_wstring(rec.session.sheets.size()) + L" 张表）。\n";
+          if (rec.status == tr::workspace_io::LoadStatus::OkFromBackup) {
+            prompt += L"（主草稿写入中断，已从上一完整备份准备恢复）\n";
+          }
+          if (!rec.session.sourcePath.empty() && !rec.sourceExists) {
+            prompt += L"注意：原文件已移动或缺失，仅恢复表格编辑内容（原图联动框已禁用）。\n";
+          } else if (!rec.session.sourcePath.empty() && !rec.sourceFingerprintMatched) {
+            prompt += L"注意：原文件已变更，仅恢复表格编辑内容（原图联动框已禁用）。\n";
+          }
+          prompt += L"\n· 点击「是」：恢复草稿副本\n· 点击「否」：丢弃此草稿\n· 点击「取消」：稍后处理";
+          const int ans = MessageBoxW(hwnd, prompt.c_str(), L"恢复未保存草稿",
+                                      MB_YESNOCANCEL | MB_ICONQUESTION);
+          if (ans == IDYES) {
+            if (rec.sourceExists && rec.sourceFingerprintMatched && !rec.session.sourcePath.empty()) {
+              loadPreviewBitmap(utf8ToWide(rec.session.sourcePath), nullptr);
+              g->imagePath = utf8ToWide(rec.session.sourcePath);
+              g->activeSourceFingerprint = rec.session.sourceFingerprint;
+            }
+            g->tables.clear();
+            g->tableMetas.clear();
+            g->tableHistories.clear();
+            for (const auto& sc : rec.session.sheets) {
+              tr::TableResult trObj;
+              trObj.sheetName = sc.current.sheetName;
+              trObj.grid = sc.current.grid;
+              trObj.spans = sc.current.spans;
+              trObj.aligns = sc.current.aligns;
+              trObj.cellConf = sc.current.extractModelConfGrid();
+              trObj.cellBoxes = sc.current.extractBoxGrid();
+              trObj.colPx.assign(sc.current.rawColPx.begin(), sc.current.rawColPx.end());
+              trObj.rowPx.assign(sc.current.rawRowPx.begin(), sc.current.rawRowPx.end());
+              g->tables.push_back(std::move(trObj));
+              g->tableMetas.push_back(sc.current.meta);
+              AppState::TableEditHistory hist;
+              if (sc.hasOriginal) {
+                hist.hasOriginal = true;
+                hist.original.grid = sc.original.grid;
+                hist.original.spans = sc.original.spans;
+                hist.original.aligns = sc.original.aligns;
+                hist.original.meta = sc.original.meta;
+                hist.original.rawColPx = sc.original.rawColPx;
+                hist.original.rawRowPx = sc.original.rawRowPx;
+              }
+              g->tableHistories.push_back(std::move(hist));
+            }
+            g->currentWorkspaceRev = std::max<uint64_t>(2, rec.session.savedCompositeRev + 1);
+            g->savedWorkspaceRev = rec.session.savedCompositeRev;
+            g->activeTable = -1;
+            activateTable(std::clamp(rec.session.activeSheet, 0, (int)g->tables.size() - 1));
+            syncControlStates();
+            layoutUI();
+            setInfoBar(InfoSeverity::Success, L"已恢复上次未保存的工作区草稿，请核对后及时导出保存。");
+            DeleteFileW(foundDraft.c_str());
+            DeleteFileW((foundDraft + L".bak").c_str());
+          } else if (ans == IDNO) {
+            DeleteFileW(foundDraft.c_str());
+            DeleteFileW((foundDraft + L".bak").c_str());
+          }
+        }
+      }
+    }
+  }
+
   // Startup auto update check (also re-triggerable via the titlebar GitHub update icon).
-  if (imageArg.empty() && g_config.version > 0 && !g_config.githubOwner.empty() &&
-      !g_config.githubRepo.empty()) {
+  if (imageArg.empty() && !g->strictOfflineMode && g_config.version > 0 &&
+      !g_config.githubOwner.empty() && !g_config.githubRepo.empty()) {
     tr::cleanupObsoleteStagedUpdate(tr::exeDir(), APP_VERSION_STRING);
     if (tr::hasStagedSoftwareUpdate(tr::exeDir())) {
       const std::wstring stagedVer = tr::stagedSoftwareVersion(tr::exeDir());
